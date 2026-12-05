@@ -6,9 +6,12 @@ import com.yonagi.verse.common.security.ApiKeyAuthenticationFilter;
 import com.yonagi.verse.common.security.JwtAuthenticationFilter;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.common.security.UserContextHolder;
+import com.yonagi.verse.dto.resp.SkillCardRespDTO;
+import com.yonagi.verse.dto.resp.SkillDetailRespDTO;
 import com.yonagi.verse.dto.resp.SkillDownloadGrantRespDTO;
 import com.yonagi.verse.dto.resp.SkillOptionsRespDTO;
 import com.yonagi.verse.dto.resp.SkillDraftRespDTO;
+import com.yonagi.verse.dto.resp.SkillPublisherRespDTO;
 import com.yonagi.verse.service.skillhub.SkillDownloadPayload;
 import com.yonagi.verse.service.skillhub.SkillDownloadService;
 import com.yonagi.verse.service.skillhub.SkillDraftService;
@@ -203,6 +206,70 @@ class SkillControllerContractTest {
                 .andExpect(header().doesNotExist("Referrer-Policy"))
                 .andExpect(result -> assertEquals(filename, ContentDisposition.parse(
                         result.getResponse().getHeader(HttpHeaders.CONTENT_DISPOSITION)).getFilename()));
+    }
+
+    @Test
+    void skillDetailPassesTrustedViewerIdAndHandlesNullContextSafely() throws Exception {
+        SkillCardRespDTO card =
+                new SkillCardRespDTO(
+                        "20",
+                        new SkillPublisherRespDTO("10", "author", "作者"),
+                        "test-skill",
+                        "测试",
+                        "简介",
+                        "development",
+                        List.of("coding"),
+                        "v1",
+                        "70",
+                        OffsetDateTime.now(),
+                        "ZIP");
+        SkillDetailRespDTO detail =
+                new SkillDetailRespDTO(
+                        card,
+                        "AVAILABLE",
+                        "# md",
+                        "MIT",
+                        "本人",
+                        "https://example.com",
+                        "Agent",
+                        "无",
+                        10L,
+                        "a".repeat(64),
+                        null,
+                        true);
+        when(queries.detail(20L, 1L)).thenReturn(detail);
+        mvc.perform(get("/api/v1/skills/20").header("X-Test-Identity", "JWT-user"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.canManage").value(true));
+        verify(queries).detail(20L, 1L);
+
+        SkillQueryService standaloneQueries = mock(SkillQueryService.class);
+        SkillPublicQueryRateLimiter standaloneLimiter = mock(SkillPublicQueryRateLimiter.class);
+        when(standaloneQueries.detail(20L, null))
+                .thenReturn(
+                        new SkillDetailRespDTO(
+                                card,
+                                "AVAILABLE",
+                                "# md",
+                                "MIT",
+                                "本人",
+                                "https://example.com",
+                                "Agent",
+                                "无",
+                                10L,
+                                "a".repeat(64),
+                                null,
+                                false));
+        MockMvc standalone =
+                MockMvcBuilders.standaloneSetup(
+                                new SkillQueryController(standaloneQueries, standaloneLimiter))
+                        .build();
+        UserContextHolder.clear();
+        standalone
+                .perform(get("/api/v1/skills/20"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.canManage").value(false));
+        verify(standaloneQueries).detail(20L, null);
     }
 
     @Configuration(proxyBeanMethods = false)

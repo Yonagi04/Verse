@@ -28,6 +28,26 @@ class SkillGithubSnapshotContractTest {
         assertThrows(ServerException.class, () -> codec.source("GITHUB", null));
         assertEquals("ZIP", codec.source(null, null).type());
         assertEquals(source("a", "one"), codec.source("GITHUB", codec.encode(source("a", "one"), 8192)));
+        SkillSourceDTO v2 =
+                new SkillSourceDTO(
+                        2,
+                        "GITHUB",
+                        "https://github.com/a/b",
+                        "99",
+                        "main",
+                        "BRANCH",
+                        "a".repeat(40),
+                        "one",
+                        null);
+        assertEquals(v2, codec.source("GITHUB", codec.encode(v2, 8192)));
+        for (SkillSourceDTO invalid :
+                List.of(
+                        new SkillSourceDTO(null, "GITHUB", "https://github.com/a/b", "99", "main", "BRANCH", "a".repeat(40), "one"),
+                        new SkillSourceDTO(3, "GITHUB", "https://github.com/a/b", "99", "main", "BRANCH", "a".repeat(40), "one"),
+                        new SkillSourceDTO(1, "ZIP", "https://github.com/a/b", "99", "main", "BRANCH", "a".repeat(40), "one"),
+                        new SkillSourceDTO(1, "GITHUB", "https://github.com/a/b", "99", "main", "BRANCH", null, "one"))) {
+            assertThrows(ServerException.class, () -> codec.source("GITHUB", codec.encode(invalid, 8192)));
+        }
     }
 
     @Test
