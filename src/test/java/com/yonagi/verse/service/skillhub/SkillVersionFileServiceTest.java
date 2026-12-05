@@ -3,6 +3,7 @@ package com.yonagi.verse.service.skillhub;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -161,6 +162,112 @@ class SkillVersionFileServiceTest {
         target.setVersionType("DRAFT");
         target.setSequenceNumber(2L);
         assertThrows(ClientException.class, () -> service.changes(1L, 20L, null, 2L, "DRAFT"));
+    }
+
+    @Test
+    void contentReadsExactFileAndConfirmRejectsConcurrentArtifactOrBaseSwap() throws Exception {
+        var file = service.content(1L, 20L, 72L, null, null, "SKILL.md");
+        assertEquals("72", file.versionId());
+        assertEquals("READY", file.status());
+        assertEquals("中文\n", file.content());
+
+        // Swap artifact mid-read -> confirm must reject CONFLICT
+        bind(42L, "SKILL.md", "new\n".getBytes(StandardCharsets.UTF_8));
+        when(store.get(eq("artifact/40"), anyInt()))
+                .thenAnswer(
+                        call -> {
+                            target.setArtifactId(42L);
+                            return archive("SKILL.md", "中文\n".getBytes(StandardCharsets.UTF_8));
+                        });
+        ClientException artifactSwap =
+                assertThrows(
+                        ClientException.class,
+                        () -> service.content(1L, 20L, 72L, null, null, "SKILL.md"));
+        assertEquals(SkillErrorCodeEnum.CONFLICT.code(), artifactSwap.getErrorCode());
+
+        // Swap base version mid-read -> confirm must reject CONFLICT
+        target.setArtifactId(40L);
+        bind(40L, "SKILL.md", "中文\n".getBytes(StandardCharsets.UTF_8));
+        when(store.get(eq("artifact/40"), anyInt()))
+                .thenAnswer(
+                        call -> {
+                            target.setDiffBaseVersionId(null);
+                            return archive("SKILL.md", "中文\n".getBytes(StandardCharsets.UTF_8));
+                        });
+        assertThrows(
+                ClientException.class,
+                () -> service.comparison(1L, 20L, 72L, null, null, "SKILL.md"));
+    }
+
+    @Test
+    void workspaceDraftTypePromotionValidationAndArtifactGuardsAreEnforced() {
+        SkillTestFixture.initializeMapping(SkillVersionDO.class);
+        var owned =
+                new SkillOwnedDraft(
+                        SkillTestFixture.publisher(),
+                        SkillTestFixture.skill(),
+                        SkillTestFixture.draft());
+        owned.skill().setStatus("ACTIVE");
+        owned.skill().setCurrentVersionId(70L);
+        owned.skill().setVersionSequence(2L);
+        owned.draft().setArtifactId(40L);
+        owned.draft().setStatus("READY");
+        when(workspace.read(1L, 20L)).thenReturn(owned);
+
+        // Workspace DRAFT compares against latest head version
+        when(versions.selectOne(any())).thenReturn(base);
+        var draftChanges = service.changes(1L, 20L, null, 2L, "DRAFT");
+        assertEquals("70", draftChanges.baseVersionId());
+        assertEquals("v1", draftChanges.baseVersion());
+
+        // Missing head for DRAFT -> UNAVAILABLE
+        when(versions.selectOne(any())).thenReturn(null);
+        assertThrows(ServerException.class, () -> service.changes(1L, 20L, null, 2L, "DRAFT"));
+
+        // Invalid workspace params
+        assertThrows(ClientException.class, () -> service.files(1L, 20L, null, 2L, null));
+        assertThrows(ClientException.class, () -> service.files(1L, 20L, null, 2L, "OTHER"));
+        assertThrows(ClientException.class, () -> service.files(1L, 20L, null, null, "RELEASE"));
+        owned.draft().setStatus("EDITING");
+        assertThrows(ClientException.class, () -> service.files(1L, 20L, null, 2L, "RELEASE"));
+        owned.draft().setStatus("READY");
+        owned.draft().setBaseSkillRevision(99L);
+        assertThrows(ClientException.class, () -> service.files(1L, 20L, null, 2L, "RELEASE"));
+        owned.draft().setBaseSkillRevision(0L);
+
+        // Source version promotion checks
+        owned.draft().setSourceVersionId(72L);
+        target.setVersionType("DRAFT");
+        target.setSequenceNumber(2L);
+        target.setArtifactId(40L);
+        assertEquals("70", service.changes(1L, 20L, null, 2L, "RELEASE").baseVersionId());
+
+        target.setVersionType("RELEASE");
+        assertThrows(ClientException.class, () -> service.changes(1L, 20L, null, 2L, "RELEASE"));
+        target.setVersionType("DRAFT");
+        target.setSequenceNumber(1L);
+        assertThrows(ClientException.class, () -> service.changes(1L, 20L, null, 2L, "RELEASE"));
+        target.setSequenceNumber(2L);
+        target.setArtifactId(99L);
+        assertThrows(ClientException.class, () -> service.changes(1L, 20L, null, 2L, "RELEASE"));
+        owned.draft().setSourceVersionId(null);
+
+        // Artifact ownership/status/null & null manifest checks
+        owned.draft().setArtifactId(null);
+        assertThrows(ClientException.class, () -> service.files(1L, 20L, null, 2L, "RELEASE"));
+        owned.draft().setArtifactId(40L);
+        when(artifacts.selectById(40L)).thenReturn(null);
+        assertThrows(ClientException.class, () -> service.files(1L, 20L, null, 2L, "RELEASE"));
+        SkillArtifactDO foreign = SkillTestFixture.artifact();
+        foreign.setOwnerUserId(2L);
+        when(artifacts.selectById(40L)).thenReturn(foreign);
+        assertThrows(ClientException.class, () -> service.files(1L, 20L, null, 2L, "RELEASE"));
+        foreign.setOwnerUserId(1L);
+        foreign.setStatus("DELETE_PENDING");
+        assertThrows(ClientException.class, () -> service.files(1L, 20L, null, 2L, "RELEASE"));
+        foreign.setStatus("READY");
+        foreign.setManifestJson(null);
+        assertThrows(ServerException.class, () -> service.files(1L, 20L, null, 2L, "RELEASE"));
     }
 
     private SkillVersionDO node(Long id, Long artifact) {

@@ -155,6 +155,84 @@ class SkillVersionWriterTest {
                 () -> writer.publish(owned, plan("RELEASE", null, null), "key", "hash"));
     }
 
+    @Test
+    void persistenceRowFailuresAndMismatchedApprovalBindingFailCleanly() {
+        when(displays.insert(any(SkillDisplayRevisionDO.class))).thenReturn(0);
+        assertThrows(
+                ServerException.class,
+                () -> writer.publish(owned, plan("RELEASE", null, null), "key", "hash"));
+        when(displays.insert(any(SkillDisplayRevisionDO.class))).thenReturn(1);
+
+        when(submissions.insert(any(SkillSubmissionDO.class))).thenReturn(0);
+        assertThrows(
+                ServerException.class,
+                () -> writer.publish(owned, plan("RELEASE", null, null), "key", "hash"));
+        when(submissions.insert(any(SkillSubmissionDO.class))).thenReturn(1);
+
+        // Approval hash mismatch & submissionId mismatch
+        when(approvals.createAndApprove(any(), any()))
+                .thenAnswer(
+                        call -> {
+                            SkillApprovalDO badHash = new SkillApprovalDO();
+                            badHash.setApprovalId(99L);
+                            badHash.setSubmissionId(call.getArgument(0));
+                            badHash.setRequestSnapshotHash("wrong-hash");
+                            badHash.setStatus("APPROVED");
+                            return badHash;
+                        });
+        assertThrows(
+                ServerException.class,
+                () -> writer.publish(owned, plan("RELEASE", null, null), "key", "hash"));
+
+        when(approvals.createAndApprove(any(), any()))
+                .thenAnswer(
+                        call -> {
+                            SkillApprovalDO badSub = new SkillApprovalDO();
+                            badSub.setApprovalId(99L);
+                            badSub.setSubmissionId(-1L);
+                            badSub.setRequestSnapshotHash(call.getArgument(1));
+                            badSub.setStatus("APPROVED");
+                            return badSub;
+                        });
+        assertThrows(
+                ServerException.class,
+                () -> writer.publish(owned, plan("RELEASE", null, null), "key", "hash"));
+
+        // Restore valid approval and test version insert, skill update, submission update, audit insert
+        when(approvals.createAndApprove(any(), any()))
+                .thenAnswer(
+                        call -> {
+                            SkillApprovalDO ok = new SkillApprovalDO();
+                            ok.setApprovalId(99L);
+                            ok.setSubmissionId(call.getArgument(0));
+                            ok.setRequestSnapshotHash(call.getArgument(1));
+                            ok.setStatus("APPROVED");
+                            return ok;
+                        });
+        when(versions.insert(any(SkillVersionDO.class))).thenReturn(0);
+        assertThrows(
+                ServerException.class,
+                () -> writer.publish(owned, plan("RELEASE", null, null), "key", "hash"));
+        when(versions.insert(any(SkillVersionDO.class))).thenReturn(1);
+
+        when(skills.update(isNull(), any())).thenReturn(0);
+        assertThrows(
+                ClientException.class,
+                () -> writer.publish(owned, plan("RELEASE", null, null), "key", "hash"));
+        when(skills.update(isNull(), any())).thenReturn(1);
+
+        when(submissions.updateById(any())).thenReturn(0);
+        assertThrows(
+                ServerException.class,
+                () -> writer.publish(owned, plan("RELEASE", null, null), "key", "hash"));
+        when(submissions.updateById(any())).thenReturn(1);
+
+        when(audits.insert(any(SkillAuditRecordDO.class))).thenReturn(0);
+        assertThrows(
+                ServerException.class,
+                () -> writer.publish(owned, plan("RELEASE", null, null), "key", "hash"));
+    }
+
     private SkillVersionPublicationPolicy.Plan plan(
             String type, SkillVersionDO release, SkillVersionDO source) {
         var numbering =

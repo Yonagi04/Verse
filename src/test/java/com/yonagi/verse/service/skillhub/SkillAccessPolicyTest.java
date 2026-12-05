@@ -113,4 +113,26 @@ class SkillAccessPolicyTest {
         assertThrows(ClientException.class, () -> policy.readDraft(1L, 30L));
         assertThrows(ClientException.class, () -> policy.lockPublisher(1L));
     }
+
+    @Test
+    void readSkillVerifiesActiveAccountExistingSkillAndOwningActivePublisher() {
+        SkillOwnedResource owned = policy.readSkill(1L, 20L);
+        assertEquals(10L, owned.publisher().getPublisherId());
+        assertEquals(20L, owned.skill().getSkillId());
+
+        when(accounts.isAccountActive(1L)).thenReturn(false);
+        assertThrows(ClientException.class, () -> policy.readSkill(1L, 20L));
+        verify(skills, never()).selectById(21L);
+
+        when(accounts.isAccountActive(1L)).thenReturn(true);
+        when(skills.selectById(20L)).thenReturn(null);
+        assertThrows(ClientException.class, () -> policy.readSkill(1L, 20L));
+
+        when(skills.selectById(20L)).thenReturn(skill);
+        publisher.setUserId(2L);
+        assertThrows(ClientException.class, () -> policy.readSkill(1L, 20L));
+        publisher.setUserId(1L);
+        publisher.setStatus("CLOSED");
+        assertThrows(ClientException.class, () -> policy.readSkill(1L, 20L));
+    }
 }

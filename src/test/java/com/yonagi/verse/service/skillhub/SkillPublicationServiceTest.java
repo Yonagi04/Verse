@@ -8,9 +8,11 @@ import com.yonagi.verse.dao.entity.skillhub.SkillArtifactDO;
 import com.yonagi.verse.dao.entity.skillhub.SkillDraftDO;
 import com.yonagi.verse.dao.entity.skillhub.SkillSubmissionDO;
 import com.yonagi.verse.dao.entity.skillhub.SkillApprovalDO;
+import com.yonagi.verse.dao.entity.skillhub.SkillVersionDO;
 import com.yonagi.verse.dao.mapper.skillhub.SkillApprovalMapper;
 import com.yonagi.verse.dao.mapper.skillhub.SkillArtifactMapper;
 import com.yonagi.verse.dao.mapper.skillhub.SkillSubmissionMapper;
+import com.yonagi.verse.dao.mapper.skillhub.SkillVersionMapper;
 import com.yonagi.verse.dto.req.SkillDraftSubmitReqDTO;
 import com.yonagi.verse.dto.resp.SkillPublicationRespDTO;
 import org.junit.jupiter.api.Test;
@@ -37,8 +39,18 @@ class SkillPublicationServiceTest {
     private final SkillPublicationWriter writer = mock(SkillPublicationWriter.class);
     private final SkillSubmissionMapper submissions = mock(SkillSubmissionMapper.class);
     private final SkillApprovalMapper approvals = mock(SkillApprovalMapper.class);
-    private final SkillPublicationService service = new SkillPublicationService(access, artifacts, policy, codec,
-            commands, writer, submissions, approvals, mock(com.yonagi.verse.dao.mapper.skillhub.SkillVersionMapper.class));
+    private final SkillVersionMapper versions = mock(SkillVersionMapper.class);
+    private final SkillPublicationService service =
+            new SkillPublicationService(
+                    access,
+                    artifacts,
+                    policy,
+                    codec,
+                    commands,
+                    writer,
+                    submissions,
+                    approvals,
+                    versions);
 
     @Test
     void replayHappensBeforeConsumedDraftRejectionAndDoesNotRepublish() {
@@ -154,6 +166,45 @@ class SkillPublicationServiceTest {
         artifact.setFileCount(501);
         assertThrows(ClientException.class, () -> service.submit(1L, 30L, new SkillDraftSubmitReqDTO(2L), KEY));
         verify(writer, never()).publish(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void durableVersionReplayReturnsCommittedReceiptAndDetectsKeyConflictOrMissingApproval() {
+        SkillTestFixture.initializeMapping(SkillVersionDO.class, SkillApprovalDO.class);
+        ready();
+        SkillVersionDO committed = new SkillVersionDO();
+        committed.setSkillId(20L);
+        committed.setVersionId(70L);
+        committed.setApprovedSubmissionId(60L);
+        committed.setPublishRequestHash(codec.initialCommandHash(30L, 2L));
+        when(versions.selectOne(any())).thenReturn(committed);
+
+        SkillApprovalDO approval = new SkillApprovalDO();
+        approval.setApprovalId(80L);
+        approval.setStatus("APPROVED");
+        approval.setDecisionSource("LOCAL_AUTO");
+        when(approvals.selectOne(any())).thenReturn(approval);
+
+        assertEquals(receipt(), service.submit(1L, 30L, new SkillDraftSubmitReqDTO(2L), KEY));
+        verify(writer, never()).publish(any(), any(), any(), any(), any());
+
+        when(approvals.selectOne(any())).thenReturn(null);
+        assertThrows(
+                ServerException.class,
+                () -> service.submit(1L, 30L, new SkillDraftSubmitReqDTO(2L), KEY));
+
+        ClientException hashConflict =
+                assertThrows(
+                        ClientException.class,
+                        () -> service.submit(1L, 30L, new SkillDraftSubmitReqDTO(3L), KEY));
+        assertEquals(SkillErrorCodeEnum.IDEMPOTENCY_CONFLICT.code(), hashConflict.getErrorCode());
+
+        committed.setSkillId(21L);
+        ClientException skillConflict =
+                assertThrows(
+                        ClientException.class,
+                        () -> service.submit(1L, 30L, new SkillDraftSubmitReqDTO(2L), KEY));
+        assertEquals(SkillErrorCodeEnum.IDEMPOTENCY_CONFLICT.code(), skillConflict.getErrorCode());
     }
 
     private SkillOwnedDraft ready() {

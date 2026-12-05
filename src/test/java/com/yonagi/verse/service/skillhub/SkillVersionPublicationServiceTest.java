@@ -16,7 +16,9 @@ import cn.hutool.crypto.digest.DigestUtil;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yonagi.verse.common.convention.exception.ClientException;
+import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.common.enums.SkillErrorCodeEnum;
+import com.yonagi.verse.dao.entity.skillhub.SkillApprovalDO;
 import com.yonagi.verse.dao.entity.skillhub.SkillVersionDO;
 import com.yonagi.verse.dao.mapper.skillhub.SkillApprovalMapper;
 import com.yonagi.verse.dao.mapper.skillhub.SkillVersionMapper;
@@ -152,6 +154,51 @@ class SkillVersionPublicationServiceTest {
         assertThrows(ClientException.class, () -> service.publish(1L, 20L, null, KEY));
         assertThrows(ClientException.class, () -> service.publish(1L, 20L, input, "bad-key"));
         verify(access, never()).lockSkill(any(), any());
+    }
+
+    @Test
+    void releaseReceiptLoadsApprovalDetectsMissingApprovalCrossSkillResultAndRevisionMismatch() {
+        SkillTestFixture.initializeMapping(SkillApprovalDO.class);
+        assertThrows(
+                ClientException.class,
+                () ->
+                        service.publish(
+                                1L,
+                                20L,
+                                new SkillVersionPublishReqDTO(2L, 0L, "", "a".repeat(64)),
+                                KEY));
+        assertThrows(
+                ClientException.class,
+                () ->
+                        service.publish(
+                                1L,
+                                20L,
+                                new SkillVersionPublishReqDTO(2L, 9L, "DRAFT", "a".repeat(64)),
+                                KEY));
+
+        SkillVersionDO release = committed();
+        release.setVersionType("RELEASE");
+        release.setDraftNumber(0);
+        release.setApprovedSubmissionId(60L);
+        release.setSourceDraftVersionId(69L);
+        when(versions.selectOne(any())).thenReturn(release);
+
+        SkillApprovalDO approval = new SkillApprovalDO();
+        approval.setApprovalId(80L);
+        when(approvals.selectOne(any())).thenReturn(approval);
+        var committedResult = service.result(1L, 20L, KEY);
+        assertEquals("COMMITTED", committedResult.status());
+        assertEquals("60", committedResult.receipt().submissionId());
+        assertEquals("80", committedResult.receipt().approvalId());
+        assertEquals("69", committedResult.receipt().sourceDraftVersionId());
+
+        when(approvals.selectOne(any())).thenReturn(null);
+        assertThrows(ServerException.class, () -> service.result(1L, 20L, KEY));
+
+        release.setSkillId(21L);
+        ClientException crossSkill =
+                assertThrows(ClientException.class, () -> service.result(1L, 20L, KEY));
+        assertEquals(SkillErrorCodeEnum.IDEMPOTENCY_CONFLICT.code(), crossSkill.getErrorCode());
     }
 
     private SkillVersionDO committed() {

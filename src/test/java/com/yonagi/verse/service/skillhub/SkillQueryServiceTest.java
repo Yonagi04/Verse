@@ -146,6 +146,13 @@ class SkillQueryServiceTest {
         assertEquals("无额外依赖", detail.dependencies());
         assertEquals(123L, detail.archiveBytes());
         assertEquals("a".repeat(64), detail.sha256());
+        assertFalse(detail.canManage());
+
+        SkillPublicProjection ownedRow = published();
+        ownedRow.setOwnerUserId(1L);
+        when(mapper.selectAvailableDetail(10L)).thenReturn(ownedRow);
+        assertTrue(service.detail(10L, 1L).canManage());
+        assertFalse(service.detail(10L, 2L).canManage());
     }
 
     @Test

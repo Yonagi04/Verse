@@ -21,7 +21,8 @@ class SkillDraftFileServiceTest {
     @Test
     void onlyCurrentOwnedReadyArtifactIsListedWithStablePaginationAndSnapshotIdentity() {
         SkillDraftDO draft = SkillTestFixture.draft(); draft.setStatus("READY"); draft.setArtifactId(40L);
-        when(access.readDraft(1L, 30L)).thenReturn(new SkillOwnedDraft(SkillTestFixture.publisher(), SkillTestFixture.skill(), draft));
+        com.yonagi.verse.dao.entity.skillhub.SkillDO skill = SkillTestFixture.skill();
+        when(access.readDraft(1L, 30L)).thenReturn(new SkillOwnedDraft(SkillTestFixture.publisher(), skill, draft));
         SkillArtifactDO artifact = SkillTestFixture.artifact();
         List<SkillValidatedFile> files = new ArrayList<>();
         for (int index = 59; index >= 0; index--) files.add(new SkillValidatedFile("a%02d.txt".formatted(index), "a".repeat(64), index));
@@ -34,6 +35,12 @@ class SkillDraftFileServiceTest {
         artifact.setOwnerUserId(2L);
         assertThrows(ClientException.class, () -> service.files(1L, 30L, 1, 50));
         artifact.setOwnerUserId(1L); draft.setStatus("EDITING");
+        assertThrows(ClientException.class, () -> service.files(1L, 30L, 1, 50));
+        draft.setStatus("READY");
+        draft.setArtifactId(null);
+        assertThrows(ClientException.class, () -> service.files(1L, 30L, 1, 50));
+        draft.setArtifactId(40L);
+        skill.setStatus("ACTIVE");
         assertThrows(ClientException.class, () -> service.files(1L, 30L, 1, 50));
         assertThrows(ClientException.class, () -> service.files(1L, 30L, 1, 500));
     }

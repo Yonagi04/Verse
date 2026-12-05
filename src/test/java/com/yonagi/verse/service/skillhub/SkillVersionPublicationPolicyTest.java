@@ -12,19 +12,23 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.yonagi.verse.common.constant.SkillPackageLimitConstant;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
+import com.yonagi.verse.common.enums.SkillErrorCodeEnum;
 import com.yonagi.verse.dao.entity.skillhub.SkillArtifactDO;
 import com.yonagi.verse.dao.entity.skillhub.SkillDO;
 import com.yonagi.verse.dao.entity.skillhub.SkillVersionDO;
 import com.yonagi.verse.dao.mapper.skillhub.SkillArtifactMapper;
 import com.yonagi.verse.dao.mapper.skillhub.SkillVersionMapper;
 import com.yonagi.verse.dto.resp.SkillFileChangeRespDTO;
+import com.yonagi.verse.dto.resp.SkillVersionPreviewRespDTO;
 import com.yonagi.verse.service.skillhub.port.SkillValidatedFile;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /** 编号、比较基准和确认冻结的业务规则，不声称证明DB锁或回滚。 */
@@ -214,6 +218,176 @@ class SkillVersionPublicationPolicyTest {
                                         "root",
                                         "x",
                                         List.of(file("duplicate", "a"), file("duplicate", "b")))));
+    }
+
+    @Test
+    void previewProjectsCountsLabelsSourceAndNullInitialReferences() {
+        var initialPlan = policy.plan(owned, "RELEASE", false);
+        SkillVersionPreviewRespDTO initialPreview = policy.preview(owned, initialPlan);
+        assertEquals("v1", initialPreview.version());
+        assertNull(initialPreview.baseVersionId());
+        assertNull(initialPreview.baseVersion());
+        assertNull(initialPreview.sourceDraftVersion());
+        assertNull(initialPreview.currentVersion());
+        assertEquals(1, initialPreview.addedCount());
+        assertEquals("首版", initialPreview.releaseNotes());
+
+        updating();
+        owned.draft().setSourceVersionId(71L);
+        owned.draft().setArtifactId(42L);
+        var updatePlan = policy.plan(owned, "RELEASE", false);
+        SkillVersionPreviewRespDTO updatePreview = policy.preview(owned, updatePlan);
+        assertEquals("70", updatePreview.baseVersionId());
+        assertEquals("v1", updatePreview.baseVersion());
+        assertEquals("v2-draft.1", updatePreview.sourceDraftVersion());
+        assertEquals("v1", updatePreview.currentVersion());
+        assertEquals(1, updatePreview.modifiedCount());
+        assertEquals("ZIP", updatePreview.source().type());
+    }
+
+    @Test
+    void planRejectsCorruptedStateInvalidDraftSourceMismatchesAndArtifactBounds() {
+        // Draft readiness & revision guards
+        owned.draft().setStatus("EDITING");
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        owned.draft().setStatus("READY");
+        owned.draft().setArtifactId(null);
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        owned.draft().setArtifactId(40L);
+        owned.draft().setBaseSkillRevision(null);
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        owned.draft().setBaseSkillRevision(0L);
+        owned.draft().setRevision(Long.MAX_VALUE);
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        owned.draft().setRevision(2L);
+
+        // Corrupted version references on updating skill
+        updating();
+        when(versions.selectList(any())).thenReturn(List.of());
+        assertThrows(ServerException.class, () -> policy.plan(owned, "RELEASE", false));
+        when(versions.selectList(any())).thenReturn(List.of(release));
+        assertThrows(ServerException.class, () -> policy.plan(owned, "RELEASE", false));
+        release.setVersionType("DRAFT");
+        when(versions.selectList(any())).thenReturn(List.of(release, head));
+        assertThrows(ServerException.class, () -> policy.plan(owned, "RELEASE", false));
+        release.setVersionType("RELEASE");
+
+        // Promotion source mismatches: non-head, non-DRAFT, wrong round, wrong artifact
+        owned.draft().setSourceVersionId(70L);
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        SkillVersionDO releaseHead = node(71L, "RELEASE", 2, 0, 2L, 42L);
+        when(versions.selectList(any())).thenReturn(List.of(release, releaseHead));
+        owned.draft().setSourceVersionId(71L);
+        owned.draft().setArtifactId(42L);
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        head.setReleaseNumber(99);
+        when(versions.selectList(any())).thenReturn(List.of(release, head));
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        head.setReleaseNumber(2);
+        owned.draft().setArtifactId(40L);
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        owned.draft().setSourceVersionId(null);
+
+        // Null notes
+        owned.draft().setReleaseNotes(null);
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        owned.draft().setReleaseNotes("本次更新");
+
+        // Artifact bounds & missing manifest
+        when(artifacts.selectList(any())).thenReturn(List.of());
+        ClientException missingArtifact =
+                assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        assertEquals(SkillErrorCodeEnum.PACKAGE_INVALID.code(), missingArtifact.getErrorCode());
+
+        when(artifacts.selectList(any())).thenAnswer(call -> List.of(target, artifact(41L, "a")));
+        target.setArchiveBytes(null);
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        target.setArchiveBytes(SkillPackageLimitConstant.MAX_ARCHIVE_BYTES + 1);
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        target.setArchiveBytes(10L);
+        target.setFileCount(null);
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        target.setFileCount(SkillPackageLimitConstant.MAX_FILE_COUNT + 1);
+        assertThrows(ClientException.class, () -> policy.plan(owned, "RELEASE", false));
+        target.setFileCount(1);
+        target.setManifestJson(null);
+        assertThrows(ServerException.class, () -> policy.plan(owned, "RELEASE", false));
+    }
+
+    @Test
+    void versionRulesAndManifestComparisonRejectMissingNumbersOverflowAndMalformedEntries() {
+        SkillVersionDO unmigrated = new SkillVersionDO();
+        assertThrows(ServerException.class, () -> SkillVersionRules.label(unmigrated));
+        unmigrated.setReleaseNumber(1);
+        assertThrows(ServerException.class, () -> SkillVersionRules.label(unmigrated));
+
+        assertThrows(
+                ClientException.class,
+                () -> SkillVersionRules.next(owned.skill(), null, null, null));
+        assertThrows(
+                ClientException.class,
+                () -> SkillVersionRules.next(owned.skill(), null, null, "OTHER"));
+
+        updating();
+        owned.skill().setVersionSequence(null);
+        assertThrows(
+                ServerException.class,
+                () -> SkillVersionRules.next(owned.skill(), release, head, "RELEASE"));
+        owned.skill().setVersionSequence(2L);
+        owned.skill().setRevision(Long.MAX_VALUE);
+        assertThrows(
+                ServerException.class,
+                () -> SkillVersionRules.next(owned.skill(), release, head, "RELEASE"));
+        owned.skill().setRevision(2L);
+        release.setReleaseNumber(null);
+        assertThrows(
+                ServerException.class,
+                () -> SkillVersionRules.next(owned.skill(), release, head, "RELEASE"));
+        release.setReleaseNumber(1);
+
+        assertEquals(
+                "v2-draft.1",
+                SkillVersionRules.next(owned.skill(), release, null, "DRAFT").label());
+        head.setReleaseNumber(1);
+        assertEquals(
+                "v2-draft.1",
+                SkillVersionRules.next(owned.skill(), release, head, "DRAFT").label());
+        head.setReleaseNumber(2);
+        head.setDraftNumber(null);
+        assertThrows(
+                ServerException.class,
+                () -> SkillVersionRules.next(owned.skill(), release, head, "DRAFT"));
+        head.setDraftNumber(Integer.MAX_VALUE);
+        assertThrows(
+                ServerException.class,
+                () -> SkillVersionRules.next(owned.skill(), release, head, "DRAFT"));
+
+        List<SkillValidatedFile> oversized = new ArrayList<>();
+        for (int index = 0; index <= SkillPackageLimitConstant.MAX_FILE_COUNT; index++) {
+            oversized.add(file("f" + index + ".txt", "a"));
+        }
+        List<SkillPackageManifest> malformed =
+                List.of(
+                        new SkillPackageManifest(null, "x", List.of()),
+                        new SkillPackageManifest("   ", "x", List.of()),
+                        new SkillPackageManifest("root", "x", null),
+                        new SkillPackageManifest("root", "x", oversized),
+                        new SkillPackageManifest(
+                                "root", "x", java.util.Collections.singletonList(null)),
+                        new SkillPackageManifest(
+                                "root", "x", List.of(new SkillValidatedFile(null, "a".repeat(64), 1L))),
+                        new SkillPackageManifest(
+                                "root", "x", List.of(new SkillValidatedFile("a.txt", null, 1L))),
+                        new SkillPackageManifest(
+                                "root", "x", List.of(new SkillValidatedFile("a.txt", "short", 1L))),
+                        new SkillPackageManifest(
+                                "root",
+                                "x",
+                                List.of(new SkillValidatedFile("a.txt", "a".repeat(64), -1L))));
+        for (SkillPackageManifest bad : malformed) {
+            assertThrows(
+                    ServerException.class, () -> SkillManifestComparison.compare(null, bad));
+        }
     }
 
     private void updating() {

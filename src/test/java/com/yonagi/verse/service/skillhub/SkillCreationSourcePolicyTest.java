@@ -104,6 +104,73 @@ class SkillCreationSourcePolicyTest {
         assertThrows(ClientException.class, () -> policy.requirePreparing(owned));
     }
 
+    @Test
+    void initialSkillCreationAllowsDraftPreparationAndSkipsUpdateSourceValidation() {
+        owned.skill().setCurrentVersionId(null);
+        owned.skill().setStatus("DRAFT");
+        policy.requirePreparing(owned);
+        policy.validate(owned.skill(), "ZIP", null);
+        owned.skill().setStatus("ACTIVE");
+        assertThrows(ClientException.class, () -> policy.requirePreparing(owned));
+    }
+
+    @Test
+    void corruptedCreationVersionMetadataAndInvalidFixedSourceRequestsAreRejected() {
+        SkillVersionDO creation = versions.selectById(70L);
+        creation.setSkillId(99L);
+        assertThrows(ServerException.class, () -> policy.source(owned.skill()));
+        creation.setSkillId(20L);
+        creation.setVersionType("DRAFT");
+        assertThrows(ServerException.class, () -> policy.source(owned.skill()));
+        creation.setVersionType("RELEASE");
+        creation.setPublishedBy(null);
+        assertThrows(ServerException.class, () -> policy.source(owned.skill()));
+        creation.setPublishedBy(2L);
+        assertThrows(ServerException.class, () -> policy.source(owned.skill()));
+        creation.setPublishedBy(1L);
+        when(artifacts.selectById(40L)).thenReturn(null);
+        assertThrows(ServerException.class, () -> policy.source(owned.skill()));
+        when(artifacts.selectById(40L)).thenReturn(artifact);
+
+        // Non-GITHUB or incomplete fixed source cannot generate update request
+        artifact.setSourceType("ZIP");
+        assertThrows(ClientException.class, () -> policy.request(owned.skill(), 2L));
+        artifact.setSourceType("GITHUB");
+        artifact.setSourceJson(
+                json.encode(source(null, "BRANCH", "main", "a".repeat(40), "dir"), 8192));
+        assertThrows(ClientException.class, () -> policy.request(owned.skill(), 2L));
+        artifact.setSourceJson(
+                json.encode(source("1", "BRANCH", "main", "a".repeat(40), null), 8192));
+        assertThrows(ClientException.class, () -> policy.request(owned.skill(), 2L));
+        artifact.setSourceJson(
+                json.encode(source("1", "BRANCH", null, "a".repeat(40), "dir"), 8192));
+        assertThrows(ClientException.class, () -> policy.request(owned.skill(), 2L));
+        artifact.setSourceJson(
+                json.encode(source("1", "UNKNOWN", "main", "a".repeat(40), "dir"), 8192));
+        assertThrows(ServerException.class, () -> policy.request(owned.skill(), 2L));
+
+        // Actual DEFAULT normalizes to BRANCH and repositoryUrl drift is rejected
+        bind("BRANCH", "main", "a".repeat(40), "skills/review");
+        policy.validate(
+                owned.skill(),
+                "GITHUB",
+                json.encode(
+                        source("1", "DEFAULT", "main", "b".repeat(40), "skills/review"), 8192));
+        SkillSourceDTO movedUrl =
+                new SkillSourceDTO(
+                        1,
+                        "GITHUB",
+                        "https://github.com/other/repo",
+                        "1",
+                        "main",
+                        "BRANCH",
+                        "b".repeat(40),
+                        "skills/review");
+        assertThrows(
+                ClientException.class,
+                () -> policy.validate(owned.skill(), "GITHUB", json.encode(movedUrl, 8192)));
+    }
+
     private void bind(String type, String ref, String sha, String directory) {
         artifact.setSourceType("GITHUB");
         artifact.setSourceJson(json.encode(source("1", type, ref, sha, directory), 8192));

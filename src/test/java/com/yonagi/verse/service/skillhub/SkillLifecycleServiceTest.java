@@ -66,7 +66,17 @@ class SkillLifecycleServiceTest {
         assertEquals("OWNER_UNPUBLISHED", service.mine(1L, 1).items().getFirst().status());
         assertEquals("20", service.mine(1L, 1).items().getFirst().skillId());
         row.setDraftId(30L);
-        assertEquals("30", service.mine(1L, 1).items().getFirst().draftId());
+        row.setLatestReleaseAt(SkillTestFixture.now());
+        row.setLatestDraftVersion("v2-draft.1");
+        row.setLatestDraftAt(SkillTestFixture.now());
+        var item = service.mine(1L, 1).items().getFirst();
+        assertEquals("30", item.draftId());
+        assertEquals("v2-draft.1", item.latestDraftVersion());
+        assertEquals(
+                row.getLatestReleaseAt().atOffset(java.time.ZoneOffset.UTC),
+                item.latestReleaseAt());
+        assertEquals(
+                row.getLatestDraftAt().atOffset(java.time.ZoneOffset.UTC), item.latestDraftAt());
     }
 
     @Test

@@ -1,5 +1,6 @@
 package com.yonagi.verse.service.skillhub;
 
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.yonagi.verse.dao.entity.skillhub.SkillArtifactDO;
 import com.yonagi.verse.dao.entity.skillhub.SkillArtifactFileDO;
 import com.yonagi.verse.dao.entity.skillhub.SkillDraftDO;
@@ -11,9 +12,12 @@ import com.yonagi.verse.dao.mapper.skillhub.SkillDraftMapper;
 import com.yonagi.verse.dao.mapper.skillhub.SkillImportTaskMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -102,5 +106,27 @@ class SkillArtifactCleanupServiceTest {
         service.expireDraft(30L);
         verify(drafts, never()).updateById(any());
         verify(tasks, never()).update(any(), any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void eraseClosedDraftsScrubsAllPreparationFieldsOnlyForCancelledOrExpiredDrafts() {
+        service.eraseClosedDrafts(1L);
+        ArgumentCaptor<LambdaUpdateWrapper<SkillDraftDO>> captor =
+                ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+        verify(drafts).update(isNull(), captor.capture());
+        LambdaUpdateWrapper<SkillDraftDO> wrapper = captor.getValue();
+        String sqlSet = wrapper.getSqlSet();
+        assertTrue(sqlSet.contains("metadata_json="));
+        assertTrue(sqlSet.contains("version_label="));
+        assertTrue(sqlSet.contains("artifact_id="));
+        assertTrue(sqlSet.contains("release_notes="));
+        assertTrue(sqlSet.contains("source_version_id="));
+        assertTrue(sqlSet.contains("base_skill_revision="));
+        String segment = wrapper.getSqlSegment();
+        assertTrue(segment.contains("LIMIT 500"));
+        assertTrue(wrapper.getParamNameValuePairs().containsValue(1L));
+        assertTrue(wrapper.getParamNameValuePairs().containsValue("CANCELLED"));
+        assertTrue(wrapper.getParamNameValuePairs().containsValue("EXPIRED"));
     }
 }

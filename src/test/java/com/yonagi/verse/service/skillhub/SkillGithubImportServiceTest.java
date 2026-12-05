@@ -27,6 +27,8 @@ import java.util.List;
 class SkillGithubImportServiceTest {
     private static final ValidatorFactory VALIDATORS = Validation.buildDefaultValidatorFactory();
     private final SkillAccessPolicy access = mock(SkillAccessPolicy.class);
+    private final SkillCreationSourcePolicy creationSource = mock(SkillCreationSourcePolicy.class);
+    private final SkillVersionWorkspaceService workspace = mock(SkillVersionWorkspaceService.class);
     private final SkillImportTaskService tasks = mock(SkillImportTaskService.class);
     private final SkillImportTaskMapper taskMapper = mock(SkillImportTaskMapper.class);
     private final SkillGithubSourceMapper sources = mock(SkillGithubSourceMapper.class);
@@ -36,8 +38,8 @@ class SkillGithubImportServiceTest {
     private final SkillGithubImportService service =
             new SkillGithubImportService(
                     access,
-                    mock(SkillCreationSourcePolicy.class),
-                    mock(SkillVersionWorkspaceService.class),
+                    creationSource,
+                    workspace,
                     tasks,
                     taskMapper,
                     sources,
@@ -46,6 +48,7 @@ class SkillGithubImportServiceTest {
                     codec,
                     commands,
                     VALIDATORS.getValidator());
+    private final SkillDO skill = SkillTestFixture.skill();
     private final SkillDraftDO draft = SkillTestFixture.draft();
     private final SkillImportTaskDO task = SkillTestFixture.task();
     private final SkillGithubSourceDO source = new SkillGithubSourceDO();
@@ -62,8 +65,10 @@ class SkillGithubImportServiceTest {
         task.setStatus("WAITING_CONFIRMATION");
         task.setWaitUntil(SkillTestFixture.now().plusDays(1));
         source.setJobId(50L); source.setSourceOptionsJson(codec.encode(List.of(option), 32768));
-        when(access.lockDraft(1L, 30L)).thenReturn(new SkillOwnedDraft(SkillTestFixture.publisher(), SkillTestFixture.skill(), draft));
-        when(access.readDraft(1L, 30L)).thenReturn(new SkillOwnedDraft(SkillTestFixture.publisher(), SkillTestFixture.skill(), draft));
+        SkillOwnedDraft owned = new SkillOwnedDraft(SkillTestFixture.publisher(), skill, draft);
+        when(access.lockDraft(1L, 30L)).thenReturn(owned);
+        when(access.readDraft(1L, 30L)).thenReturn(owned);
+        when(workspace.read(1L, 20L)).thenReturn(owned);
         when(taskMapper.selectOne(any())).thenReturn(task); when(taskMapper.selectByIdForUpdate(50L)).thenReturn(task);
         when(sources.selectById(50L)).thenReturn(source);
         when(tasks.get(1L, 50L))
@@ -196,5 +201,39 @@ class SkillGithubImportServiceTest {
         assertEquals("c".repeat(64), result.scanDigest());
         assertTrue(service.candidates(1L, 50L, 2, 20).items().isEmpty());
         assertThrows(ClientException.class, () -> service.candidates(1L, 50L, 1, 500));
+    }
+
+    @Test
+    void updatingSkillRejectsManualSourceCreateAndUsesServerFixedSourceForUpdate() {
+        when(creationSource.updating(skill)).thenReturn(true);
+        assertThrows(
+                ClientException.class,
+                () ->
+                        service.create(
+                                1L,
+                                30L,
+                                new SkillGithubImportCreateReqDTO(
+                                        2L, "https://github.com/owner/repo", null, null, null),
+                                "key"));
+
+        when(creationSource.updating(skill)).thenReturn(false);
+        assertThrows(ClientException.class, () -> service.createUpdate(1L, 20L, 2L, "key"));
+
+        when(creationSource.updating(skill)).thenReturn(true);
+        SkillGithubSourceRequest fixedRequest =
+                new SkillGithubSourceRequest(
+                        "owner",
+                        "repo",
+                        "https://github.com/owner/repo",
+                        "BRANCH",
+                        "main",
+                        "skills/one");
+        when(creationSource.request(skill, 2L)).thenReturn(fixedRequest);
+        when(tasks.createGithub(1L, 30L, 2L, "update-key", fixedRequest)).thenReturn(50L);
+        when(sources.selectById(50L)).thenReturn(null);
+
+        SkillImportTaskRespDTO created = service.createUpdate(1L, 20L, 2L, "update-key");
+        assertEquals("50", created.jobId());
+        verify(sources).insert(any(SkillGithubSourceDO.class));
     }
 }
