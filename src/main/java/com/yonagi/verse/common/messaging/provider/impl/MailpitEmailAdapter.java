@@ -1,8 +1,8 @@
 package com.yonagi.verse.common.messaging.provider.impl;
 
-import com.yonagi.verse.common.config.MessagingProperties;
-import com.yonagi.verse.dto.req.EmailSendReqDTO;
-import com.yonagi.verse.dto.resp.MessageSubmissionRespDTO;
+import com.yonagi.verse.common.messaging.MessagingProperties;
+import com.yonagi.verse.common.messaging.model.EmailSendReqDTO;
+import com.yonagi.verse.common.messaging.model.MessageSubmissionRespDTO;
 import com.yonagi.verse.common.messaging.provider.EmailProvider;
 
 import org.springframework.mail.MailAuthenticationException;

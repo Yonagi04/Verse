@@ -1,6 +1,6 @@
 package com.yonagi.verse.common.messaging.provider.impl;
 
-import com.yonagi.verse.dto.resp.MessageSubmissionRespDTO;
+import com.yonagi.verse.common.messaging.model.MessageSubmissionRespDTO;
 
 import com.aliyun.tea.TeaException;
 

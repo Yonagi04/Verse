@@ -141,14 +141,18 @@ class QueryCatalogueCoverageTest {
         var scanner = new ClassPathScanningCandidateComponentProvider(false);
         scanner.addIncludeFilter(new AnnotationTypeFilter(RestController.class));
         Set<String> routes = new TreeSet<>();
-        for (var bean : scanner.findCandidateComponents("com.yonagi.verse.controller")) {
+        for (var bean : scanner.findCandidateComponents("com.yonagi.verse")) {
             Class<?> type = Class.forName(bean.getBeanClassName());
+            if (!QueryCacheTestSupport.isProductionClass(type)) {
+                continue;
+            }
             RequestMapping base = type.getAnnotation(RequestMapping.class);
+            String basePath = base != null && base.value().length > 0 ? base.value()[0] : "";
             for (var method : type.getDeclaredMethods()) {
                 GetMapping mapping = method.getAnnotation(GetMapping.class);
                 if (mapping == null) continue;
                 String[] paths = mapping.value().length == 0 ? new String[]{""} : mapping.value();
-                for (String path : paths) routes.add(base.value()[0] + path);
+                for (String path : paths) routes.add(basePath + path);
             }
         }
         Set<String> classified = new TreeSet<>(CORE.keySet()); classified.addAll(EXCEPTIONS);

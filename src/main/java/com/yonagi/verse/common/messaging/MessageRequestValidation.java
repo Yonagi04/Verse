@@ -1,6 +1,5 @@
 package com.yonagi.verse.common.messaging;
 
-import com.yonagi.verse.common.enums.MessagingErrorCode;
 import com.yonagi.verse.common.convention.exception.MessageSendException;
 
 import java.nio.charset.StandardCharsets;

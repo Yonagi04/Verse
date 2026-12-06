@@ -1,6 +1,5 @@
 package com.yonagi.verse.common.cache;
 
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.ibatis.executor.Executor;
 import org.apache.ibatis.cache.CacheKey;
@@ -13,11 +12,13 @@ import org.apache.ibatis.plugin.Invocation;
 import org.apache.ibatis.plugin.Signature;
 import org.apache.ibatis.session.ResultHandler;
 import org.apache.ibatis.session.RowBounds;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
@@ -31,7 +32,6 @@ import java.util.regex.Pattern;
 /** SQL 执行前统一失效，包含后台事件消费者与投影任务，避免遗漏写入口。 */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 @Intercepts({
         @Signature(type = Executor.class, method = "update", args = {MappedStatement.class, Object.class}),
         @Signature(type = Executor.class, method = "flushStatements", args = {}),
@@ -59,12 +59,35 @@ public class QueryWriteInterceptor implements Interceptor {
     private static final Pattern SCOPED_DELETE = Pattern.compile(
             "(?is)^\\s*delete\\s+from\\s+`?t_[a-z0-9_]+`?\\s+where\\b");
     private static final Pattern UNSAFE_SCOPED = Pattern.compile("(?is);|/\\*|--|#|\\bjoin\\b");
-    private static final String LAST_USED_SQL = "UPDATE t_api_key SET last_used_at = ? WHERE api_key_id = ? "
-            + "AND (last_used_at IS NULL OR last_used_at < ?)";
     private final QueryCache cache;
     private final QueryCatalogue catalogue;
     private final QueryFenceRecovery recovery;
+    private final Map<String, String> exemptions;
     private final Map<Executor, Mutation> sessions = Collections.synchronizedMap(new IdentityHashMap<>());
+
+    public QueryWriteInterceptor(QueryCache cache, QueryCatalogue catalogue, QueryFenceRecovery recovery) {
+        this(cache, catalogue, recovery, List.of());
+    }
+
+    @Autowired
+    public QueryWriteInterceptor(QueryCache cache, QueryCatalogue catalogue, QueryFenceRecovery recovery,
+                                 List<QueryWriteExemption> writeExemptions) {
+        this.cache = cache;
+        this.catalogue = catalogue;
+        this.recovery = recovery;
+        Map<String, String> registered = new HashMap<>();
+        if (writeExemptions != null) {
+            for (QueryWriteExemption exemption : writeExemptions) {
+                exemption.validate();
+                String statementId = exemption.statementId();
+                String normalizedSql = exemption.expectedNormalizedSql().replaceAll("\\s+", " ").trim();
+                if (registered.putIfAbsent(statementId, normalizedSql) != null) {
+                    throw new IllegalStateException("写缓存豁免声明重复注册: " + statementId);
+                }
+            }
+        }
+        this.exemptions = Map.copyOf(registered);
+    }
 
     static String table(String sql) {
         java.util.regex.Matcher matcher = TARGET.matcher(sql);
@@ -82,9 +105,9 @@ public class QueryWriteInterceptor implements Interceptor {
         }
         MappedStatement statement = (MappedStatement) invocation.getArgs()[0];
         String sql = statement.getBoundSql(invocation.getArgs()[1]).getSql();
-        // 最近使用时间由 Key 列表每次批量补充，不进入结果缓存；只豁免固定 SQL。
-        if (statement.getId().equals("com.yonagi.verse.dao.mapper.ApiKeyMapper.updateLastUsedAtIfLater")
-                && LAST_USED_SQL.equalsIgnoreCase(sql.replaceAll("\\s+", " ").trim())) {
+        String expectedExemptSql = exemptions.get(statement.getId());
+        if (expectedExemptSql != null
+                && expectedExemptSql.equalsIgnoreCase(sql.replaceAll("\\s+", " ").trim())) {
             return invocation.proceed();
         }
         String table = table(sql);

@@ -1,7 +1,6 @@
 package com.yonagi.verse.common.security;
 
 import com.yonagi.verse.common.convention.exception.ClientException;
-import com.yonagi.verse.service.WebSocketSessionService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.messaging.Message;
@@ -17,7 +16,7 @@ import org.springframework.stereotype.Component;
 @RequiredArgsConstructor
 @Slf4j
 public class WebSocketOutboundInterceptor implements ExecutorChannelInterceptor {
-    private final WebSocketSessionService sessions;
+    private final WebSocketSessionPort sessions;
 
     @Override
     public Message<?> beforeHandle(Message<?> message, MessageChannel channel, MessageHandler handler) {

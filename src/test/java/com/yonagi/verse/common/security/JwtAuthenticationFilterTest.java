@@ -1,10 +1,9 @@
 package com.yonagi.verse.common.security;
 
-import com.yonagi.verse.dao.projection.CurrentTenantState;
-import com.yonagi.verse.service.CurrentTenantStateService;
-import com.yonagi.verse.service.LoginSessionValidationService;
-import com.yonagi.verse.service.budget.CostReconciliationSessionService;
-import com.yonagi.verse.service.user.AccountAvailabilityService;
+import com.yonagi.verse.modules.identity.service.LoginSessionValidationService;
+import com.yonagi.verse.modules.budget.infra.adapter.CostReconciliationScopedSessionAuthAdapter;
+import com.yonagi.verse.modules.budget.service.CostReconciliationSessionService;
+import com.yonagi.verse.modules.identity.service.AccountAvailabilityService;
 import io.jsonwebtoken.Claims;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.FilterChain;
@@ -26,7 +25,7 @@ class JwtAuthenticationFilterTest {
 
     @Test
     void asyncDispatchStillRunsJwtAuthentication() {
-        Fixture fixture = fixture(new CurrentTenantState());
+        Fixture fixture = fixture(TenantContextPort.ActiveTenant.EMPTY);
         MockHttpServletRequest request = request();
         request.setDispatcherType(DispatcherType.ASYNC);
         AtomicReference<UserContext> captured = new AtomicReference<>();
@@ -49,7 +48,7 @@ class JwtAuthenticationFilterTest {
 
     @Test
     void rerankUsesApiKeyAuthentication() {
-        Fixture fixture = fixture(new CurrentTenantState());
+        Fixture fixture = fixture(TenantContextPort.ActiveTenant.EMPTY);
         MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/v1/rerank");
         request.setServletPath("/api/v1/rerank");
         assertTrue(fixture.filter.shouldNotFilter(request));
@@ -57,7 +56,7 @@ class JwtAuthenticationFilterTest {
 
     @Test
     void authenticatedUserWithoutTenantKeepsLoginButReceivesNoTenantAuthorities() throws Exception {
-        Fixture fixture = fixture(new CurrentTenantState());
+        Fixture fixture = fixture(TenantContextPort.ActiveTenant.EMPTY);
         AtomicReference<UserContext> captured = new AtomicReference<>();
         FilterChain chain = (request, response) -> {
             captured.set((UserContext) SecurityContextHolder.getContext().getAuthentication().getPrincipal());
@@ -73,8 +72,8 @@ class JwtAuthenticationFilterTest {
 
     @Test
     void sameTokenUsesLatestDatabaseTenantOnEveryRequest() throws Exception {
-        CurrentTenantStateService stateService = mock(CurrentTenantStateService.class);
-        when(stateService.resolveCurrentTenant(10L))
+        TenantContextPort stateService = mock(TenantContextPort.class);
+        when(stateService.resolveActiveTenant(10L))
                 .thenReturn(state(20L, "MEMBER"), state(30L, "ADMIN"));
         Fixture fixture = fixture(stateService);
         AtomicReference<Long> seen = new AtomicReference<>();
@@ -84,17 +83,17 @@ class JwtAuthenticationFilterTest {
         assertEquals(20L, seen.get());
         fixture.filter.doFilterInternal(request(), new MockHttpServletResponse(), chain);
         assertEquals(30L, seen.get());
-        verify(stateService, times(2)).resolveCurrentTenant(10L);
+        verify(stateService, times(2)).resolveActiveTenant(10L);
     }
 
-    private static Fixture fixture(CurrentTenantState state) {
-        CurrentTenantStateService service = mock(CurrentTenantStateService.class);
-        when(service.resolveCurrentTenant(10L)).thenReturn(state);
+    private static Fixture fixture(TenantContextPort.ActiveTenant state) {
+        TenantContextPort service = mock(TenantContextPort.class);
+        when(service.resolveActiveTenant(10L)).thenReturn(state);
         return fixture(service);
     }
 
     @SuppressWarnings("unchecked")
-    private static Fixture fixture(CurrentTenantStateService stateService) {
+    private static Fixture fixture(TenantContextPort stateService) {
         JwtUtil jwtUtil = mock(JwtUtil.class);
         Claims claims = mock(Claims.class);
         when(claims.getSubject()).thenReturn("10");
@@ -109,11 +108,11 @@ class JwtAuthenticationFilterTest {
         AccountAvailabilityService accounts = mock(AccountAvailabilityService.class);
         when(accounts.isAccountActive(10L)).thenReturn(true);
         return new Fixture(new JwtAuthenticationFilter(new LoginSessionValidationService(jwtUtil, redis, accounts),
-                stateService, mock(CostReconciliationSessionService.class)));
+                stateService, new CostReconciliationScopedSessionAuthAdapter(mock(CostReconciliationSessionService.class))));
     }
 
-    private static CurrentTenantState state(Long tenantId, String role) {
-        return new CurrentTenantState().setTenantId(tenantId).setRole(role);
+    private static TenantContextPort.ActiveTenant state(Long tenantId, String role) {
+        return new TenantContextPort.ActiveTenant(tenantId, role);
     }
 
     private static MockHttpServletRequest request() {

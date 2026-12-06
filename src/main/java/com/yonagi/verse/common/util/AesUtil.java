@@ -1,7 +1,7 @@
 package com.yonagi.verse.common.util;
 
+import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
 import com.yonagi.verse.common.convention.exception.ServerException;
-import com.yonagi.verse.common.enums.UserErrorCodeEnum;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -69,7 +69,7 @@ public class AesUtil {
 
             return Base64.getEncoder().encodeToString(combined);
         } catch (Exception e) {
-            throw new ServerException(UserErrorCodeEnum.USER_ENCRYPT_ERROR.message(), e, UserErrorCodeEnum.USER_ENCRYPT_ERROR);
+            throw new ServerException(BaseErrorCode.DATA_ENCRYPT_ERROR.message(), e, BaseErrorCode.DATA_ENCRYPT_ERROR);
         }
     }
 
@@ -101,7 +101,7 @@ public class AesUtil {
             byte[] plaintext = cipher.doFinal(encrypted);
             return new String(plaintext, StandardCharsets.UTF_8);
         } catch (Exception e) {
-            throw new ServerException(UserErrorCodeEnum.USER_DECRYPT_ERROR.message(), e, UserErrorCodeEnum.USER_DECRYPT_ERROR);
+            throw new ServerException(BaseErrorCode.DATA_DECRYPT_ERROR.message(), e, BaseErrorCode.DATA_DECRYPT_ERROR);
         }
     }
 
@@ -125,7 +125,7 @@ public class AesUtil {
             }
             return sb.toString();
         } catch (Exception e) {
-            throw new ServerException(UserErrorCodeEnum.USER_HASH_ERROR.message(), e, UserErrorCodeEnum.USER_HASH_ERROR);
+            throw new ServerException(BaseErrorCode.DATA_HASH_ERROR.message(), e, BaseErrorCode.DATA_HASH_ERROR);
         }
     }
 }

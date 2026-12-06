@@ -23,4 +23,6 @@ public @interface QueryCached {
     Class<? extends QueryDependencyResolver> dependencyResolver() default QueryDependencyResolver.class;
     /** 特殊业务策略；默认直接缓存方法返回值。 */
     Class<? extends QueryCacheBehavior> behavior() default QueryCacheBehavior.class;
+    /** 可选稳定指标与策略标识；留空时默认取 "SimpleClassName.methodName"。 */
+    String name() default "";
 }

@@ -1,9 +1,18 @@
 package com.yonagi.verse.common.cache;
 
+import com.yonagi.verse.modules.playground.infra.entity.PlaygroundWorkspaceDO;
+import com.yonagi.verse.modules.playground.infra.mapper.PlaygroundWorkspaceMapper;
+import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
+import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
+import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
+import com.yonagi.verse.modules.tenant.infra.mapper.UserTenantMapper;
+import com.yonagi.verse.modules.apikey.infra.entity.ApiKeyDO;
+import com.yonagi.verse.modules.apikey.infra.mapper.ApiKeyMapper;
+import com.yonagi.verse.modules.notification.infra.mapper.NotificationRecipientMapper;
 import org.junit.jupiter.api.Tag;
 
-import com.yonagi.verse.service.tenant.TenantAccessPolicy;
-import com.yonagi.verse.service.tenant.TenantQueryAccess;
+import com.yonagi.verse.modules.tenant.service.TenantAccessPolicy;
+import com.yonagi.verse.modules.tenant.api.TenantQueryAccess;
 
 import com.yonagi.verse.support.MySqlTestDatabase;
 import com.alibaba.fastjson2.TypeReference;
@@ -12,18 +21,16 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
-import com.yonagi.verse.dao.entity.*;
-import com.yonagi.verse.dao.mapper.*;
-import com.yonagi.verse.service.UserTenantService;
-import com.yonagi.verse.service.budget.CostBudgetService;
-import com.yonagi.verse.service.impl.ApiKeyServiceImpl;
+import com.yonagi.verse.modules.tenant.service.UserTenantService;
+import com.yonagi.verse.modules.budget.service.CostBudgetService;
+import com.yonagi.verse.modules.apikey.service.ApiKeyService;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.springframework.aop.aspectj.annotation.AspectJProxyFactory;
 import org.springframework.test.util.ReflectionTestUtils;
 import com.yonagi.verse.common.constant.RedisKeyConstant;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
-import com.yonagi.verse.common.enums.UserErrorCodeEnum;
+import com.yonagi.verse.modules.identity.api.UserErrorCodeEnum;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -183,15 +190,15 @@ class QueryCacheRedisTest {
     @Test void missingWorkbenchKindIsNegativeCachedAndCreationInvalidatesIt() {
         var tenants = mock(TenantAccessPolicy.class);
         var tenant = new TenantDO(); tenant.setPlaygroundEnabled(1);
-        when(tenants.requireContext(any(), eq(20L))).thenReturn(tenant);
+        when(tenants.requireContext(any(), eq(20L))).thenReturn(TenantAccessPolicy.toSnapshot(tenant));
         var workspaces = mock(PlaygroundWorkspaceMapper.class);
-        var access = new com.yonagi.verse.service.playground.PlaygroundAccessPolicy(tenants, workspaces);
-        var behavior = new com.yonagi.verse.service.playground.WorkbenchDetailCacheBehavior(access, cache);
+        var access = new com.yonagi.verse.modules.playground.service.PlaygroundAccessPolicy(tenants, workspaces);
+        var behavior = new com.yonagi.verse.modules.playground.service.WorkbenchDetailCacheBehavior(access, cache);
         var actor = new com.yonagi.verse.common.security.UserContext().setUserId(10L).setCurrentTenantId(20L);
         Object[] args = {actor, 20L, 30L};
         for (int i = 0; i < 3; i++) {
             ClientException error = assertThrows(ClientException.class, () -> behavior.supports(args));
-            assertEquals(com.yonagi.verse.common.enums.PlaygroundErrorCodeEnum.SESSION_NOT_FOUND.code(), error.getErrorCode());
+            assertEquals(com.yonagi.verse.modules.playground.domain.PlaygroundErrorCodeEnum.SESSION_NOT_FOUND.code(), error.getErrorCode());
         }
         verify(workspaces, times(1)).selectOne(any());
         String key = redis.opsForZSet().range(cache.indexKey("t_playground_workspace"), 0, -1).iterator().next();
@@ -300,9 +307,9 @@ class QueryCacheRedisTest {
         UserTenantDO member = new UserTenantDO(); member.setRole("ADMIN");
         when(tenants.selectOne(any())).thenReturn(tenant);
         when(members.selectOne(any())).thenReturn(member);
-        var domain = new com.yonagi.verse.service.playground.PlaygroundAccessPolicy(
+        var domain = new com.yonagi.verse.modules.playground.service.PlaygroundAccessPolicy(
                 new TenantAccessPolicy(tenants, members), mock(PlaygroundWorkspaceMapper.class));
-        var access = new com.yonagi.verse.service.playground.PlaygroundQueryAccess(domain);
+        var access = new com.yonagi.verse.modules.playground.service.PlaygroundQueryAccess(domain);
         var actor = new com.yonagi.verse.common.security.UserContext()
                 .setUserId(10L).setCurrentTenantId(20L).setRole("ADMIN");
         AtomicInteger loads = new AtomicInteger();
@@ -315,7 +322,7 @@ class QueryCacheRedisTest {
             ClientException error = assertThrows(ClientException.class, () -> cache.get("identity", prefix, key,
                     String.class, List.of("t_test"), 10000, check,
                     () -> { loads.incrementAndGet(); return "private"; }, value -> true));
-            assertEquals(com.yonagi.verse.common.enums.TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH.code(), error.getErrorCode());
+            assertEquals(com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH.code(), error.getErrorCode());
         }
         assertThrows(ClientException.class, () -> domain.requireEnabled(actor, 20L));
         assertEquals(1, loads.get());
@@ -330,18 +337,19 @@ class QueryCacheRedisTest {
     }
     @Test void actualServiceProxyCachesModelsAndSeparatesTenants() {
         var metadata = new org.apache.ibatis.builder.MapperBuilderAssistant(new com.baomidou.mybatisplus.core.MybatisConfiguration(), "proxy-cache");
-        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(metadata, com.yonagi.verse.dao.entity.LlmServiceDO.class);
-        var mapper = org.mockito.Mockito.mock(com.yonagi.verse.dao.mapper.LlmServiceMapper.class);
+        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(metadata, com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO.class);
+        var mapper = org.mockito.Mockito.mock(com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper.class);
         org.mockito.Mockito.when(mapper.countCallableService(org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong())).thenReturn(1);
-        var service = com.yonagi.verse.dao.entity.LlmServiceDO.builder().serviceId(10L).tenantId(20L)
+        var service = com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO.builder().serviceId(10L).tenantId(20L)
                 .name("alias").provider("custom").status(1).build(); service.setDelFlag(0);
         org.mockito.Mockito.when(mapper.selectOne(org.mockito.ArgumentMatchers.any())).thenReturn(service, service, null);
-        var resolver = new com.yonagi.verse.service.forward.impl.ModelResolverImpl(redis, mapper,
-                org.mockito.Mockito.mock(com.yonagi.verse.dao.mapper.LlmServiceCapabilityMapper.class),
-                new com.yonagi.verse.service.forward.AdapterRegistry(List.of()));
+        var availability = new com.yonagi.verse.modules.llm.service.ModelAvailabilityChecker(mapper);
+        var resolver = new com.yonagi.verse.modules.llm.service.DefaultModelResolver(redis, mapper,
+                org.mockito.Mockito.mock(com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper.class),
+                new com.yonagi.verse.modules.llm.infra.provider.AdapterRegistry(List.of()), availability);
         var factory = new org.springframework.aop.aspectj.annotation.AspectJProxyFactory(resolver);
-        factory.addAspect(QueryCacheTestSupport.aspect(cache));
-        com.yonagi.verse.service.forward.ModelResolver proxy = factory.getProxy();
+        factory.addAspect(QueryCacheTestSupport.aspect(cache, availability));
+        com.yonagi.verse.modules.llm.api.ModelResolver proxy = factory.getProxy();
         assertEquals("custom", proxy.resolve(20L, "alias").getProvider());
         assertEquals("custom", proxy.resolve(20L, "alias").getProvider());
         assertThrows(ClientException.class, () -> proxy.resolve(30L, "alias"));
@@ -351,23 +359,23 @@ class QueryCacheRedisTest {
 
     @Test void cachedPricingRulesRespectPeakAndHistoricalBoundaries() {
         var metadata = new org.apache.ibatis.builder.MapperBuilderAssistant(new com.baomidou.mybatisplus.core.MybatisConfiguration(), "pricing-cache");
-        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(metadata, com.yonagi.verse.dao.entity.LlmServicePricingDO.class);
-        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(metadata, com.yonagi.verse.dao.entity.LlmPricingPeakPeriodDO.class);
-        var current = new com.yonagi.verse.dao.entity.LlmServicePricingDO();
+        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(metadata, com.yonagi.verse.modules.llm.infra.entity.LlmServicePricingDO.class);
+        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(metadata, com.yonagi.verse.modules.llm.infra.entity.LlmPricingPeakPeriodDO.class);
+        var current = new com.yonagi.verse.modules.llm.infra.entity.LlmServicePricingDO();
         current.setPricingId(2L); current.setTenantId(20L); current.setServiceId(10L);
         current.setBillingMode("REQUEST"); current.setCurrency("CNY"); current.setBaseRequestPriceFen(java.math.BigDecimal.ONE);
         current.setEffectiveFrom(java.time.LocalDateTime.of(2026, 10, 5, 0, 0));
-        var old = new com.yonagi.verse.dao.entity.LlmServicePricingDO();
+        var old = new com.yonagi.verse.modules.llm.infra.entity.LlmServicePricingDO();
         old.setPricingId(1L); old.setBillingMode("REQUEST"); old.setCurrency("CNY"); old.setBaseRequestPriceFen(new java.math.BigDecimal("2"));
         old.setEffectiveFrom(java.time.LocalDateTime.of(2026, 1, 1, 0, 0)); old.setEffectiveTo(current.getEffectiveFrom());
-        var peak = new com.yonagi.verse.dao.entity.LlmPricingPeakPeriodDO(); peak.setPricingId(2L); peak.setPeriodId(3L);
+        var peak = new com.yonagi.verse.modules.llm.infra.entity.LlmPricingPeakPeriodDO(); peak.setPricingId(2L); peak.setPeriodId(3L);
         peak.setWeekdayMask(1); peak.setStartMinute(540); peak.setEndMinute(600); peak.setPeakRequestPriceFen(java.math.BigDecimal.TEN);
-        var prices = org.mockito.Mockito.mock(com.yonagi.verse.dao.mapper.LlmServicePricingMapper.class);
-        var peaks = org.mockito.Mockito.mock(com.yonagi.verse.dao.mapper.LlmPricingPeakPeriodMapper.class);
+        var prices = org.mockito.Mockito.mock(com.yonagi.verse.modules.llm.infra.mapper.LlmServicePricingMapper.class);
+        var peaks = org.mockito.Mockito.mock(com.yonagi.verse.modules.llm.infra.mapper.LlmPricingPeakPeriodMapper.class);
         org.mockito.Mockito.when(prices.selectList(org.mockito.ArgumentMatchers.any())).thenReturn(List.of(current, old));
         org.mockito.Mockito.when(peaks.selectList(org.mockito.ArgumentMatchers.any())).thenReturn(List.of(peak));
-        var resolver = new com.yonagi.verse.service.pricing.PricingResolver(prices, peaks, cache);
-        var zone = com.yonagi.verse.service.pricing.PricingResolver.SHANGHAI;
+        var resolver = new com.yonagi.verse.modules.llm.service.PricingResolver(prices, peaks, cache);
+        var zone = com.yonagi.verse.modules.llm.service.PricingResolver.SHANGHAI;
         assertEquals(java.math.BigDecimal.ONE, resolver.resolve(20L, 10L, java.time.LocalDateTime.of(2026, 10, 5, 8, 59).atZone(zone).toInstant()).requestPriceFen());
         assertEquals(java.math.BigDecimal.TEN, resolver.resolve(20L, 10L, java.time.LocalDateTime.of(2026, 10, 5, 9, 0).atZone(zone).toInstant()).requestPriceFen());
         assertEquals(java.math.BigDecimal.ONE, resolver.resolve(20L, 10L, java.time.LocalDateTime.of(2026, 10, 5, 10, 0).atZone(zone).toInstant()).requestPriceFen());
@@ -512,10 +520,10 @@ class QueryCacheRedisTest {
 
     @Test void notificationListCachesRepeatedFiltersAndSeparatesEveryQueryParameter() {
         var fixture = new NotificationListFixture();
-        var query = new com.yonagi.verse.dto.req.NotificationListReqDTO();
+        var query = new com.yonagi.verse.modules.notification.web.dto.NotificationListReqDTO();
         fixture.service.getNotificationList(10L, query);
         // 相同字段的新 DTO 也应命中缓存，而不是依赖对象身份。
-        fixture.service.getNotificationList(10L, new com.yonagi.verse.dto.req.NotificationListReqDTO());
+        fixture.service.getNotificationList(10L, new com.yonagi.verse.modules.notification.web.dto.NotificationListReqDTO());
         verify(fixture.mapper, times(1)).selectPageByUserIdAndStartTime(any(Page.class), anyLong(), anyLong(), any());
 
         query.setType("SYSTEM");
@@ -541,7 +549,7 @@ class QueryCacheRedisTest {
 
     @Test void notificationWritesInvalidateFilteredListCaches() throws Exception {
         var fixture = new NotificationListFixture();
-        var query = new com.yonagi.verse.dto.req.NotificationListReqDTO();
+        var query = new com.yonagi.verse.modules.notification.web.dto.NotificationListReqDTO();
         query.setIsRead(0);
         fixture.service.getNotificationList(10L, query);
         fixture.service.getNotificationList(10L, query);
@@ -566,20 +574,23 @@ class QueryCacheRedisTest {
     /** 使用真实缓存切面、DTO 键序列化与 Redis，统计实际回源次数。 */
     private class NotificationListFixture {
         final NotificationRecipientMapper mapper = mock(NotificationRecipientMapper.class);
-        final com.yonagi.verse.service.NotificationService service;
+        final com.yonagi.verse.modules.notification.service.NotificationService service;
 
         NotificationListFixture() {
             when(mapper.selectPageByUserIdAndStartTime(any(Page.class), anyLong(), anyLong(), any())).thenAnswer(call -> {
-                var query = (com.yonagi.verse.dto.req.NotificationListReqDTO) call.getArgument(3);
-                var record = new com.yonagi.verse.dto.resp.NotificationListRespDTO.NotificationInfo()
+                var requested = (Page<?>) call.getArgument(0);
+                var query = (com.yonagi.verse.modules.notification.infra.projection.NotificationListQuery) call.getArgument(3);
+                var record = new com.yonagi.verse.modules.notification.infra.projection.NotificationListProjection()
                         .setNotificationId(30L).setType(query.getType()).setSeverity(query.getSeverity())
                         .setIsRead(Integer.valueOf(1).equals(query.getIsRead()));
-                return new Page<com.yonagi.verse.dto.resp.NotificationListRespDTO.NotificationInfo>(query.getPageNum(), query.getPageSize())
+                return new Page<com.yonagi.verse.modules.notification.infra.projection.NotificationListProjection>(requested.getCurrent(), requested.getSize())
                         .setTotal(1).setRecords(List.of(record));
             });
-            var target = new com.yonagi.verse.service.impl.NotificationServiceImpl(mock(TenantAccessPolicy.class), mapper,
-                    mock(com.yonagi.verse.async.api.DomainEventPublisher.class), cache,
-                    mock(com.yonagi.verse.service.notification.NotificationCreationService.class));
+            var target = new com.yonagi.verse.modules.notification.service.NotificationService(
+                    mock(com.yonagi.verse.modules.notification.infra.mapper.NotificationMapper.class),
+                    mock(TenantAccessPolicy.class), mapper,
+                    mock(com.yonagi.verse.common.async.api.DomainEventPublisher.class), cache,
+                    mock(com.yonagi.verse.modules.notification.service.NotificationCreationService.class));
             var proxy = new AspectJProxyFactory(target);
             proxy.setProxyTargetClass(true);
             proxy.addAspect(QueryCacheTestSupport.aspect(cache));
@@ -593,7 +604,7 @@ class QueryCacheRedisTest {
         final TenantMapper tenants = mock(TenantMapper.class);
         final UserTenantMapper memberships = mock(UserTenantMapper.class);
         final ApiKeyDO key = new ApiKeyDO();
-        final ApiKeyServiceImpl service;
+        final ApiKeyService service;
         Date usedAt = new Date(1000);
         @SuppressWarnings("unchecked") KeyListFixture() {
             key.setApiKeyId(30L); key.setStatus(1); key.setName("original"); key.setKeyPrefix("sk_prefix");
@@ -617,15 +628,16 @@ class QueryCacheRedisTest {
                 ApiKeyDO current = new ApiKeyDO(); current.setApiKeyId(key.getApiKeyId()); current.setLastUsedAt(usedAt);
                 return List.of(current);
             });
-            var target = new ApiKeyServiceImpl(new TenantAccessPolicy(tenants, memberships),
+            var tenantAccess = new TenantAccessPolicy(tenants, memberships);
+            var assembler = new com.yonagi.verse.modules.apikey.service.ApiKeyListStateAssembler(tenantAccess, mapper);
+            var target = new ApiKeyService(mapper,
+                tenantAccess,
                 mock(CostBudgetService.class),
-                tenants,
-                users,
+                assembler,
                 redis);
-            ReflectionTestUtils.setField(target, "baseMapper", mapper);
-            var guard = new TenantQueryAccess(new TenantAccessPolicy(tenants, memberships));
+            var guard = new TenantQueryAccess(tenantAccess);
             var proxy = new AspectJProxyFactory(target); proxy.setProxyTargetClass(true);
-            proxy.addAspect(QueryCacheTestSupport.aspect(cache, guard)); service = proxy.getProxy();
+            proxy.addAspect(QueryCacheTestSupport.aspect(cache, guard, assembler)); service = proxy.getProxy();
         }
     }
 

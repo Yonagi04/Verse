@@ -1,23 +1,36 @@
 package com.yonagi.verse.common.cache;
 
+import com.yonagi.verse.common.resilience.CircuitBreaker;
+import com.yonagi.verse.modules.llm.api.ModelResolver;
+import com.yonagi.verse.modules.llm.domain.FallbackExecutor;
+import com.yonagi.verse.modules.llm.domain.RateLimiter;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmPricingPeakPeriodMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmServicePricingMapper;
+import com.yonagi.verse.modules.llm.infra.provider.AdapterRegistry;
+import com.yonagi.verse.modules.llm.infra.provider.NativeChatAdapters;
+import com.yonagi.verse.modules.llm.infra.provider.NativeEmbeddingAdapters;
+import com.yonagi.verse.modules.llm.infra.provider.RoutingProviderAdapter;
+import com.yonagi.verse.modules.llm.service.LiveModelBindingCacheBehavior;
+import com.yonagi.verse.modules.llm.service.LiveModelRouteCacheBehavior;
+import com.yonagi.verse.modules.llm.service.ModelAvailabilityChecker;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
+import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
 import org.junit.jupiter.api.Tag;
 
-import com.yonagi.verse.service.cache.HourlyCacheBehavior;
 import com.yonagi.verse.support.MySqlTestDatabase;
-import com.yonagi.verse.dao.mapper.*;
-import com.yonagi.verse.service.forward.*;
-import com.yonagi.verse.service.forward.impl.ModelResolverImpl;
-import com.yonagi.verse.service.impl.LlmForwardServiceImpl;
-import com.yonagi.verse.service.LlmForwardService;
-import com.yonagi.verse.service.budget.CostBudgetService;
-import com.yonagi.verse.service.pricing.PricingResolver;
-import com.yonagi.verse.service.pricing.CostCalculator;
-import com.yonagi.verse.service.usage.UsageNormalizerRegistry;
-import com.yonagi.verse.resilience.api.*;
-import com.yonagi.verse.resilience.impl.Resilience4jTimeLimiter;
+import com.yonagi.verse.modules.llm.service.DefaultModelResolver;
+import com.yonagi.verse.modules.llm.service.DefaultLlmForwardService;
+import com.yonagi.verse.modules.llm.api.LlmForwardService;
+import com.yonagi.verse.modules.budget.service.CostBudgetService;
+import com.yonagi.verse.modules.llm.service.PricingResolver;
+import com.yonagi.verse.modules.llm.api.CostCalculator;
+import com.yonagi.verse.modules.usage.api.UsageNormalizerRegistry;
+import com.yonagi.verse.modules.llm.infra.resilience.Resilience4jTimeLimiter;
 import com.yonagi.verse.common.util.AesUtil;
-import com.yonagi.verse.async.api.DomainEventPublisher;
-import com.yonagi.verse.async.api.TokenUsageEventPublisher;
+import com.yonagi.verse.common.async.api.DomainEventPublisher;
+import com.yonagi.verse.modules.usage.api.TokenUsageEventPublisher;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.*;
@@ -34,12 +47,13 @@ class CoreQueryCacheStartupTest {
             .withBean(AesUtil.class, () -> mock(AesUtil.class))
             .withBean(DomainEventPublisher.class, () -> mock(DomainEventPublisher.class))
             .withBean(TokenUsageEventPublisher.class, () -> mock(TokenUsageEventPublisher.class))
-            .withBean(com.yonagi.verse.service.budget.LlmCostBudgetLedger.class, () -> mock(com.yonagi.verse.service.budget.LlmCostBudgetLedger.class))
+            .withBean(com.yonagi.verse.modules.budget.service.LlmCostBudgetLedger.class, () -> mock(com.yonagi.verse.modules.budget.service.LlmCostBudgetLedger.class))
             .withBean(io.micrometer.core.instrument.MeterRegistry.class, () -> new io.micrometer.core.instrument.simple.SimpleMeterRegistry())
             .withBean(CostBudgetService.class, () -> mock(CostBudgetService.class))
-            .withBean(com.yonagi.verse.service.usage.user.UserModelUsageFactPublisher.class, () -> mock(com.yonagi.verse.service.usage.user.UserModelUsageFactPublisher.class))
+            .withBean(com.yonagi.verse.modules.usage.api.UserModelUsageFactPublisher.class, () -> mock(com.yonagi.verse.modules.usage.api.UserModelUsageFactPublisher.class))
             .withBean(RateLimiter.class, () -> mock(RateLimiter.class))
             .withBean(CircuitBreaker.class, () -> mock(CircuitBreaker.class))
+            .withBean(TenantAccessPort.class, () -> mock(TenantAccessPort.class))
             .withBean(FallbackExecutor.class, () -> mock(FallbackExecutor.class));
 
     private final ApplicationContextRunner context = dependencies
@@ -78,7 +92,9 @@ class CoreQueryCacheStartupTest {
     }
 
     @Configuration(proxyBeanMethods = false)
-    @org.mybatis.spring.annotation.MapperScan("com.yonagi.verse.dao.mapper")
+    @org.mybatis.spring.annotation.MapperScan(
+            basePackages = "com.yonagi.verse",
+            annotationClass = org.apache.ibatis.annotations.Mapper.class)
     @Import({QueryCache.class, QueryCacheProperties.class, QueryWriteInterceptor.class, QueryFenceRecovery.class})
     static class PersistenceConfiguration {
         @Bean(destroyMethod = "close")
@@ -89,10 +105,11 @@ class CoreQueryCacheStartupTest {
 
     @Configuration(proxyBeanMethods = false)
     @EnableAspectJAutoProxy(proxyTargetClass = true)
-    @ComponentScan(basePackageClasses = HourlyCacheBehavior.class)
-    @Import({QueryCatalogue.class, CoreQueryCacheAspect.class, ModelResolverImpl.class, AdapterRegistry.class,
+    @Import({QueryCatalogue.class, CoreQueryCacheAspect.class, NoQueryAccess.class, HourlyCacheBehavior.class,
+            ModelAvailabilityChecker.class, DefaultModelResolver.class,
+            LiveModelRouteCacheBehavior.class, LiveModelBindingCacheBehavior.class, AdapterRegistry.class,
             NativeChatAdapters.Registrations.class, NativeEmbeddingAdapters.Registrations.class,
-            RoutingProviderAdapter.class, LlmForwardServiceImpl.class, PricingResolver.class,
+            RoutingProviderAdapter.class, DefaultLlmForwardService.class, PricingResolver.class,
             CostCalculator.class, UsageNormalizerRegistry.class, Resilience4jTimeLimiter.class})
     static class StartupConfiguration { }
 }

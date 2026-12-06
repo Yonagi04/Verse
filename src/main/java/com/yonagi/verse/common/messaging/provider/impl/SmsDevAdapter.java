@@ -1,8 +1,8 @@
 package com.yonagi.verse.common.messaging.provider.impl;
 
 import com.yonagi.verse.common.messaging.SmsTemplateRenderer;
-import com.yonagi.verse.dto.req.SmsSendReqDTO;
-import com.yonagi.verse.dto.resp.MessageSubmissionRespDTO;
+import com.yonagi.verse.common.messaging.model.SmsSendReqDTO;
+import com.yonagi.verse.common.messaging.model.MessageSubmissionRespDTO;
 import com.yonagi.verse.common.messaging.provider.SmsProvider;
 
 import org.springframework.web.client.RestClient;

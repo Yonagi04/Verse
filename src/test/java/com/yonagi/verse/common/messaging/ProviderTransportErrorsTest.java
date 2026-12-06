@@ -1,8 +1,7 @@
 package com.yonagi.verse.common.messaging;
 
-import com.yonagi.verse.common.enums.MessageSubmissionStatus;
 import com.yonagi.verse.common.messaging.provider.impl.*;
-import com.yonagi.verse.dto.req.SmsSendReqDTO;
+import com.yonagi.verse.common.messaging.model.SmsSendReqDTO;
 import jakarta.mail.MessagingException;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.ByteArrayResource;

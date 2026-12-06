@@ -1,7 +1,7 @@
 package com.yonagi.verse.common.security;
 
+import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
 import com.yonagi.verse.common.convention.exception.ClientException;
-import com.yonagi.verse.common.enums.ExternalAuthErrorCodeEnum;
 import lombok.RequiredArgsConstructor;
 import org.redisson.api.RedissonClient;
 import org.springframework.stereotype.Component;
@@ -16,11 +16,13 @@ public class UserSecurityLocks {
     public <T> T withUser(Long userId, Supplier<T> action) {
         var lock = redisson.getLock("verse:user-security:" + userId);
         try {
-            if (!lock.tryLock(3, TimeUnit.SECONDS)) throw new ClientException(ExternalAuthErrorCodeEnum.FLOW_IN_PROGRESS);
+            if (!lock.tryLock(3, TimeUnit.SECONDS)) {
+                throw new ClientException(BaseErrorCode.SECURITY_FLOW_IN_PROGRESS);
+            }
             try { return action.get(); } finally { lock.unlock(); }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new ClientException(ExternalAuthErrorCodeEnum.FLOW_IN_PROGRESS);
+            throw new ClientException(BaseErrorCode.SECURITY_FLOW_IN_PROGRESS);
         }
     }
 }

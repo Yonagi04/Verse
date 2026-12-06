@@ -1,5 +1,6 @@
 package com.yonagi.verse.common.cache;
 
+import com.yonagi.verse.modules.apikey.infra.mapper.ApiKeyMapper;
 import org.apache.ibatis.executor.Executor;
 import org.apache.ibatis.mapping.*;
 import org.apache.ibatis.session.Configuration;
@@ -33,11 +34,12 @@ class QueryWriteInterceptorTest {
         QueryCache cache = mock(QueryCache.class); Executor db = mock(Executor.class);
         Executor intercepted = (Executor) QueryCacheTestSupport.interceptor(cache).plugin(db);
         Configuration c = new Configuration();
-        var s = new MappedStatement.Builder(c, "com.yonagi.verse.dao.mapper.ApiKeyMapper.updateLastUsedAtIfLater",
+        String statementId = ApiKeyMapper.class.getName() + ".updateLastUsedAtIfLater";
+        var s = new MappedStatement.Builder(c, statementId,
                 new StaticSqlSource(c, "UPDATE t_api_key SET last_used_at = ? WHERE api_key_id = ? AND (last_used_at IS NULL OR last_used_at < ?)"), SqlCommandType.UPDATE).build();
         intercepted.update(s, null);
         verifyNoInteractions(cache); verify(db).update(s, null);
-        var changed = new MappedStatement.Builder(c, "com.yonagi.verse.dao.mapper.ApiKeyMapper.updateLastUsedAtIfLater",
+        var changed = new MappedStatement.Builder(c, statementId,
                 new StaticSqlSource(c, "UPDATE t_api_key SET status=0"), SqlCommandType.UPDATE).build();
         intercepted.update(changed, null);
         verify(cache).beforeWrite(eq("t_api_key"), anyString());

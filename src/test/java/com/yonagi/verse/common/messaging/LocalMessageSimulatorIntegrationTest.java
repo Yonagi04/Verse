@@ -1,13 +1,13 @@
 package com.yonagi.verse.common.messaging;
 
+import com.yonagi.verse.common.messaging.model.EmailSendReqDTO;
+import com.yonagi.verse.common.messaging.model.SmsSendReqDTO;
 import org.junit.jupiter.api.Tag;
 
-import com.yonagi.verse.common.enums.MessageSubmissionStatus;
 
 import com.yonagi.verse.common.config.*;
 import com.yonagi.verse.common.messaging.provider.impl.*;
-import com.yonagi.verse.dto.req.*;
-import com.yonagi.verse.dto.resp.MessageSubmissionRespDTO;
+import com.yonagi.verse.common.messaging.model.MessageSubmissionRespDTO;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.core.io.DefaultResourceLoader;

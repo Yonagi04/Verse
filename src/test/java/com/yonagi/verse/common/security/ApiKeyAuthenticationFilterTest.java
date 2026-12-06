@@ -1,11 +1,12 @@
 package com.yonagi.verse.common.security;
 
-import com.yonagi.verse.dao.entity.ApiKeyDO;
+import com.yonagi.verse.modules.apikey.infra.entity.ApiKeyDO;
 import com.yonagi.verse.common.cache.QueryCache;
 import com.yonagi.verse.common.convention.exception.ServerException;
-import com.yonagi.verse.common.enums.LlmForwardErrorCodeEnum;
-import com.yonagi.verse.dao.mapper.ApiKeyMapper;
-import com.yonagi.verse.service.impl.ApiKeyUsageRecorder;
+import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
+import com.yonagi.verse.modules.apikey.infra.mapper.ApiKeyMapper;
+import com.yonagi.verse.modules.apikey.service.ApiKeyAuthenticator;
+import com.yonagi.verse.modules.apikey.service.ApiKeyUsageRecorder;
 import jakarta.servlet.FilterChain;
 import org.junit.jupiter.api.Test;
 import org.skyscreamer.jsonassert.JSONAssert;
@@ -36,7 +37,7 @@ class ApiKeyAuthenticationFilterTest {
 
     @Test
     void rerankRequiresApiKeyBeforeController() throws Exception {
-        ApiKeyAuthenticationFilter filter = new ApiKeyAuthenticationFilter(redis(), mock(ApiKeyMapper.class),
+        ApiKeyAuthenticationFilter filter = filter(redis(), mock(ApiKeyMapper.class),
                 mock(ApiKeyUsageRecorder.class));
         MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/v1/rerank");
         request.setServletPath("/api/v1/rerank");
@@ -58,7 +59,7 @@ class ApiKeyAuthenticationFilterTest {
         key.setStatus(1);
         when(mapper.selectOne(any())).thenReturn(key);
         when(mapper.selectAuthState(eq(30L), any())).thenReturn(key);
-        ApiKeyAuthenticationFilter filter = new ApiKeyAuthenticationFilter(redis(), mapper,
+        ApiKeyAuthenticationFilter filter = filter(redis(), mapper,
                 mock(ApiKeyUsageRecorder.class));
         MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/v1/rerank");
         request.setServletPath("/api/v1/rerank");
@@ -75,7 +76,7 @@ class ApiKeyAuthenticationFilterTest {
 
     @Test
     void rerankInvalidKeyDoesNotReachController() throws Exception {
-        ApiKeyAuthenticationFilter filter = new ApiKeyAuthenticationFilter(redis(), mock(ApiKeyMapper.class),
+        ApiKeyAuthenticationFilter filter = filter(redis(), mock(ApiKeyMapper.class),
                 mock(ApiKeyUsageRecorder.class));
         MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/v1/rerank");
         request.setServletPath("/api/v1/rerank");
@@ -98,7 +99,7 @@ class ApiKeyAuthenticationFilterTest {
         key.setStatus(1);
         when(mapper.selectOne(any())).thenReturn(key);
         when(mapper.selectAuthState(eq(30L), any())).thenReturn(key);
-        ApiKeyAuthenticationFilter filter = new ApiKeyAuthenticationFilter(redis(), mapper, recorder);
+        ApiKeyAuthenticationFilter filter = filter(redis(), mapper, recorder);
         FilterChain chain = (request, response) -> {
             assertEquals(30L, UserContextHolder.get().getApiKeyId());
             verify(recorder).record(eq(30L), any(Date.class));
@@ -113,7 +114,7 @@ class ApiKeyAuthenticationFilterTest {
     void invalidKeyDoesNotScheduleUsage() throws Exception {
         ApiKeyMapper mapper = mock(ApiKeyMapper.class);
         ApiKeyUsageRecorder recorder = mock(ApiKeyUsageRecorder.class);
-        ApiKeyAuthenticationFilter filter = new ApiKeyAuthenticationFilter(redis(), mapper, recorder);
+        ApiKeyAuthenticationFilter filter = filter(redis(), mapper, recorder);
         MockHttpServletResponse response = new MockHttpServletResponse();
 
         filter.doFilterInternal(request("Bearer sk_invalid"), response, (req, resp) -> {
@@ -146,7 +147,7 @@ class ApiKeyAuthenticationFilterTest {
         revoked.setApiKeyId(30L); revoked.setStatus(0);
         when(mapper.selectAuthState(eq(30L), any())).thenReturn(revoked);
         MockHttpServletResponse response = new MockHttpServletResponse();
-        new ApiKeyAuthenticationFilter(cache, mapper, mock(ApiKeyUsageRecorder.class))
+        filter(cache, mapper, mock(ApiKeyUsageRecorder.class))
                 .doFilterInternal(request("Bearer sk_valid"), response, (req, res) -> {
                     throw new AssertionError("revoked cached key reached controller");
                 });
@@ -162,7 +163,7 @@ class ApiKeyAuthenticationFilterTest {
                 .thenThrow(new ServerException("cache unavailable"));
         ApiKeyMapper mapper = mock(ApiKeyMapper.class);
         MockHttpServletResponse response = new MockHttpServletResponse();
-        new ApiKeyAuthenticationFilter(cache, mapper, mock(ApiKeyUsageRecorder.class))
+        filter(cache, mapper, mock(ApiKeyUsageRecorder.class))
                 .doFilterInternal(request("Bearer sk_valid"), response, (req, res) -> {
                     throw new AssertionError("unavailable cache reached controller");
                 });
@@ -173,6 +174,11 @@ class ApiKeyAuthenticationFilterTest {
                 "type":"server_error","code":"authentication_unavailable"}}
                 """, response.getContentAsString(), true);
         verifyNoInteractions(mapper);
+    }
+
+    private static ApiKeyAuthenticationFilter filter(QueryCache cache, ApiKeyMapper mapper,
+                                                     ApiKeyUsageRecorder recorder) {
+        return new ApiKeyAuthenticationFilter(new ApiKeyAuthenticator(cache, mapper, recorder));
     }
 
     private static MockHttpServletRequest request(String authorization) {

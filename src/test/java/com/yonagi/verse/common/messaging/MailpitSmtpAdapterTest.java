@@ -1,11 +1,9 @@
 package com.yonagi.verse.common.messaging;
 
-import com.yonagi.verse.common.enums.MessageSubmissionStatus;
 
-import com.yonagi.verse.common.config.MessagingProperties;
 import com.yonagi.verse.common.messaging.provider.impl.MailpitEmailAdapter;
-import com.yonagi.verse.dto.req.EmailSendReqDTO;
-import com.yonagi.verse.dto.resp.MessageSubmissionRespDTO;
+import com.yonagi.verse.common.messaging.model.EmailSendReqDTO;
+import com.yonagi.verse.common.messaging.model.MessageSubmissionRespDTO;
 import jakarta.mail.Session;
 import jakarta.mail.internet.MimeMessage;
 import org.junit.jupiter.api.Test;
