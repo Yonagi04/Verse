@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
-<mapper namespace="com.yonagi.verse.dao.mapper.skillhub.SkillPublicQueryMapper">
-    <resultMap id="publicView" type="com.yonagi.verse.dao.projection.SkillPublicProjection">
+<mapper namespace="com.yonagi.verse.modules.skillhub.infra.mapper.SkillPublicQueryMapper">
+    <resultMap id="publicView" type="com.yonagi.verse.modules.skillhub.infra.projection.SkillPublicProjection">
         <id column="skill_id" property="skillId"/>
         <result column="publisher_id" property="publisherId"/>
         <result column="owner_user_id" property="ownerUserId"/>
@@ -22,11 +22,11 @@
         <result column="source_type" property="sourceType"/>
         <result column="source_json" property="sourceJson"/>
     </resultMap>
-    <resultMap id="revisionTag" type="com.yonagi.verse.dao.projection.SkillRevisionTagProjection">
+    <resultMap id="revisionTag" type="com.yonagi.verse.modules.skillhub.infra.projection.SkillRevisionTagProjection">
         <result column="revision_id" property="revisionId"/>
         <result column="tag_id" property="tagId"/>
     </resultMap>
-    <resultMap id="option" type="com.yonagi.verse.dao.projection.SkillOptionProjection">
+    <resultMap id="option" type="com.yonagi.verse.modules.skillhub.infra.projection.SkillOptionProjection">
         <id column="id" property="id"/>
         <result column="name" property="name"/>
     </resultMap>
@@ -44,7 +44,7 @@
         JOIN t_skill_version v ON v.version_id=s.current_version_id AND v.skill_id=s.skill_id AND v.version_type='RELEASE'
     </sql>
     <sql id="availableJoins">
-        <include refid="com.yonagi.verse.dao.mapper.skillhub.SkillPublicQueryMapper.publishedJoins"/>
+        <include refid="com.yonagi.verse.modules.skillhub.infra.mapper.SkillPublicQueryMapper.publishedJoins"/>
         JOIN t_skill_artifact a ON a.artifact_id=v.artifact_id
     </sql>
     <sql id="accountAvailable">
@@ -52,7 +52,7 @@
     </sql>
     <sql id="available">
         s.status='ACTIVE' AND v.version_type='RELEASE' AND v.status='AVAILABLE' AND a.status='READY'
-        AND <include refid="com.yonagi.verse.dao.mapper.skillhub.SkillPublicQueryMapper.accountAvailable"/>
+        AND <include refid="com.yonagi.verse.modules.skillhub.infra.mapper.SkillPublicQueryMapper.accountAvailable"/>
     </sql>
     <sql id="filters">
         <if test="query.keyword != null">

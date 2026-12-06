@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
-<mapper namespace="com.yonagi.verse.dao.mapper.skillhub.SkillCommentMapper">
-    <resultMap id="comment" type="com.yonagi.verse.dao.entity.skillhub.SkillCommentDO">
+<mapper namespace="com.yonagi.verse.modules.skillhub.infra.mapper.SkillCommentMapper">
+    <resultMap id="comment" type="com.yonagi.verse.modules.skillhub.infra.entity.SkillCommentDO">
         <result column="comment_id" property="commentId"/>
         <result column="skill_id" property="skillId"/>
         <result column="author_user_id" property="authorUserId"/>
