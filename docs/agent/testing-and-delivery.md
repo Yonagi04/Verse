@@ -8,7 +8,8 @@
 
 - Service、应用用例和从 Service 提取的独立业务策略；
 - Controller 的 HTTP 契约、参数校验、鉴权接入、响应和错误语义；
-- 有实际算法、解析、转换、金额精度或边界分支的工具代码。
+- 有实际算法、解析、转换、金额精度或边界分支的工具代码；
+- 静态架构守卫 `ArchitectureRulesTest`（已批准例外：用于维护 ArchUnit 字节码边界与无环规则，不依赖外部基础设施）。
 
 默认禁止新增测试的对象：
 
@@ -138,7 +139,7 @@ DTO/DO、声明类、Mapper、Migration、SQL 和基础设施代码不因覆盖�
 1. Production Gate 运行 `mvn compile -q`。
 2. 开发过程中反复运行最小相关测试：`mvn test -Dtest=ClassName`。
 3. 修改完成运行所有受影响测试类和 `mvn compile -q`。
-4. 以下情况运行 `mvn test`：公共组件、配置、AOP、权限、事务、缓存、数据库 migration、异步/Outbox、Provider 注册或跨模块重构。
+4. 以下情况运行 `mvn test`：公共组件、配置、AOP、权限、事务、缓存、数据库 migration、异步/Outbox、Provider 注册或跨模块重构（`mvn test` 自动执行 `ArchitectureRulesTest` 全部 10 条硬阻断架构规则与 `QueryCatalogueCoverageTest`）。
 5. 需要覆盖率报告时运行 `mvn verify` 并读取实际报告。
 6. 交付制品或依赖/构建修改运行 `mvn clean package`。
 

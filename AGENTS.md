@@ -7,9 +7,11 @@ Verse 仓库的 Agent 开发入口。本文只保存高频、全局规则；专�
 
 - Java 21、Spring Boot 3.2、Maven、MyBatis-Plus、MySQL、Redisson。
 - 后端根包：`com.yonagi.verse`；前端位于 `D:\Code\verse-frontend`。
-- 控制器通常返回 `Result<T>`，成功使用 `Results.success(...)`；协议兼容的透传接口可以例外。
+- 后端采用统一的 **Modular Monolith（模块化单体）** 组织：`common/*` 为纯技术底座（禁止反向依赖任何业务模块），`modules/{domain}/{api,web,service,domain,infra,job}` 为 9 个无环业务模块（`identity`、`tenant`、`notification`、`apikey`、`usage`、`llm`、`budget`、`playground`、`skillhub`）。
+- 跨模块协作必须且只能依赖目标模块的 `modules.{domain}.api` 公开契约与 SPI，严禁跨模块直连对方 `infra/mapper`、`infra/entity` 或内部 `service`；相关约束由 `ArchitectureRulesTest`（10 条硬阻断 ArchUnit 规则）在 `mvn test` 中自动守卫。
+- 控制器位于 `modules.{domain}.web` 并通常返回 `Result<T>`，成功使用 `Results.success(...)`；协议兼容的透传接口可以例外。
 - 业务异常使用实现 `IErrorCode` 的领域错误码，并抛出 `ClientException` 或 `ServerException`。
-- DO 使用 `@TableName`；查询优先使用 MyBatis-Plus Lambda API。
+- DO 位于 `modules.{domain}.infra.entity` 并使用 `@TableName`；Mapper 位于 `modules.{domain}.infra.mapper` 并必须显式标注 `@Mapper`；查询优先使用 MyBatis-Plus Lambda API；禁止在 Service 上继承 `IService` / `ServiceImpl` 或创建无多实现价值的 1:1 `*ServiceImpl`。
 - DTO、DO 每个字段必须有简洁中文说明；注释解释业务原因、约束和取舍，不复述代码。
 - 保持公共契约和正确的项目惯例，但不得复制 God Class、跨层依赖、重复规则等历史缺陷。
 
@@ -58,7 +60,8 @@ Verse 仓库的 Agent 开发入口。本文只保存高频、全局规则；专�
 
 - Service、应用用例和从 Service 提取的独立业务规则，验证业务不变量、状态转换、权限决策和依赖失败；
 - Controller 的路由、参数校验、鉴权接入、响应结构和错误契约，使用 MockMvc/Spring MVC 测试；
-- 包含实际算法、解析、转换或边界逻辑的工具代码。
+- 包含实际算法、解析、转换或边界逻辑的工具代码；
+- 已批准的静态架构守卫 `ArchitectureRulesTest`（仅限纯字节码 ArchUnit 规则维护，不连接外部基础设施）。
 
 以下对象默认不新增测试，也不得为覆盖率机械生成一一对应的测试类：
 
