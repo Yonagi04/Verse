@@ -1,0 +1,137 @@
+package com.yonagi.verse.modules.tenant.service;
+
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.yonagi.verse.common.convention.exception.ClientException;
+import com.yonagi.verse.common.security.UserContext;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
+import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
+import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
+import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
+import com.yonagi.verse.modules.tenant.infra.mapper.UserTenantMapper;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Component;
+
+/** 租户读取资格的权威实现，跨当前租户读取由调用业务决定。 */
+@Component
+@RequiredArgsConstructor
+public class TenantAccessPolicy implements TenantAccessPort {
+    private final TenantMapper tenants;
+    private final UserTenantMapper memberships;
+
+    public TenantDO activeTenant(Long tenantId) {
+        if (tenantId == null) throw new ClientException(TenantErrorCodeEnum.TENANT_ID_IS_NULL);
+        TenantDO tenant = tenants.selectOne(Wrappers.lambdaQuery(TenantDO.class)
+                .eq(TenantDO::getTenantId, tenantId).eq(TenantDO::getStatus, 1).eq(TenantDO::getDelFlag, 0));
+        if (tenant == null) throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_EXIST);
+        return tenant;
+    }
+
+    /** 仅用于事务内权限校验，必须在获取用户、成员或预算锁之前调用。 */
+    public TenantDO lockActiveTenantForShareEntity(Long tenantId) {
+        if (tenantId == null) throw new ClientException(TenantErrorCodeEnum.TENANT_ID_IS_NULL);
+        TenantDO tenant = tenants.selectActiveTenantForShare(tenantId);
+        if (tenant == null) throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_EXIST);
+        return tenant;
+    }
+
+    public UserTenantDO membership(Long userId, Long tenantId) {
+        if (userId == null) throw new ClientException(TenantErrorCodeEnum.USER_ID_IS_NULL);
+        if (tenantId == null) throw new ClientException(TenantErrorCodeEnum.TENANT_ID_IS_NULL);
+        UserTenantDO relation = memberships.selectOne(Wrappers.lambdaQuery(UserTenantDO.class)
+                .eq(UserTenantDO::getUserId, userId).eq(UserTenantDO::getTenantId, tenantId)
+                .isNull(UserTenantDO::getLeftAt).in(UserTenantDO::getRole, "MEMBER", "ADMIN", "SUPER_ADMIN"));
+        if (relation == null) throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
+        return relation;
+    }
+
+    @Override
+    public void requireAdmin(Long userId, Long tenantId) {
+        requireMemberEntity(userId, tenantId);
+        if (!com.yonagi.verse.common.enums.RoleEnum.valueOf(membership(userId, tenantId).getRole()).isAdmin())
+            throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+    }
+
+    public TenantDO requireMemberEntity(Long userId, Long tenantId) {
+        TenantDO tenant = activeTenant(tenantId);
+        membership(userId, tenantId);
+        return tenant;
+    }
+
+    public TenantDO requireContextEntity(UserContext actor, Long tenantId) {
+        if (actor == null) throw new ClientException(TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH);
+        TenantDO tenant = activeTenant(tenantId);
+        UserTenantDO relation = membership(actor.getUserId(), tenantId);
+        if (actor.getRole() != null && !actor.getRole().equals(relation.getRole()))
+            throw new ClientException(TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH);
+        return tenant;
+    }
+
+    public TenantDO requireTeamMemberEntity(Long userId, Long tenantId) {
+        TenantDO tenant = requireTeamEntity(tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+        membership(userId, tenantId);
+        return tenant;
+    }
+
+    public TenantDO requireTeamEntity(Long tenantId, TenantErrorCodeEnum errorCode) {
+        TenantDO tenant = activeTenant(tenantId);
+        if (!"TEAM".equals(tenant.getType())) throw new ClientException(errorCode);
+        return tenant;
+    }
+
+    @Override
+    public TenantSnapshot requireActiveTenant(Long tenantId) {
+        return toSnapshot(activeTenant(tenantId));
+    }
+
+    @Override
+    public TenantSnapshot lockActiveTenantForShare(Long tenantId) {
+        return toSnapshot(lockActiveTenantForShareEntity(tenantId));
+    }
+
+    @Override
+    public TenantMembershipSnapshot requireMembership(Long userId, Long tenantId) {
+        return toMembershipSnapshot(membership(userId, tenantId));
+    }
+
+    @Override
+    public TenantSnapshot requireMember(Long userId, Long tenantId) {
+        return toSnapshot(requireMemberEntity(userId, tenantId));
+    }
+
+    @Override
+    public TenantSnapshot requireContext(UserContext actor, Long tenantId) {
+        return toSnapshot(requireContextEntity(actor, tenantId));
+    }
+
+    @Override
+    public TenantSnapshot requireTeamMember(Long userId, Long tenantId) {
+        return toSnapshot(requireTeamMemberEntity(userId, tenantId));
+    }
+
+    @Override
+    public TenantSnapshot requireTeam(Long tenantId, TenantErrorCodeEnum errorCode) {
+        return toSnapshot(requireTeamEntity(tenantId, errorCode));
+    }
+
+    public static TenantSnapshot toSnapshot(TenantDO tenant) {
+        return new TenantSnapshot(
+                tenant.getTenantId(),
+                tenant.getName(),
+                tenant.getType(),
+                tenant.getOwnerId(),
+                tenant.getStatus(),
+                tenant.getRateLimitRpm(),
+                tenant.getRateLimitTpm(),
+                tenant.getActivityRecordingEnabled(),
+                tenant.getPlaygroundEnabled(),
+                tenant.getAuditEnabled());
+    }
+
+    public static TenantMembershipSnapshot toMembershipSnapshot(UserTenantDO membership) {
+        return new TenantMembershipSnapshot(
+                membership.getUserId(),
+                membership.getTenantId(),
+                membership.getRole());
+    }
+}
