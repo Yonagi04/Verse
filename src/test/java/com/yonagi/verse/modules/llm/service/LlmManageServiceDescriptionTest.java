@@ -33,6 +33,8 @@ import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import java.lang.reflect.Method;
 import java.util.Arrays;
@@ -64,6 +66,7 @@ class LlmManageServiceDescriptionTest {
     private final TenantActivityRecorder activityRecorder = mock(TenantActivityRecorder.class);
     private final JwtUtil jwtUtil = mock(JwtUtil.class);
     private final UserMapper users = mock(UserMapper.class);
+    private final PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
     private LlmManageService service;
 
     @BeforeEach
@@ -72,6 +75,7 @@ class LlmManageServiceDescriptionTest {
                 new MapperBuilderAssistant(new MybatisConfiguration(), "llm-description-test"),
                 LlmServiceDO.class
         );
+        when(transactionManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
         service = new LlmManageService(llmServiceMapper,
                 com.yonagi.verse.support.AccessTestSupport.tenant(tenantMapper, userTenantService),
                 aesUtil,
@@ -82,7 +86,8 @@ class LlmManageServiceDescriptionTest {
                 metadataService,
                 mock(PricingConfigurationService.class),
                 activityRecorder,
-                capabilityMapper);
+                capabilityMapper,
+                transactionManager);
         when(tenantMapper.selectOne(any())).thenReturn(new TenantDO());
         when(userTenantService.isUserJoinedTenant(1L, 2L)).thenReturn(true);
         when(users.selectActiveUserForShare(1L)).thenReturn(new com.yonagi.verse.modules.identity.infra.entity.UserDO());
@@ -93,6 +98,7 @@ class LlmManageServiceDescriptionTest {
         RLock lock = mock(RLock.class);
         when(redissonClient.getLock(any())).thenReturn(lock);
         when(lock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+        when(lock.isHeldByCurrentThread()).thenReturn(true);
         when(llmServiceMapper.selectCount(any())).thenReturn(0L);
         when(llmServiceMapper.insert(any())).thenReturn(1);
         when(aesUtil.encrypt("secret")).thenReturn("encrypted");

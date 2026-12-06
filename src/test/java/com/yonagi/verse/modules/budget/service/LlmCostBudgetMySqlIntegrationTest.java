@@ -241,6 +241,7 @@ class LlmCostBudgetMySqlIntegrationTest {
         when(redis.getLock(anyString())).thenReturn(lock);
         try { when(lock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(true); }
         catch (InterruptedException failure) { throw new AssertionError(failure); }
+        when(lock.isHeldByCurrentThread()).thenReturn(true);
         var aes = mock(com.yonagi.verse.common.util.AesUtil.class);
         when(aes.encrypt(anyString())).thenReturn("encrypted");
         var models = new com.yonagi.verse.modules.llm.service.LlmManageService(
@@ -250,7 +251,8 @@ class LlmCostBudgetMySqlIntegrationTest {
                 mock(org.springframework.data.redis.core.StringRedisTemplate.class),
                 new com.yonagi.verse.modules.identity.infra.adapter.UserDirectoryAdapter(users),
                 mock(com.yonagi.verse.common.security.JwtUtil.class), redis, mock(LlmMetadataService.class), pricing,
-                mock(com.yonagi.verse.modules.tenant.service.TenantActivityRecorder.class), map(LlmServiceCapabilityMapper.class));
+                mock(com.yonagi.verse.modules.tenant.service.TenantActivityRecorder.class),
+                map(LlmServiceCapabilityMapper.class), manager);
         models.setCostConfiguration(config);
         return models;
     }

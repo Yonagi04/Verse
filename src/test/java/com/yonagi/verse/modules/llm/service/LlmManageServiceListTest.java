@@ -23,6 +23,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.util.List;
 import java.util.Map;
@@ -45,7 +46,7 @@ class LlmManageServiceListTest {
         service = new LlmManageService(mapper, access,
                 mock(AesUtil.class), mock(StringRedisTemplate.class), mock(com.yonagi.verse.modules.identity.api.UserDirectoryPort.class), mock(JwtUtil.class),
                 mock(RedissonClient.class), metadata, mock(PricingConfigurationService.class),
-                mock(TenantActivityRecorder.class), capabilities);
+                mock(TenantActivityRecorder.class), capabilities, mock(PlatformTransactionManager.class));
     }
 
     @Test

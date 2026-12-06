@@ -22,6 +22,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -61,7 +62,8 @@ class LlmManageServiceInfoTest {
                 mock(LlmMetadataService.class),
                 mock(PricingConfigurationService.class),
                 mock(TenantActivityRecorder.class),
-                mock(LlmServiceCapabilityMapper.class));
+                mock(LlmServiceCapabilityMapper.class),
+                mock(PlatformTransactionManager.class));
         when(tenantMapper.selectOne(any())).thenReturn(new TenantDO());
         when(userTenantService.isUserJoinedTenant(1L, 2L)).thenReturn(true);
         when(aesUtil.decrypt("encrypted")).thenReturn("sk-test-secret");
