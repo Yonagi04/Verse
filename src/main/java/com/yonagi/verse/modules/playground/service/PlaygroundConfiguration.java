@@ -1,0 +1,125 @@
+package com.yonagi.verse.modules.playground.service;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.yonagi.verse.common.convention.exception.ClientException;
+import com.yonagi.verse.modules.playground.domain.PlaygroundErrorCodeEnum;
+import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import com.yonagi.verse.common.util.JsonNumbers;
+import com.yonagi.verse.modules.llm.api.LlmModelReadPort;
+import com.yonagi.verse.modules.llm.api.PlaygroundModelParameterPolicy;
+import com.yonagi.verse.modules.playground.web.dto.WorkbenchTypes.CapabilitiesVO;
+import com.yonagi.verse.modules.playground.web.dto.WorkbenchTypes.ConfigDTO;
+import com.yonagi.verse.modules.playground.web.dto.WorkbenchTypes.LaneDTO;
+import com.yonagi.verse.modules.playground.web.dto.WorkbenchTypes.RangeVO;
+import com.yonagi.verse.modules.playground.web.dto.WorkbenchTypes.RunConfigDTO;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.regex.Pattern;
+
+/** 工作台配置规范化及模型级参数范围规则。 */
+public final class PlaygroundConfiguration {
+    private static final Pattern SERVICE_ID = Pattern.compile("[1-9][0-9]{0,18}");
+
+    private PlaygroundConfiguration() {
+    }
+
+    /** 生成独立规范化配置；调用方栏位不会被生成标识或默认值原地改写。 */
+    public static ConfigDTO normalize(ConfigDTO input) {
+        if (input == null || input.getLanes() == null || input.getLanes().isEmpty() || input.getLanes().size() > 3) {
+            throw invalid();
+        }
+        Set<String> ids = new HashSet<>();
+        List<LaneDTO> lanes = new ArrayList<>();
+        for (LaneDTO lane : input.getLanes()) {
+            if (lane == null) {
+                throw invalid();
+            }
+            String id = normalizedLaneId(lane.getLaneId());
+            String serviceId = lane.getServiceId();
+            if (!ids.add(id) || serviceId == null || !SERVICE_ID.matcher(serviceId).matches()) {
+                throw invalid();
+            }
+            try {
+                Long.parseLong(serviceId);
+            } catch (NumberFormatException ex) {
+                throw invalid();
+            }
+            RunConfigDTO run = lane.getConfig();
+            if (run != null && run.getSystem() != null && run.getSystem().length() > 100_000) {
+                throw invalid();
+            }
+            RunConfigDTO copy = run == null ? new RunConfigDTO()
+                    : new RunConfigDTO(run.getSystem(), run.getTemperature(), run.getTopP(), run.getMaxTokens());
+            lanes.add(new LaneDTO(id, serviceId, copy));
+        }
+        boolean synced = !Boolean.FALSE.equals(input.getSynced());
+        if (synced && lanes.stream().anyMatch(lane -> !lanes.getFirst().getConfig().equals(lane.getConfig()))) {
+            throw invalid();
+        }
+        return new ConfigDTO(lanes, synced, input.getPresetId(), input.getPresetVersion());
+    }
+
+    private static String normalizedLaneId(String id) {
+        if (id == null) {
+            return UUID.randomUUID().toString();
+        }
+        if (id.length() != 36) {
+            throw invalid();
+        }
+        try {
+            return UUID.fromString(id).toString();
+        } catch (IllegalArgumentException ex) {
+            throw invalid();
+        }
+    }
+
+    /** 提取显式能力；非法历史 Token 上限不发布，工作台上限独立于普通 API。 */
+    public static CapabilitiesVO capabilities(LlmModelReadPort.LlmModelView service, UpstreamProtocol protocol) {
+        return capabilities(service.providerSettings(), protocol);
+    }
+
+    /** 按厂商扩展配置 JSON 提取显式工作台能力。 */
+    public static CapabilitiesVO capabilities(String providerSettings, UpstreamProtocol protocol) {
+        PlaygroundModelParameterPolicy.ModelCapabilities caps = PlaygroundModelParameterPolicy.capabilities(
+                providerSettings, protocol);
+        return new CapabilitiesVO(
+                caps.system(),
+                caps.temperature() == null ? null : new RangeVO(caps.temperature().min(), caps.temperature().max()),
+                caps.topP() == null ? null : new RangeVO(caps.topP().min(), caps.topP().max()),
+                caps.maxTokens());
+    }
+
+    /** 适配内部转发参数，业务判断由同一工作台规则完成。 */
+    public static Map<String, Object> parameters(Map<String, ?> config, CapabilitiesVO caps) {
+        return PlaygroundModelParameterPolicy.parameters(config, toPolicyCapabilities(caps));
+    }
+
+    /** 生成内部上游参数；Token 必须是能力上界内的精确正整数。 */
+    public static Map<String, Object> parameters(RunConfigDTO config, CapabilitiesVO caps) {
+        return PlaygroundModelParameterPolicy.parameters(
+                config.getSystem(), config.getTemperature(), config.getTopP(), config.getMaxTokens(),
+                toPolicyCapabilities(caps));
+    }
+
+    private static PlaygroundModelParameterPolicy.ModelCapabilities toPolicyCapabilities(CapabilitiesVO caps) {
+        return new PlaygroundModelParameterPolicy.ModelCapabilities(
+                Boolean.TRUE.equals(caps.getSystem()),
+                caps.getTemperature() == null ? null
+                        : new PlaygroundModelParameterPolicy.ParameterRange(caps.getTemperature().getMin(), caps.getTemperature().getMax()),
+                caps.getTopP() == null ? null
+                        : new PlaygroundModelParameterPolicy.ParameterRange(caps.getTopP().getMin(), caps.getTopP().getMax()),
+                caps.getMaxTokens());
+    }
+
+    /** 统一安全配置错误，不暴露解析细节和用户正文。 */
+    public static ClientException invalid() {
+        return new ClientException(PlaygroundErrorCodeEnum.INVALID_CONFIG);
+    }
+}
