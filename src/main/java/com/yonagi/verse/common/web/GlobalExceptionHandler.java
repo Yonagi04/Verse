@@ -11,10 +11,13 @@ import org.springframework.security.core.AuthenticationException;
 import org.springframework.stereotype.Component;
 import org.springframework.validation.BindingResult;
 import org.springframework.validation.FieldError;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.MultipartException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.HandlerMapping;
 
@@ -116,6 +119,38 @@ public class GlobalExceptionHandler {
                 request.getMethod(), routePattern(request), ex.getMaxUploadSize());
         return Results.failure(BaseErrorCode.UPLOAD_FILE_SIZE_EXCEED.code(),
                 BaseErrorCode.UPLOAD_FILE_SIZE_EXCEED.message());
+    }
+
+    /**
+     * 拦截缺失必填 multipart 文件分片异常，归类为客户端错误而非未知系统异常。
+     */
+    @ExceptionHandler(value = {MissingServletRequestPartException.class})
+    public Result<Void> handleMissingServletRequestPartException(HttpServletRequest request,
+                                                                 MissingServletRequestPartException ex) {
+        log.warn("[{}] {} 缺少上传文件分片: part={}",
+                request.getMethod(), routePattern(request), ex.getRequestPartName());
+        return Results.failure(BaseErrorCode.CLIENT_ERROR.code(), "缺少必填的上传文件参数");
+    }
+
+    /**
+     * 拦截非超限的畸形 multipart 请求异常（如缺少 boundary 或非法 multipart 报文）。
+     */
+    @ExceptionHandler(value = {MultipartException.class})
+    public Result<Void> handleMultipartException(HttpServletRequest request, MultipartException ex) {
+        log.warn("[{}] {} 文件上传请求格式不正确: type={}",
+                request.getMethod(), routePattern(request), ex.getClass().getSimpleName());
+        return Results.failure(BaseErrorCode.CLIENT_ERROR.code(), "文件上传请求格式不正确");
+    }
+
+    /**
+     * 拦截不支持的 Content-Type 协议错误，避免落入未知系统异常。
+     */
+    @ExceptionHandler(value = {HttpMediaTypeNotSupportedException.class})
+    public Result<Void> handleHttpMediaTypeNotSupportedException(HttpServletRequest request,
+                                                                 HttpMediaTypeNotSupportedException ex) {
+        log.warn("[{}] {} 请求内容类型不支持: type={}",
+                request.getMethod(), routePattern(request), ex.getClass().getSimpleName());
+        return Results.failure(BaseErrorCode.CLIENT_ERROR.code(), "请求内容类型不支持");
     }
 
     /** 将可处理的未知异常转换为通用失败，致命错误继续传播。 */
