@@ -48,6 +48,7 @@
         <snakeyaml.version>2.5</snakeyaml.version>
         <aliyun-sms.version>4.6.0</aliyun-sms.version>
         <aliyun-dm.version>1.12.3</aliyun-dm.version>
+        <archunit.version>1.4.1</archunit.version>
     </properties>
 
     <dependencies>
@@ -265,6 +266,13 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>com.tngtech.archunit</groupId>
+            <artifactId>archunit-junit5</artifactId>
+            <version>${archunit.version}</version>
             <scope>test</scope>
         </dependency>
     </dependencies>
