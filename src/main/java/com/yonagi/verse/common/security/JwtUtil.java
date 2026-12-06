@@ -22,12 +22,27 @@ import java.util.Date;
 @Component
 public class JwtUtil {
 
+    private static final int MIN_SECRET_BYTES = 32;
+
     private final SecretKey secretKey;
     private final long expiration;
 
     public JwtUtil(@Value("${verse.security.jwt.secret}") String secret,
                    @Value("${verse.security.jwt.expiration}") long expiration) {
-        this.secretKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+        if (secret == null || secret.isBlank()) {
+            throw new IllegalArgumentException("verse.security.jwt.secret must not be blank");
+        }
+        if (!secret.equals(secret.trim())) {
+            throw new IllegalArgumentException(
+                    "verse.security.jwt.secret must not contain leading or trailing whitespace");
+        }
+        byte[] keyBytes = secret.getBytes(StandardCharsets.UTF_8);
+        if (keyBytes.length < MIN_SECRET_BYTES) {
+            throw new IllegalArgumentException(
+                    "verse.security.jwt.secret must be at least " + MIN_SECRET_BYTES
+                            + " UTF-8 bytes, got " + keyBytes.length);
+        }
+        this.secretKey = Keys.hmacShaKeyFor(keyBytes);
         this.expiration = expiration;
     }
 

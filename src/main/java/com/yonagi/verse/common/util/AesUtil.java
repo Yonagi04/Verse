@@ -26,6 +26,8 @@ public class AesUtil {
     private static final String AES_ALGORITHM = "AES/GCM/NoPadding";
     private static final int GCM_NONCE_LENGTH = 12; // bytes
     private static final int GCM_TAG_LENGTH = 128;  // bits
+    private static final int AES_KEY_BYTES = 32;
+    private static final int MIN_PEPPER_BYTES = 16;
 
     private final SecretKey secretKey;
     private final byte[] pepper;
@@ -34,13 +36,33 @@ public class AesUtil {
     public AesUtil(
             @Value("${verse.security.encryption.aes-key}") String base64Key,
             @Value("${verse.security.encryption.hash-pepper}") String base64Pepper) {
-        byte[] keyBytes = Base64.getDecoder().decode(base64Key);
-        if (keyBytes.length != 32) {
+        byte[] keyBytes = decodeSecret(base64Key, "AES key");
+        if (keyBytes.length != AES_KEY_BYTES) {
             throw new IllegalArgumentException("AES key must be 32 bytes (256 bits), got " + keyBytes.length);
         }
+        byte[] pepperBytes = decodeSecret(base64Pepper, "Hash pepper");
+        if (pepperBytes.length < MIN_PEPPER_BYTES) {
+            throw new IllegalArgumentException(
+                    "Hash pepper must be at least 16 bytes (128 bits), got " + pepperBytes.length);
+        }
         this.secretKey = new SecretKeySpec(keyBytes, "AES");
-        this.pepper = Base64.getDecoder().decode(base64Pepper);
+        this.pepper = pepperBytes;
         this.secureRandom = new SecureRandom();
+    }
+
+    private static byte[] decodeSecret(String base64Value, String label) {
+        if (base64Value == null || base64Value.isBlank()) {
+            throw new IllegalArgumentException(label + " must not be blank");
+        }
+        if (!base64Value.equals(base64Value.trim())) {
+            throw new IllegalArgumentException(label + " must not contain leading or trailing whitespace");
+        }
+        try {
+            return Base64.getDecoder().decode(base64Value);
+        } catch (IllegalArgumentException ex) {
+            // 脱敏包装，避免 JDK Base64 异常消息回显原始密钥中的非法字符。
+            throw new IllegalArgumentException(label + " must be valid Base64 encoding");
+        }
     }
 
     /**

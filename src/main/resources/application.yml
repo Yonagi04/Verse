@@ -38,6 +38,12 @@ server:
   port: 8080
 
 verse:
+  scheduling:
+    # 默认线程数适配生产 Hikari 10 连接池，实现快中继与慢维护隔离；dev 环境在 application-dev.yml 降配。
+    relay-pool-size: 3
+    maintenance-pool-size: 2
+    default-pool-size: 1
+    await-termination-seconds: 10
   query-cache:
     # 收藏先部署读写解析器；核验全部写入者并停写换代后，再统一切换为 ACTIVE。
     scope-table-modes:
@@ -146,7 +152,7 @@ verse:
       preview-length: 20
     cost-reconciliation:
       # 部署预检完成后显式开启，不能用默认延迟等级冒充已验证 Broker。
-      broker-preflight-verified: ${COST_RECONCILIATION_BROKER_VERIFIED:true}
+      broker-preflight-verified: ${COST_RECONCILIATION_BROKER_VERIFIED:false}
       task-topic: ${COST_RECONCILIATION_TASK_TOPIC:verse-cost-reconciliation-task}
       control-topic: ${COST_RECONCILIATION_CONTROL_TOPIC:verse-cost-reconciliation-control}
       task-group: ${COST_RECONCILIATION_TASK_GROUP:verse-cost-reconciliation-task}
@@ -162,14 +168,15 @@ verse:
     tenant-settings-confirmation:
       secret: ${TENANT_SETTINGS_CONFIRMATION_SECRET:}
     jwt:
-      secret: ${JWT_SECRET:your-256-bit-secret-key-change-in-production}
+      # 非 dev 环境必须通过环境变量注入高熵随机密钥（UTF-8 >= 32 字节）；本地开发默认值仅在 application-dev.yml 提供。
+      secret: ${JWT_SECRET}
       expiration: 86400000
     encryption:
-      # AES 密钥，这里是开发环境的示例，实际使用中请更换为安全的随机密钥
-      aes-key: ${AES_KEY:8EbY4aJDfFyuf2Vg1on5tQQvZZst+uy0p3evu04CvJc=}
-      hash-pepper: ${HASH_PEPPER:kCtFFuFhJn+V8SGqCiXlJg==}
+      # 非 dev 环境必须通过环境变量注入安全的随机密钥；本地开发默认值仅在 application-dev.yml 提供。
+      aes-key: ${AES_KEY}
+      hash-pepper: ${HASH_PEPPER}
     # JWT 认证白名单（不走 JWT 鉴权，如 LLM 调用接口使用 API Key 独立认证）
-    ignore-paths: /api/v1/user/hasUsername,/api/v1/users/register,/api/v1/users/login,/api/v1/users/password/**,/api/v1/tenants/invites/**/info,/api/v1/openai/**,/api/v1/rerank,/ws/**
+    ignore-paths: /api/v1/users/hasUsername,/api/v1/users/register,/api/v1/users/login,/api/v1/users/password/**,/api/v1/tenants/invites/**/info,/api/v1/openai/**,/api/v1/rerank,/ws/**
   tenant:
     max-invite-code-per-day: 10
     max-notification-send-per-day: 5
