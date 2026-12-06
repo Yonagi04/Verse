@@ -6,6 +6,7 @@ import com.yonagi.verse.modules.budget.infra.mapper.CostBudgetInvocationMapper;
 import com.yonagi.verse.modules.budget.infra.mapper.CostBudgetSettlementMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -19,7 +20,7 @@ public class CostBudgetRecoveryJob {
     private final CostBudgetInvocationMapper invocations;
     private final CostReconciliationTracking reconciliation;
     // 日常恢复保留固定间隔，重放待结算快照并续约执行心跳。
-    @Scheduled(fixedDelay = 10_000)
+    @Scheduled(fixedDelay = 10_000, scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void recover() {
         try {
             service.retryUnsentCleanup();

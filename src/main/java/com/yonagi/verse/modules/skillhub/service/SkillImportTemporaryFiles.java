@@ -9,6 +9,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Instant;
 import lombok.extern.slf4j.Slf4j;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -69,7 +70,7 @@ public class SkillImportTemporaryFiles {
     }
 
     /** 执行最多120秒；20分钟前遗留文件不可能仍属于有效执行代次。 */
-    @Scheduled(fixedDelay = 60000L)
+    @Scheduled(fixedDelay = 60000L, scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void removeExpired() {
         if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
             return;

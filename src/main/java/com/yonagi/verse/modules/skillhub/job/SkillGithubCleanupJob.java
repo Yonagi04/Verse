@@ -7,6 +7,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -19,7 +20,7 @@ public class SkillGithubCleanupJob {
     private final SkillGithubCleanupService service;
     private final SkillArtifactStore store;
 
-    @Scheduled(fixedDelay = 60000L)
+    @Scheduled(fixedDelay = 60000L, scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void cleanup() {
         try {
             LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);

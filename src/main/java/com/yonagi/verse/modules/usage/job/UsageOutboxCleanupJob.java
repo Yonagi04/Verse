@@ -4,6 +4,7 @@ import com.yonagi.verse.modules.usage.api.UsageOutboxProperties;
 import com.yonagi.verse.modules.usage.infra.mapper.TokenUsageOutboxMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -17,7 +18,8 @@ public class UsageOutboxCleanupJob {
     private final TokenUsageOutboxMapper outboxMapper;
     private final UsageOutboxProperties properties;
 
-    @Scheduled(fixedDelayString = "${verse.llm.usage-outbox.cleanup-delay-ms:3600000}")
+    @Scheduled(fixedDelayString = "${verse.llm.usage-outbox.cleanup-delay-ms:3600000}",
+            scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void reconcileAndCleanup() {
         LocalDateTime now = LocalDateTime.now();
         int reconciled = outboxMapper.reconcilePublished(now);

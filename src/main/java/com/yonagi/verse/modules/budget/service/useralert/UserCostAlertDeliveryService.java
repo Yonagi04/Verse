@@ -24,6 +24,7 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.*;
@@ -58,7 +59,8 @@ public class UserCostAlertDeliveryService {
         this.readiness=readiness; this.notifications=notifications; this.records=records; this.sms=sms; this.email=email; this.messaging=messaging;
         this.time=time; this.metrics=metrics; tx=new TransactionTemplate(manager); tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
-    @Scheduled(fixedDelayString="${verse.personal-usage.delivery-poll-ms:2000}")
+    @Scheduled(fixedDelayString = "${verse.personal-usage.delivery-poll-ms:2000}",
+            scheduler = SchedulingConfig.RELAY_SCHEDULER)
     public void poll() {
         if (!properties.isDeliveryEnabled()) return;
         var batch=deliveries.selectList(Wrappers.lambdaQuery(UserCostAlertDeliveryDO.class).gt(UserCostAlertDeliveryDO::getDeliveryId,scanAfter)

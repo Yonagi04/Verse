@@ -3,6 +3,7 @@ package com.yonagi.verse.common.messaging;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
@@ -40,7 +41,8 @@ public class MessageDeliveryDispatcher {
         metrics.gauge("verse.messaging.executor.queued", tags, executor, ThreadPoolTaskExecutor::getQueueSize);
     }
 
-    @Scheduled(fixedDelayString = "${verse.messaging.async.poll-interval-millis:500}")
+    @Scheduled(fixedDelayString = "${verse.messaging.async.poll-interval-millis:500}",
+            scheduler = SchedulingConfig.RELAY_SCHEDULER)
     public void dispatch() {
         dispatch(MessageChannel.SMS, sms);
         dispatch(MessageChannel.EMAIL, email);

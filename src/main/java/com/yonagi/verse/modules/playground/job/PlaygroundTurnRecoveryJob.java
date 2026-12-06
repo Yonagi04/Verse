@@ -5,6 +5,7 @@ import com.yonagi.verse.modules.playground.infra.entity.PlaygroundTurnDO;
 import com.yonagi.verse.modules.playground.infra.mapper.PlaygroundTurnMapper;
 import com.yonagi.verse.modules.playground.service.PlaygroundTurnFinalizer;
 import lombok.RequiredArgsConstructor;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -18,7 +19,8 @@ public class PlaygroundTurnRecoveryJob {
     private final PlaygroundTurnMapper turnMapper;
     private final PlaygroundTurnFinalizer finalizer;
 
-    @Scheduled(fixedDelayString = "${verse.playground.recovery-delay-ms:60000}")
+    @Scheduled(fixedDelayString = "${verse.playground.recovery-delay-ms:60000}",
+            scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void recover() {
         LocalDateTime deadline = LocalDateTime.now(ZoneId.of("Asia/Shanghai")).minusMinutes(5);
         for (PlaygroundTurnDO turn : turnMapper.selectList(Wrappers.lambdaQuery(PlaygroundTurnDO.class)

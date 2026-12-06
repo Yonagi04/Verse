@@ -24,6 +24,7 @@ import com.yonagi.verse.common.util.AesUtil;
 import com.yonagi.verse.common.messaging.model.MessageSubmissionRespDTO;
 import com.yonagi.verse.modules.notification.api.NotificationDispatchPort;
 import io.micrometer.core.instrument.MeterRegistry;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -66,7 +67,8 @@ public class LlmCostAlertDeliveryService {
         this.properties=properties; this.aes=aes; this.time=time; this.metrics=metrics; this.tx=new TransactionTemplate(manager);
         this.tx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
-    @Scheduled(fixedDelayString="${verse.llm.cost-alert.poll-millis:2000}")
+    @Scheduled(fixedDelayString = "${verse.llm.cost-alert.poll-millis:2000}",
+            scheduler = SchedulingConfig.RELAY_SCHEDULER)
     public synchronized void scan() {
         if (scanThroughId == 0) scanThroughId = deliveries.maxId();
         if (scanThroughId == 0) return;

@@ -6,6 +6,7 @@ import java.time.ZoneOffset;
 import java.util.concurrent.RejectedExecutionException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
@@ -25,7 +26,7 @@ public class SkillGithubImportWorker {
         this.executor = executor;
     }
 
-    @Scheduled(fixedDelay = 5000L)
+    @Scheduled(fixedDelay = 5000L, scheduler = SchedulingConfig.RELAY_SCHEDULER)
     public void dispatch() {
         try {
             for (Long jobId : tasks.selectGithubEligibleIds(LocalDateTime.now(ZoneOffset.UTC))) {

@@ -3,6 +3,7 @@ package com.yonagi.verse.modules.skillhub.service;
 import com.yonagi.verse.modules.skillhub.infra.mapper.SkillImportTaskMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
@@ -31,7 +32,7 @@ public class SkillImportWorker {
     }
 
     /** 最多查询两个候选，拒绝执行时保留DB任务等待下次调度。 */
-    @Scheduled(fixedDelay = DISPATCH_INTERVAL_MILLIS)
+    @Scheduled(fixedDelay = DISPATCH_INTERVAL_MILLIS, scheduler = SchedulingConfig.RELAY_SCHEDULER)
     public void dispatch() {
         try {
             for (Long jobId : taskMapper.selectEligibleIds(LocalDateTime.now(ZoneOffset.UTC))) {

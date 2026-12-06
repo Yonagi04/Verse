@@ -8,6 +8,7 @@ import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.support.MessageBuilder;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import java.time.*;
@@ -22,7 +23,8 @@ public class DomainOutboxRelay {
     @Value("${rocketmq.producer.topic}") private String topic;
     @Value("${rocketmq.producer.send-message-timeout:3000}") private long timeout;
 
-    @Scheduled(fixedDelayString="${verse.async.domain-outbox.relay-delay-ms:1000}")
+    @Scheduled(fixedDelayString = "${verse.async.domain-outbox.relay-delay-ms:1000}",
+            scheduler = SchedulingConfig.RELAY_SCHEDULER)
     public void relay(){
         if(!properties.isRelayEnabled()) return;
         try { claimService.claim(owner).forEach(this::sendOne); metrics.refresh(); }

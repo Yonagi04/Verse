@@ -7,7 +7,7 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import java.util.concurrent.ThreadPoolExecutor;
 
-/** 调度、发现和发件隔离，默认调度器也不借用技能续租线程。 */
+/** 成本对账专用调度、发现与发件线程池配置；平台全局调度器统一由 common.config.SchedulingConfig 管理。 */
 @Configuration
 public class CostReconciliationExecutorConfiguration {
     @Bean
@@ -33,15 +33,11 @@ public class CostReconciliationExecutorConfiguration {
         return scheduler(1, "verse-reconciliation-relay-");
     }
 
-    @Bean(name = "taskScheduler")
-    public ThreadPoolTaskScheduler taskScheduler() {
-        return scheduler(2, "verse-task-");
-    }
-
     private ThreadPoolTaskScheduler scheduler(int threads, String prefix) {
         var scheduler = new ThreadPoolTaskScheduler();
         scheduler.setPoolSize(threads);
         scheduler.setThreadNamePrefix(prefix);
+        scheduler.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
         scheduler.setWaitForTasksToCompleteOnShutdown(false);
         scheduler.setAwaitTerminationSeconds(10);
         return scheduler;

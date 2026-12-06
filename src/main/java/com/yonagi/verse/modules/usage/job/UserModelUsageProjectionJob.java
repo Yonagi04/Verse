@@ -7,6 +7,7 @@ import com.yonagi.verse.common.util.BudgetPeriodResolver;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -18,7 +19,8 @@ public class UserModelUsageProjectionJob {
     private final BudgetPeriodResolver time;
     private final MeterRegistry metrics;
 
-    @Scheduled(fixedDelayString="${verse.personal-usage.poll-delay-ms:2000}")
+    @Scheduled(fixedDelayString = "${verse.personal-usage.poll-delay-ms:2000}",
+            scheduler = SchedulingConfig.RELAY_SCHEDULER)
     public void project() {
         if (!properties.isWorkerEnabled() || !properties.isProjectionEnabled()) return;
         for (var row:work.due(time.local(time.now()))) {
@@ -31,7 +33,8 @@ public class UserModelUsageProjectionJob {
             }
         }
     }
-    @Scheduled(fixedDelayString="${verse.personal-usage.repair-delay-ms:30000}")
+    @Scheduled(fixedDelayString = "${verse.personal-usage.repair-delay-ms:30000}",
+            scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void repair() {
         if (!properties.isProjectionEnabled()) return;
         for (var usage:work.missingWork()) {

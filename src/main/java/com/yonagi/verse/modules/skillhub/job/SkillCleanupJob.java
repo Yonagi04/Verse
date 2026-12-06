@@ -13,6 +13,7 @@ import com.yonagi.verse.modules.skillhub.domain.port.SkillObjectPage;
 import com.yonagi.verse.modules.skillhub.domain.port.SkillStoredObject;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import java.time.Duration;
@@ -42,7 +43,7 @@ public class SkillCleanupJob {
     private Instant objectScanStarted;
 
     /** 每批最多100个DB候选和500个对象，不加载全表或无限循环扫描。 */
-    @Scheduled(fixedDelay = CLEANUP_INTERVAL_MILLIS)
+    @Scheduled(fixedDelay = CLEANUP_INTERVAL_MILLIS, scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void cleanup() {
         try {
             LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);

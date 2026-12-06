@@ -5,6 +5,7 @@ import com.yonagi.verse.modules.playground.infra.entity.PlaygroundAttemptDO;
 import com.yonagi.verse.modules.playground.infra.mapper.PlaygroundAttemptMapper;
 import com.yonagi.verse.modules.playground.service.PlaygroundAttemptFinalizer;
 import lombok.RequiredArgsConstructor;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import java.time.LocalDateTime;
@@ -17,7 +18,8 @@ public class PlaygroundWorkbenchRecoveryJob {
     private final PlaygroundAttemptMapper attemptMapper;
     private final PlaygroundAttemptFinalizer finalizer;
 
-    @Scheduled(fixedDelayString = "${verse.playground.recovery-delay-ms:60000}")
+    @Scheduled(fixedDelayString = "${verse.playground.recovery-delay-ms:60000}",
+            scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void recover() {
         for (PlaygroundAttemptDO a : attemptMapper.selectList(Wrappers.lambdaQuery(PlaygroundAttemptDO.class)
                 .in(PlaygroundAttemptDO::getStatus, "PENDING", "STREAMING", "STOPPING")

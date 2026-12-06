@@ -15,6 +15,7 @@ import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.support.MessageBuilder;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -41,7 +42,8 @@ public class UsageOutboxRelay {
     @Value("${rocketmq.producer.send-message-timeout:3000}")
     private long sendTimeout;
 
-    @Scheduled(fixedDelayString = "${verse.llm.usage-outbox.relay-delay-ms:1000}")
+    @Scheduled(fixedDelayString = "${verse.llm.usage-outbox.relay-delay-ms:1000}",
+            scheduler = SchedulingConfig.RELAY_SCHEDULER)
     public void relay() {
         if (!properties.isEnabled()) {
             return;

@@ -5,6 +5,7 @@ import com.yonagi.verse.modules.usage.service.UsageProjectionService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -23,14 +24,16 @@ public class UsageProjectionJob {
     private final UsageReportingProperties properties;
 
     /** 重算当前及最近若干小时。 */
-    @Scheduled(fixedDelayString = "${verse.llm.usage-reporting.refresh-delay-ms:300000}")
+    @Scheduled(fixedDelayString = "${verse.llm.usage-reporting.refresh-delay-ms:300000}",
+            scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void refreshRecent() {
         LocalDateTime to = LocalDateTime.now(SHANGHAI).truncatedTo(ChronoUnit.HOURS).plusHours(1);
         projectionService.rebuild(to.minusHours(properties.getRefreshLookbackHours()), to);
     }
 
     /** 每日凌晨补偿最近七天，修正长延迟消息。 */
-    @Scheduled(cron = "${verse.llm.usage-reporting.compensation-cron:0 20 1 * * ?}", zone = "Asia/Shanghai")
+    @Scheduled(cron = "${verse.llm.usage-reporting.compensation-cron:0 20 1 * * ?}", zone = "Asia/Shanghai",
+            scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void compensate() {
         LocalDateTime to = LocalDateTime.now(SHANGHAI).truncatedTo(ChronoUnit.HOURS).plusHours(1);
         projectionService.rebuild(to.minusDays(properties.getCompensationDays()), to);
