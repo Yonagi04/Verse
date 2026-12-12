@@ -1,5 +1,6 @@
 package com.yonagi.verse.modules.llm.infra.provider;
 
+import com.yonagi.verse.modules.llm.infra.config.LlmHttpClientConfig;
 import com.yonagi.verse.modules.llm.service.ForwardContext;
 import com.yonagi.verse.modules.llm.service.UpstreamErrors;
 import com.alibaba.fastjson2.JSON;
@@ -9,10 +10,10 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
@@ -27,11 +28,8 @@ public final class NativeEmbeddingAdapters {
 
     private abstract static class Base implements ProviderAdapter, AdapterRegistration {
         final RestClient client;
-        Base() {
-            SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-            factory.setConnectTimeout(5000);
-            factory.setReadTimeout(120000);
-            client = RestClient.builder().requestFactory(factory).build();
+        Base(RestClient client) {
+            this.client = client;
         }
         @Override public ModelOperation operation() { return ModelOperation.EMBEDDINGS; }
         @Override public Flux<ServerSentEvent<String>> stream(ForwardContext context) { return Flux.error(unsupported()); }
@@ -81,6 +79,10 @@ public final class NativeEmbeddingAdapters {
     }
 
     public static final class Ollama extends Base {
+        public Ollama(RestClient client) {
+            super(client);
+        }
+
         @Override public UpstreamProtocol protocol() { return UpstreamProtocol.OLLAMA_NATIVE; }
         @Override public String provider() { return "ollama"; }
         @Override public String forward(ForwardContext context) {
@@ -106,6 +108,10 @@ public final class NativeEmbeddingAdapters {
     }
 
     public static final class Gemini extends Base {
+        public Gemini(RestClient client) {
+            super(client);
+        }
+
         @Override public UpstreamProtocol protocol() { return UpstreamProtocol.GEMINI_GENERATE_CONTENT; }
         @Override public String provider() { return "gemini"; }
         @Override public String forward(ForwardContext context) {
@@ -155,7 +161,16 @@ public final class NativeEmbeddingAdapters {
 
     @Configuration(proxyBeanMethods = false)
     public static class Registrations {
-        @Bean public Ollama ollamaEmbeddingAdapter() { return new Ollama(); }
-        @Bean public Gemini geminiEmbeddingAdapter() { return new Gemini(); }
+        @Bean
+        public Ollama ollamaEmbeddingAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient) {
+            return new Ollama(restClient);
+        }
+
+        @Bean
+        public Gemini geminiEmbeddingAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient) {
+            return new Gemini(restClient);
+        }
     }
 }

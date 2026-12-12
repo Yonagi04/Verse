@@ -9,7 +9,12 @@ import com.sun.net.httpserver.HttpServer;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import com.yonagi.verse.modules.llm.infra.config.LlmHttpClientConfig;
+import com.yonagi.verse.modules.llm.infra.config.LlmUpstreamProperties;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -17,6 +22,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import org.springframework.http.MediaType;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.reactive.function.client.WebClient;
+import reactor.netty.resources.ConnectionProvider;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -28,13 +36,39 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ProtocolAdapterFixtureTest {
+    private static CloseableHttpClient sharedHttpClient;
+    private static RestClient sharedRestClient;
+    private static ConnectionProvider sharedConnectionProvider;
+    private static WebClient sharedWebClient;
+
+    @BeforeAll
+    static void initClients() {
+        LlmUpstreamProperties properties = new LlmUpstreamProperties();
+        properties.setConnectTimeout(5000);
+        properties.setReadTimeout(10000);
+        properties.setStreamIdleTimeoutMs(10000L);
+        sharedHttpClient = LlmHttpClientConfig.buildHttpClient(properties);
+        sharedRestClient = LlmHttpClientConfig.buildRestClient(sharedHttpClient);
+        sharedConnectionProvider = LlmHttpClientConfig.buildConnectionProvider(properties);
+        sharedWebClient = LlmHttpClientConfig.buildWebClient(sharedConnectionProvider, properties);
+    }
+
+    @AfterAll
+    static void closeClients() throws IOException {
+        if (sharedHttpClient != null) {
+            sharedHttpClient.close();
+        }
+        if (sharedConnectionProvider != null) {
+            sharedConnectionProvider.dispose();
+        }
+    }
     @ParameterizedTest @ValueSource(strings = {"ollama", "gemini"})
     void nativeEofWithoutTerminalEvidenceNeverSynthesizesDone(String provider) {
         boolean ollama = provider.equals("ollama");
         responseType = ollama ? "application/x-ndjson" : "text/event-stream";
         reply = ollama ? "{\"message\":{\"content\":\"partial\"},\"done\":false}\n"
                 : "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n";
-        ProviderAdapter adapter = ollama ? new NativeChatAdapters.Ollama() : new NativeChatAdapters.Gemini();
+        ProviderAdapter adapter = ollama ? new OllamaChatAdapter(sharedRestClient, sharedWebClient) : new GeminiChatAdapter(sharedRestClient, sharedWebClient);
         var received = new ArrayList<org.springframework.http.codec.ServerSentEvent<String>>();
         var failure = assertThrows(UpstreamFailureException.class, () -> adapter.stream(context(
                 "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"))
@@ -52,7 +86,7 @@ class ProtocolAdapterFixtureTest {
         if (payload.equals("usage-with-stop-reason")) reply +=
                 "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n";
         var received = new ArrayList<org.springframework.http.codec.ServerSentEvent<String>>();
-        var failure = assertThrows(UpstreamFailureException.class, () -> new NativeChatAdapters.Anthropic().stream(context(
+        var failure = assertThrows(UpstreamFailureException.class, () -> new AnthropicChatAdapter(sharedRestClient, sharedWebClient).stream(context(
                 "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"))
                 .doOnNext(received::add).blockLast(java.time.Duration.ofSeconds(5)));
         assertEquals(UpstreamExecutionOutcome.UNKNOWN, failure.getExecutionOutcome());
@@ -85,16 +119,16 @@ class ProtocolAdapterFixtureTest {
 
     private ProviderAdapter imageAdapter(String provider) {
         return switch (provider) {
-            case "azure" -> new AzureJsonOperationAdapter(ModelOperation.IMAGE_GENERATION, UpstreamProtocol.AZURE_OPENAI_V1);
-            case "gemini" -> new GeminiImageAdapter();
-            default -> new OpenAiJsonOperationAdapter(ModelOperation.IMAGE_GENERATION, "/images/generations");
+            case "azure" -> new AzureJsonOperationAdapter(ModelOperation.IMAGE_GENERATION, UpstreamProtocol.AZURE_OPENAI_V1, sharedRestClient, sharedWebClient);
+            case "gemini" -> new GeminiImageAdapter(sharedRestClient);
+            default -> new OpenAiJsonOperationAdapter(ModelOperation.IMAGE_GENERATION, "/images/generations", sharedRestClient, sharedWebClient);
         };
     }
 
     @ParameterizedTest @ValueSource(strings = {"SPEECH", "TRANSCRIPTION"})
     void successfulAudioResponseTooLargeIsUnknown(String operation) {
         ModelOperation op = ModelOperation.valueOf(operation);
-        var adapter = new OpenAiMediaAdapter(op, UpstreamProtocol.OPENAI_COMPAT);
+        var adapter = new OpenAiMediaAdapter(op, UpstreamProtocol.OPENAI_COMPAT, sharedRestClient);
         ReflectionTestUtils.setField(adapter, "maxOutputBytes", 4);
         reply = "0123456789";
         var failure = assertThrows(UpstreamFailureException.class, () -> adapter.invoke(context(null), audioRequest(op)));
@@ -105,7 +139,7 @@ class ProtocolAdapterFixtureTest {
     }
 
     @Test void transcriptionUploadLimitStillRejectsBeforeNetwork() {
-        var adapter = new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION, UpstreamProtocol.OPENAI_COMPAT);
+        var adapter = new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION, UpstreamProtocol.OPENAI_COMPAT, sharedRestClient);
         ReflectionTestUtils.setField(adapter, "maxUploadBytes", 1);
         var failure = assertThrows(ClientException.class,
                 () -> adapter.invoke(context(null), audioRequest(ModelOperation.TRANSCRIPTION)));
@@ -115,7 +149,7 @@ class ProtocolAdapterFixtureTest {
 
     @Test void transcriptionInvalidDurationAfterSuccessIsUnknown() {
         reply = "{\"text\":\"done\",\"duration\":\"invalid\"}";
-        var adapter = new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION, UpstreamProtocol.OPENAI_COMPAT);
+        var adapter = new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION, UpstreamProtocol.OPENAI_COMPAT, sharedRestClient);
         var failure = assertThrows(UpstreamFailureException.class,
                 () -> adapter.invoke(context(null), audioRequest(ModelOperation.TRANSCRIPTION)));
         assertEquals(UpstreamExecutionOutcome.UNKNOWN, failure.getExecutionOutcome());
@@ -148,6 +182,7 @@ class ProtocolAdapterFixtureTest {
     private String reply;
     private String responseType;
     private int responseStatus;
+    private String redirectLocation;
 
     @BeforeEach void start() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -155,6 +190,7 @@ class ProtocolAdapterFixtureTest {
         reply = "{}";
         responseType = "application/json";
         responseStatus = 200;
+        redirectLocation = null;
         server.createContext("/", exchange -> {
             calls.incrementAndGet();
             path = exchange.getRequestURI().toString();
@@ -165,6 +201,9 @@ class ProtocolAdapterFixtureTest {
             requestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             byte[] bytes = reply.getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", responseType);
+            if (redirectLocation != null) {
+                exchange.getResponseHeaders().set("Location", redirectLocation);
+            }
             exchange.sendResponseHeaders(responseStatus, bytes.length);
             exchange.getResponseBody().write(bytes);
             exchange.close();
@@ -184,7 +223,7 @@ class ProtocolAdapterFixtureTest {
                 {"content":[{"type":"text","text":"hello"},{"type":"tool_use","id":"t1","name":"lookup","input":{"x":1}}],
                  "stop_reason":"tool_use","usage":{"input_tokens":8,"output_tokens":3}}
                 """;
-        var adapter = new NativeChatAdapters.Anthropic();
+        var adapter = new AnthropicChatAdapter(sharedRestClient, sharedWebClient);
         String body = """
                 {"model":"alias","messages":[{"role":"system","content":"rules"},{"role":"user","content":"hi"}],
                  "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}
@@ -206,7 +245,7 @@ class ProtocolAdapterFixtureTest {
                 {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],
                  "usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}
                 """;
-        var adapter = new NativeChatAdapters.Gemini();
+        var adapter = new GeminiChatAdapter(sharedRestClient, sharedWebClient);
         JSONObject result = JSON.parseObject(adapter.forward(context(
                 "{\"model\":\"alias\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")));
         assertEquals("/models/upstream-model:generateContent", path);
@@ -223,7 +262,7 @@ class ProtocolAdapterFixtureTest {
                 {"message":{"role":"assistant","content":"local"},"done":true,
                  "prompt_eval_count":5,"eval_count":2}
                 """;
-        var adapter = new NativeChatAdapters.Ollama();
+        var adapter = new OllamaChatAdapter(sharedRestClient, sharedWebClient);
         JSONObject result = JSON.parseObject(adapter.forward(context(
                 "{\"model\":\"alias\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")));
         assertEquals("/api/chat", path);
@@ -235,13 +274,13 @@ class ProtocolAdapterFixtureTest {
 
     @Test void azureV1AndDeploymentUseExplicitRoutes() {
         reply = "{\"choices\":[]}";
-        var v1 = new NativeChatAdapters.Azure(UpstreamProtocol.AZURE_OPENAI_V1);
+        var v1 = new AzureChatAdapter(UpstreamProtocol.AZURE_OPENAI_V1, sharedRestClient, sharedWebClient);
         v1.forward(context("{\"model\":\"alias\",\"messages\":[]}"));
         assertEquals("/openai/v1/chat/completions", path);
         assertEquals("secret", apiKey);
         ForwardContext deployment = context("{\"model\":\"alias\",\"messages\":[]}");
         deployment.setProviderSettings("{\"deployment\":\"prod\",\"apiVersion\":\"2025-01-01\"}");
-        new NativeChatAdapters.Azure(UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT).forward(deployment);
+        new AzureChatAdapter(UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT, sharedRestClient, sharedWebClient).forward(deployment);
         assertEquals("/openai/deployments/prod/chat/completions?api-version=2025-01-01", path);
         assertEquals("prod", JSON.parseObject(requestBody).getString("model"));
     }
@@ -251,7 +290,7 @@ class ProtocolAdapterFixtureTest {
                 {"object":"list","data":[{"index":0,"embedding":[1,2]},{"index":1,"embedding":[3,4]}],
                  "usage":{"prompt_tokens":2,"total_tokens":2}}
                 """;
-        var adapter = new OpenAiJsonOperationAdapter(ModelOperation.EMBEDDINGS, "/embeddings");
+        var adapter = new OpenAiJsonOperationAdapter(ModelOperation.EMBEDDINGS, "/embeddings", sharedRestClient, sharedWebClient);
         ForwardContext context = context("{\"model\":\"alias\",\"input\":[\"a\",\"b\"]}");
         context.setProvider("my-custom-supplier");
         JSONObject result = JSON.parseObject(adapter.forward(context));
@@ -262,7 +301,7 @@ class ProtocolAdapterFixtureTest {
     }
 
     @Test void embeddingsRejectUnsupportedInputBeforeNetworkAndRestoreUpstreamIndexOrder() {
-        var adapter = new OpenAiJsonOperationAdapter(ModelOperation.EMBEDDINGS, "/embeddings");
+        var adapter = new OpenAiJsonOperationAdapter(ModelOperation.EMBEDDINGS, "/embeddings", sharedRestClient, sharedWebClient);
         assertThrows(ClientException.class, () -> adapter.forward(context(
                 "{\"model\":\"alias\",\"input\":\"hi\",\"dimensions\":0}")));
         assertThrows(ClientException.class, () -> adapter.forward(context(
@@ -285,13 +324,13 @@ class ProtocolAdapterFixtureTest {
         reply = "{\"object\":\"response\",\"id\":\"r1\"}";
         ForwardContext custom = context("{\"model\":\"alias\",\"input\":\"hi\"}");
         custom.setProvider("custom-provider");
-        String response = new OpenAiJsonOperationAdapter(ModelOperation.RESPONSES, "/responses").forward(custom);
+        String response = new OpenAiJsonOperationAdapter(ModelOperation.RESPONSES, "/responses", sharedRestClient, sharedWebClient).forward(custom);
         assertEquals("response", JSON.parseObject(response).getString("object"));
         assertEquals("/responses", path);
         assertEquals("Bearer secret", authorization);
         assertEquals("upstream-model", JSON.parseObject(requestBody).getString("model"));
 
-        new AzureJsonOperationAdapter(ModelOperation.RESPONSES, UpstreamProtocol.AZURE_OPENAI_V1).forward(custom);
+        new AzureJsonOperationAdapter(ModelOperation.RESPONSES, UpstreamProtocol.AZURE_OPENAI_V1, sharedRestClient, sharedWebClient).forward(custom);
         assertEquals("/openai/v1/responses", path);
         assertEquals("secret", apiKey);
 
@@ -299,14 +338,14 @@ class ProtocolAdapterFixtureTest {
         ForwardContext deployment = context("{\"model\":\"alias\",\"input\":\"hi\",\"dimensions\":2}");
         deployment.setProviderSettings("{\"deployment\":\"vectors\",\"apiVersion\":\"2025-01-01\"}");
         new AzureJsonOperationAdapter(ModelOperation.EMBEDDINGS,
-                UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT).forward(deployment);
+                UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT, sharedRestClient, sharedWebClient).forward(deployment);
         assertEquals("/openai/deployments/vectors/embeddings?api-version=2025-01-01", path);
         assertEquals("vectors", JSON.parseObject(requestBody).getString("model"));
     }
 
     @Test void compatibleAndAzureImagesUseExplicitRoutesAndRejectBadFormat() {
         reply = "{\"data\":[{\"url\":\"https://example.test/image.png\"}]}";
-        var compatible = new OpenAiJsonOperationAdapter(ModelOperation.IMAGE_GENERATION, "/images/generations");
+        var compatible = new OpenAiJsonOperationAdapter(ModelOperation.IMAGE_GENERATION, "/images/generations", sharedRestClient, sharedWebClient);
         compatible.forward(context("{\"model\":\"alias\",\"prompt\":\"cat\"}"));
         assertEquals("/images/generations", path);
         assertEquals("Bearer secret", authorization);
@@ -317,7 +356,7 @@ class ProtocolAdapterFixtureTest {
         ForwardContext deployment = context("{\"model\":\"alias\",\"prompt\":\"cat\"}");
         deployment.setProviderSettings("{\"deployment\":\"images\",\"apiVersion\":\"2025-01-01\"}");
         new AzureJsonOperationAdapter(ModelOperation.IMAGE_GENERATION,
-                UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT).forward(deployment);
+                UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT, sharedRestClient, sharedWebClient).forward(deployment);
         assertEquals("/openai/deployments/images/images/generations?api-version=2025-01-01", path);
         assertEquals("secret", apiKey);
     }
@@ -325,11 +364,11 @@ class ProtocolAdapterFixtureTest {
     @Test void nativeEmbeddingAdaptersPreserveBatchIndexes() {
         reply = "{\"embeddings\":[[1,2],[3,4]],\"prompt_eval_count\":3}";
         String body = "{\"model\":\"alias\",\"input\":[\"a\",\"b\"],\"dimensions\":2}";
-        JSONObject ollama = JSON.parseObject(new NativeEmbeddingAdapters.Ollama().forward(context(body)));
+        JSONObject ollama = JSON.parseObject(new NativeEmbeddingAdapters.Ollama(sharedRestClient).forward(context(body)));
         assertEquals(1, ollama.getJSONArray("data").getJSONObject(1).getIntValue("index"));
         assertEquals(3, ollama.getJSONObject("usage").getIntValue("prompt_tokens"));
         reply = "{\"embeddings\":[{\"values\":[1,2]},{\"values\":[3,4]}],\"usageMetadata\":{\"promptTokenCount\":4}}";
-        JSONObject gemini = JSON.parseObject(new NativeEmbeddingAdapters.Gemini().forward(context(body)));
+        JSONObject gemini = JSON.parseObject(new NativeEmbeddingAdapters.Gemini(sharedRestClient).forward(context(body)));
         assertTrue(path.endsWith(":batchEmbedContents"));
         assertEquals(2, gemini.getJSONArray("data").size());
         assertEquals(4, gemini.getJSONObject("usage").getIntValue("prompt_tokens"));
@@ -338,7 +377,7 @@ class ProtocolAdapterFixtureTest {
     @Test void rerankSortsScoresWithOriginalDocumentIndexes() {
         reply = "{\"results\":[{\"index\":0,\"relevance_score\":0.2},{\"index\":1,\"relevance_score\":0.8}]}";
         String body = "{\"model\":\"alias\",\"query\":\"q\",\"documents\":[\"a\",\"b\"]}";
-        JSONObject result = JSON.parseObject(new OpenRouterRerankAdapter().forward(context(body)));
+        JSONObject result = JSON.parseObject(new OpenRouterRerankAdapter(sharedRestClient).forward(context(body)));
         assertEquals("/rerank", path);
         assertEquals(1, result.getJSONArray("results").getJSONObject(0).getIntValue("index"));
         assertEquals("Bearer secret", authorization);
@@ -346,7 +385,7 @@ class ProtocolAdapterFixtureTest {
 
     @Test void speechReturnsBinaryAndRejectsUnsupportedFormatBeforeNetwork() {
         reply = "abc";
-        var adapter = new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.OPENAI_COMPAT);
+        var adapter = new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.OPENAI_COMPAT, sharedRestClient);
         JSONObject input = JSON.parseObject("{\"model\":\"alias\",\"input\":\"hi\",\"voice\":\"alloy\",\"response_format\":\"mp3\"}");
         var result = (AdapterExchange.BinaryResult) adapter.invoke(context(null),
                 new AdapterExchange.JsonRequest(ModelOperation.SPEECH, input));
@@ -375,7 +414,7 @@ class ProtocolAdapterFixtureTest {
                 data: {}
 
                 """;
-        var events = new NativeChatAdapters.Anthropic().stream(context(
+        var events = new AnthropicChatAdapter(sharedRestClient, sharedWebClient).stream(context(
                 "{\"model\":\"alias\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"))
                 .collectList().block();
         assertNotNull(events);
@@ -394,7 +433,7 @@ class ProtocolAdapterFixtureTest {
                 data: {"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}
 
                 """;
-        var events = new OpenAiJsonOperationAdapter(ModelOperation.RESPONSES, "/responses")
+        var events = new OpenAiJsonOperationAdapter(ModelOperation.RESPONSES, "/responses", sharedRestClient, sharedWebClient)
                 .stream(context("{\"model\":\"alias\",\"input\":\"hello\",\"stream\":true}"))
                 .collectList().block();
         assertNotNull(events);
@@ -405,7 +444,7 @@ class ProtocolAdapterFixtureTest {
 
     @Test void transcriptionMultipartPreservesFileAndDurationMetadata() {
         reply = "{\"text\":\"hello\",\"duration\":1.5}";
-        var adapter = new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION, UpstreamProtocol.OPENAI_COMPAT);
+        var adapter = new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION, UpstreamProtocol.OPENAI_COMPAT, sharedRestClient);
         var request = new AdapterExchange.MultipartRequest(ModelOperation.TRANSCRIPTION,
                 Map.of("response_format", "verbose_json"), "clip.wav", MediaType.parseMediaType("audio/wav"),
                 "audio-data".getBytes(StandardCharsets.UTF_8));
@@ -419,7 +458,7 @@ class ProtocolAdapterFixtureTest {
 
     @Test void geminiImageRequiresBase64AndMapsProducedImage() {
         reply = "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"QUJD\"}}]}}]}";
-        var adapter = new GeminiImageAdapter();
+        var adapter = new GeminiImageAdapter(sharedRestClient);
         JSONObject result = JSON.parseObject(adapter.forward(context(
                 "{\"model\":\"alias\",\"prompt\":\"cat\",\"response_format\":\"b64_json\"}")));
         assertEquals("QUJD", result.getJSONArray("data").getJSONObject(0).getString("b64_json"));
@@ -435,7 +474,7 @@ class ProtocolAdapterFixtureTest {
                 {"message":{"content":"hi"},"done":false}
                 {"message":{"content":"!"},"done":true,"prompt_eval_count":2,"eval_count":1}
                 """;
-        var events = new NativeChatAdapters.Ollama().stream(context(
+        var events = new OllamaChatAdapter(sharedRestClient, sharedWebClient).stream(context(
                 "{\"model\":\"alias\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"))
                 .collectList().block();
         assertNotNull(events);
@@ -451,7 +490,7 @@ class ProtocolAdapterFixtureTest {
                 data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1}}
 
                 """;
-        var events = new NativeChatAdapters.Gemini().stream(context(
+        var events = new GeminiChatAdapter(sharedRestClient, sharedWebClient).stream(context(
                 "{\"model\":\"alias\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"))
                 .collectList().block();
         assertNotNull(events);
@@ -461,12 +500,12 @@ class ProtocolAdapterFixtureTest {
 
     @Test void oversizedAudioAndImageOutputStopAtConfiguredBound() {
         reply = "0123456789";
-        var speech = new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.OPENAI_COMPAT);
+        var speech = new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.OPENAI_COMPAT, sharedRestClient);
         ReflectionTestUtils.setField(speech, "maxOutputBytes", 4);
         JSONObject input = JSON.parseObject("{\"model\":\"alias\",\"input\":\"hi\",\"voice\":\"alloy\"}");
         assertThrows(ClientException.class, () -> speech.invoke(context(null),
                 new AdapterExchange.JsonRequest(ModelOperation.SPEECH, input)));
-        var images = new OpenAiJsonOperationAdapter(ModelOperation.IMAGE_GENERATION, "/images/generations");
+        var images = new OpenAiJsonOperationAdapter(ModelOperation.IMAGE_GENERATION, "/images/generations", sharedRestClient, sharedWebClient);
         ReflectionTestUtils.setField(images, "maxImageJsonBytes", 4);
         assertThrows(ClientException.class, () -> images.forward(context(
                 "{\"model\":\"alias\",\"prompt\":\"cat\"}")));
@@ -474,7 +513,7 @@ class ProtocolAdapterFixtureTest {
 
     @Test void sharedChatAdapterWorksForOpenAiOpenRouterAndCustomNames() {
         reply = "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}";
-        var adapter = new OpenAiCompatibleAdapter(5000, 120000);
+        var adapter = new OpenAiCompatibleAdapter(sharedRestClient, sharedWebClient);
         for (String provider : new String[] {"openai", "openrouter", "some-new-provider"}) {
             ForwardContext context = context("{\"model\":\"alias\",\"messages\":[]}");
             context.setProvider(provider);
@@ -490,7 +529,7 @@ class ProtocolAdapterFixtureTest {
     @Test void nativeErrorDistinguishesValidationAndTemporaryFailure() {
         responseStatus = 400;
         reply = "{\"error\":{\"message\":\"invalid input\"}}";
-        var adapter = new NativeChatAdapters.Anthropic();
+        var adapter = new AnthropicChatAdapter(sharedRestClient, sharedWebClient);
         String body = "{\"model\":\"alias\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
         UpstreamFailureException bad = assertThrows(UpstreamFailureException.class,
                 () -> adapter.forward(context(body)));
@@ -504,19 +543,19 @@ class ProtocolAdapterFixtureTest {
 
     @Test void azureUtilityAndAudioRoutesUseConfiguredVersionAndApiKey() {
         reply = "{\"object\":\"response\"}";
-        var responses = new AzureJsonOperationAdapter(ModelOperation.RESPONSES, UpstreamProtocol.AZURE_OPENAI_V1);
+        var responses = new AzureJsonOperationAdapter(ModelOperation.RESPONSES, UpstreamProtocol.AZURE_OPENAI_V1, sharedRestClient, sharedWebClient);
         responses.forward(context("{\"model\":\"alias\",\"input\":\"hi\"}"));
         assertEquals("/openai/v1/responses", path);
         assertEquals("secret", apiKey);
         ForwardContext deployment = context("{\"model\":\"alias\",\"input\":\"hi\"}");
         deployment.setProviderSettings("{\"deployment\":\"vectors\",\"apiVersion\":\"2025-01-01\"}");
         reply = "{\"data\":[{\"index\":0,\"embedding\":[1,2]}]}";
-        new AzureJsonOperationAdapter(ModelOperation.EMBEDDINGS, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT)
+        new AzureJsonOperationAdapter(ModelOperation.EMBEDDINGS, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT, sharedRestClient, sharedWebClient)
                 .forward(deployment);
         assertEquals("/openai/deployments/vectors/embeddings?api-version=2025-01-01", path);
         assertEquals("vectors", JSON.parseObject(requestBody).getString("model"));
         reply = "audio";
-        var adapter = new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT);
+        var adapter = new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT, sharedRestClient);
         JSONObject input = JSON.parseObject("{\"model\":\"alias\",\"input\":\"hi\",\"voice\":\"alloy\"}");
         adapter.invoke(deployment, new AdapterExchange.JsonRequest(ModelOperation.SPEECH, input));
         assertEquals("/openai/deployments/vectors/audio/speech?api-version=2025-01-01", path);
@@ -529,21 +568,21 @@ class ProtocolAdapterFixtureTest {
                 Map.of(), "clip.wav", MediaType.parseMediaType("audio/wav"),
                 "audio-data".getBytes(StandardCharsets.UTF_8));
         new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION,
-                UpstreamProtocol.AZURE_OPENAI_V1).invoke(context(null), request);
+                UpstreamProtocol.AZURE_OPENAI_V1, sharedRestClient).invoke(context(null), request);
         assertEquals("/openai/v1/audio/transcriptions", path);
         assertEquals("secret", apiKey);
 
         ForwardContext deployment = context(null);
         deployment.setProviderSettings("{\"deployment\":\"speech\",\"apiVersion\":\"2025-01-01\"}");
         new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION,
-                UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT).invoke(deployment, request);
+                UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT, sharedRestClient).invoke(deployment, request);
         assertEquals("/openai/deployments/speech/audio/transcriptions?api-version=2025-01-01", path);
         assertTrue(requestBody.contains("name=\"model\""));
         assertTrue(requestBody.contains("speech"));
 
         reply = "{\"data\":[{\"url\":\"https://example.test/image.png\"}]}";
         new AzureJsonOperationAdapter(ModelOperation.IMAGE_GENERATION,
-                UpstreamProtocol.AZURE_OPENAI_V1).forward(context(
+                UpstreamProtocol.AZURE_OPENAI_V1, sharedRestClient, sharedWebClient).forward(context(
                 "{\"model\":\"alias\",\"prompt\":\"cat\"}"));
         assertEquals("/openai/v1/images/generations", path);
         assertEquals("upstream-model", JSON.parseObject(requestBody).getString("model"));
@@ -559,7 +598,7 @@ class ProtocolAdapterFixtureTest {
                 data: {"delta":{"type":"text_delta","text":"hi"}}
 
                 """;
-        var adapter = new NativeChatAdapters.Anthropic();
+        var adapter = new AnthropicChatAdapter(sharedRestClient, sharedWebClient);
         String body = "{\"model\":\"alias\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
         var cancelled = adapter.stream(context(body)).take(1).collectList().block();
         assertNotNull(cancelled);
@@ -591,11 +630,28 @@ class ProtocolAdapterFixtureTest {
                 data: {"type":"response.completed"}
 
                 """;
-        var events = new OpenAiJsonOperationAdapter(ModelOperation.RESPONSES, "/responses")
+        var events = new OpenAiJsonOperationAdapter(ModelOperation.RESPONSES, "/responses", sharedRestClient, sharedWebClient)
                 .stream(context("{\"model\":\"alias\",\"stream\":true}"))
                 .take(1).collectList().block();
         assertNotNull(events);
         assertEquals(1, events.size());
         assertEquals("response.created", events.getFirst().event());
+    }
+
+    @Test void pooledClientDoesNotAutoRetryOn503AndDoesNotFollow307Redirect() {
+        var adapter = new AnthropicChatAdapter(sharedRestClient, sharedWebClient);
+        String body = "{\"model\":\"alias\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+
+        responseStatus = 503;
+        reply = "{\"error\":{\"message\":\"busy\"}}";
+        assertThrows(UpstreamFailureException.class, () -> adapter.forward(context(body)));
+        assertEquals(1, calls.get());
+
+        responseStatus = 307;
+        redirectLocation = base + "/leaked-redirect-target";
+        reply = "";
+        assertThrows(UpstreamFailureException.class, () -> adapter.forward(context(body)));
+        assertEquals(2, calls.get());
+        assertEquals("/messages", path);
     }
 }

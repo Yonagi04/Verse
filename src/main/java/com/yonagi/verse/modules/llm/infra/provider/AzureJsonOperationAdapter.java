@@ -1,5 +1,6 @@
 package com.yonagi.verse.modules.llm.infra.provider;
 
+import com.yonagi.verse.modules.llm.infra.config.LlmHttpClientConfig;
 import com.yonagi.verse.modules.llm.service.ForwardContext;
 import com.yonagi.verse.modules.llm.service.UpstreamErrors;
 import com.yonagi.verse.modules.llm.service.UpstreamResponseBody;
@@ -9,12 +10,12 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
@@ -31,17 +32,16 @@ public class AzureJsonOperationAdapter implements ProviderAdapter, AdapterRegist
     private final ModelOperation operation;
     private final UpstreamProtocol protocol;
     private final RestClient client;
-    private final WebClient webClient = WebClient.create();
+    private final WebClient webClient;
     @Value("${verse.llm.media.max-image-json-bytes:8388608}")
     private int maxImageJsonBytes = 8 * 1024 * 1024;
 
-    public AzureJsonOperationAdapter(ModelOperation operation, UpstreamProtocol protocol) {
+    public AzureJsonOperationAdapter(ModelOperation operation, UpstreamProtocol protocol,
+                                     RestClient client, WebClient webClient) {
         this.operation = operation;
         this.protocol = protocol;
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(5000);
-        factory.setReadTimeout(120000);
-        client = RestClient.builder().requestFactory(factory).build();
+        this.client = client;
+        this.webClient = webClient;
     }
 
     @Override public ModelOperation operation() { return operation; }
@@ -136,20 +136,44 @@ public class AzureJsonOperationAdapter implements ProviderAdapter, AdapterRegist
 
     @Configuration(proxyBeanMethods = false)
     public static class Registrations {
-        @Bean public AzureJsonOperationAdapter azureResponsesAdapter() {
-            return new AzureJsonOperationAdapter(ModelOperation.RESPONSES, UpstreamProtocol.AZURE_OPENAI_V1);
+        @Bean
+        public AzureJsonOperationAdapter azureResponsesAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient,
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_WEB_CLIENT) WebClient webClient) {
+            return new AzureJsonOperationAdapter(
+                    ModelOperation.RESPONSES, UpstreamProtocol.AZURE_OPENAI_V1, restClient, webClient);
         }
-        @Bean public AzureJsonOperationAdapter azureV1EmbeddingsAdapter() {
-            return new AzureJsonOperationAdapter(ModelOperation.EMBEDDINGS, UpstreamProtocol.AZURE_OPENAI_V1);
+
+        @Bean
+        public AzureJsonOperationAdapter azureV1EmbeddingsAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient,
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_WEB_CLIENT) WebClient webClient) {
+            return new AzureJsonOperationAdapter(
+                    ModelOperation.EMBEDDINGS, UpstreamProtocol.AZURE_OPENAI_V1, restClient, webClient);
         }
-        @Bean public AzureJsonOperationAdapter azureDeploymentEmbeddingsAdapter() {
-            return new AzureJsonOperationAdapter(ModelOperation.EMBEDDINGS, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT);
+
+        @Bean
+        public AzureJsonOperationAdapter azureDeploymentEmbeddingsAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient,
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_WEB_CLIENT) WebClient webClient) {
+            return new AzureJsonOperationAdapter(
+                    ModelOperation.EMBEDDINGS, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT, restClient, webClient);
         }
-        @Bean public AzureJsonOperationAdapter azureV1ImagesAdapter() {
-            return new AzureJsonOperationAdapter(ModelOperation.IMAGE_GENERATION, UpstreamProtocol.AZURE_OPENAI_V1);
+
+        @Bean
+        public AzureJsonOperationAdapter azureV1ImagesAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient,
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_WEB_CLIENT) WebClient webClient) {
+            return new AzureJsonOperationAdapter(
+                    ModelOperation.IMAGE_GENERATION, UpstreamProtocol.AZURE_OPENAI_V1, restClient, webClient);
         }
-        @Bean public AzureJsonOperationAdapter azureDeploymentImagesAdapter() {
-            return new AzureJsonOperationAdapter(ModelOperation.IMAGE_GENERATION, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT);
+
+        @Bean
+        public AzureJsonOperationAdapter azureDeploymentImagesAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient,
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_WEB_CLIENT) WebClient webClient) {
+            return new AzureJsonOperationAdapter(
+                    ModelOperation.IMAGE_GENERATION, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT, restClient, webClient);
         }
     }
 }

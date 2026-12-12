@@ -1,21 +1,21 @@
 package com.yonagi.verse.modules.llm.infra.provider;
 
+import com.yonagi.verse.modules.llm.infra.config.LlmHttpClientConfig;
 import com.yonagi.verse.modules.llm.service.ForwardContext;
 import com.yonagi.verse.modules.llm.service.UpstreamErrors;
 import com.yonagi.verse.modules.llm.service.UpstreamResponseBody;
 import com.alibaba.fastjson2.JSON;
-import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.util.StringUtils;
 import org.springframework.web.client.ResourceAccessException;
@@ -38,14 +38,12 @@ public class OpenAiJsonOperationAdapter implements ProviderAdapter, AdapterRegis
     @Value("${verse.llm.media.max-image-json-bytes:8388608}")
     private int maxImageJsonBytes = 8 * 1024 * 1024;
 
-    public OpenAiJsonOperationAdapter(ModelOperation operation, String path) {
+    public OpenAiJsonOperationAdapter(ModelOperation operation, String path,
+                                      RestClient restClient, WebClient webClient) {
         this.operation = operation;
         this.path = path;
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(5000);
-        factory.setReadTimeout(120000);
-        this.restClient = RestClient.builder().requestFactory(factory).build();
-        this.webClient = WebClient.create();
+        this.restClient = restClient;
+        this.webClient = webClient;
     }
 
     @Override public ModelOperation operation() { return operation; }
@@ -125,14 +123,26 @@ public class OpenAiJsonOperationAdapter implements ProviderAdapter, AdapterRegis
 
     @Configuration(proxyBeanMethods = false)
     public static class Registrations {
-        @Bean public OpenAiJsonOperationAdapter responsesAdapter() {
-            return new OpenAiJsonOperationAdapter(ModelOperation.RESPONSES, "/responses");
+        @Bean
+        public OpenAiJsonOperationAdapter responsesAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient,
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_WEB_CLIENT) WebClient webClient) {
+            return new OpenAiJsonOperationAdapter(ModelOperation.RESPONSES, "/responses", restClient, webClient);
         }
-        @Bean public OpenAiJsonOperationAdapter embeddingsAdapter() {
-            return new OpenAiJsonOperationAdapter(ModelOperation.EMBEDDINGS, "/embeddings");
+
+        @Bean
+        public OpenAiJsonOperationAdapter embeddingsAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient,
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_WEB_CLIENT) WebClient webClient) {
+            return new OpenAiJsonOperationAdapter(ModelOperation.EMBEDDINGS, "/embeddings", restClient, webClient);
         }
-        @Bean public OpenAiJsonOperationAdapter imagesAdapter() {
-            return new OpenAiJsonOperationAdapter(ModelOperation.IMAGE_GENERATION, "/images/generations");
+
+        @Bean
+        public OpenAiJsonOperationAdapter imagesAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient,
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_WEB_CLIENT) WebClient webClient) {
+            return new OpenAiJsonOperationAdapter(
+                    ModelOperation.IMAGE_GENERATION, "/images/generations", restClient, webClient);
         }
     }
 }

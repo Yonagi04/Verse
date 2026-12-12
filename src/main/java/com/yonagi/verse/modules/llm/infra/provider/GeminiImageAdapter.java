@@ -1,5 +1,6 @@
 package com.yonagi.verse.modules.llm.infra.provider;
 
+import com.yonagi.verse.modules.llm.infra.config.LlmHttpClientConfig;
 import com.yonagi.verse.modules.llm.service.ForwardContext;
 import com.yonagi.verse.modules.llm.service.UpstreamErrors;
 import com.yonagi.verse.modules.llm.service.UpstreamResponseBody;
@@ -10,9 +11,9 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.ResourceAccessException;
@@ -29,11 +30,8 @@ public class GeminiImageAdapter implements ProviderAdapter, AdapterRegistration 
     @Value("${verse.llm.media.max-image-json-bytes:8388608}")
     private int maxImageJsonBytes = 8 * 1024 * 1024;
 
-    public GeminiImageAdapter() {
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(5000);
-        factory.setReadTimeout(120000);
-        client = RestClient.builder().requestFactory(factory).build();
+    public GeminiImageAdapter(@Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient client) {
+        this.client = client;
     }
 
     @Override public ModelOperation operation() { return ModelOperation.IMAGE_GENERATION; }

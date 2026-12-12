@@ -1,18 +1,16 @@
 package com.yonagi.verse.modules.llm.infra.provider;
 
+import com.yonagi.verse.modules.llm.infra.config.LlmHttpClientConfig;
 import com.yonagi.verse.modules.llm.service.ForwardContext;
 import com.yonagi.verse.modules.llm.service.UpstreamErrors;
 import com.yonagi.verse.modules.llm.service.UpstreamFailureException;
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONObject;
-import io.netty.channel.ChannelOption;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
-import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.ResourceAccessException;
@@ -22,7 +20,6 @@ import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Flux;
-import reactor.netty.http.client.HttpClient;
 
 /**
  * OpenAI 兼容协议适配实现 — 用 Spring {@link RestClient} 同步调用上游
@@ -54,18 +51,10 @@ public class OpenAiCompatibleAdapter implements ProviderAdapter, AdapterRegistra
     private final WebClient webClient;
 
     public OpenAiCompatibleAdapter(
-            @Value("${verse.llm.upstream.connect-timeout:5000}") int connectTimeout,
-            @Value("${verse.llm.upstream.read-timeout:120000}") int readTimeout) {
-        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
-        requestFactory.setConnectTimeout(connectTimeout);
-        requestFactory.setReadTimeout(readTimeout);
-        this.restClient = RestClient.builder().requestFactory(requestFactory).build();
-
-        HttpClient httpClient = HttpClient.create()
-                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeout);
-        this.webClient = WebClient.builder()
-                .clientConnector(new ReactorClientHttpConnector(httpClient))
-                .build();
+            @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient,
+            @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_WEB_CLIENT) WebClient webClient) {
+        this.restClient = restClient;
+        this.webClient = webClient;
     }
 
     @Override

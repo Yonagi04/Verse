@@ -1,5 +1,6 @@
 package com.yonagi.verse.modules.llm.infra.provider;
 
+import com.yonagi.verse.modules.llm.infra.config.LlmHttpClientConfig;
 import com.yonagi.verse.modules.llm.service.ForwardContext;
 import com.yonagi.verse.modules.llm.service.UpstreamErrors;
 import com.yonagi.verse.modules.llm.service.UpstreamResponseBody;
@@ -9,6 +10,7 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.beans.factory.annotation.Value;
@@ -17,7 +19,6 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
@@ -39,13 +40,10 @@ public class OpenAiMediaAdapter implements ProviderAdapter, MediaOperationAdapte
     private final UpstreamProtocol protocol;
     private final RestClient client;
 
-    public OpenAiMediaAdapter(ModelOperation operation, UpstreamProtocol protocol) {
+    public OpenAiMediaAdapter(ModelOperation operation, UpstreamProtocol protocol, RestClient client) {
         this.operation = operation;
         this.protocol = protocol;
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(5000);
-        factory.setReadTimeout(120000);
-        client = RestClient.builder().requestFactory(factory).build();
+        this.client = client;
     }
 
     @Override public ModelOperation operation() { return operation; }
@@ -181,23 +179,41 @@ public class OpenAiMediaAdapter implements ProviderAdapter, MediaOperationAdapte
 
     @Configuration(proxyBeanMethods = false)
     public static class Registrations {
-        @Bean public OpenAiMediaAdapter compatibleSpeechAdapter() {
-            return new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.OPENAI_COMPAT);
+        @Bean
+        public OpenAiMediaAdapter compatibleSpeechAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient) {
+            return new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.OPENAI_COMPAT, restClient);
         }
-        @Bean public OpenAiMediaAdapter compatibleTranscriptionAdapter() {
-            return new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION, UpstreamProtocol.OPENAI_COMPAT);
+
+        @Bean
+        public OpenAiMediaAdapter compatibleTranscriptionAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient) {
+            return new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION, UpstreamProtocol.OPENAI_COMPAT, restClient);
         }
-        @Bean public OpenAiMediaAdapter azureV1SpeechAdapter() {
-            return new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.AZURE_OPENAI_V1);
+
+        @Bean
+        public OpenAiMediaAdapter azureV1SpeechAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient) {
+            return new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.AZURE_OPENAI_V1, restClient);
         }
-        @Bean public OpenAiMediaAdapter azureDeploymentSpeechAdapter() {
-            return new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT);
+
+        @Bean
+        public OpenAiMediaAdapter azureDeploymentSpeechAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient) {
+            return new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT, restClient);
         }
-        @Bean public OpenAiMediaAdapter azureV1TranscriptionAdapter() {
-            return new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION, UpstreamProtocol.AZURE_OPENAI_V1);
+
+        @Bean
+        public OpenAiMediaAdapter azureV1TranscriptionAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient) {
+            return new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION, UpstreamProtocol.AZURE_OPENAI_V1, restClient);
         }
-        @Bean public OpenAiMediaAdapter azureDeploymentTranscriptionAdapter() {
-            return new OpenAiMediaAdapter(ModelOperation.TRANSCRIPTION, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT);
+
+        @Bean
+        public OpenAiMediaAdapter azureDeploymentTranscriptionAdapter(
+                @Qualifier(LlmHttpClientConfig.LLM_UPSTREAM_REST_CLIENT) RestClient restClient) {
+            return new OpenAiMediaAdapter(
+                    ModelOperation.TRANSCRIPTION, UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT, restClient);
         }
     }
 }
