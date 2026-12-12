@@ -1,11 +1,10 @@
 package com.yonagi.verse.modules.apikey.service;
 
+import com.yonagi.verse.common.cache.QueryCache;
 import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
-import com.yonagi.verse.modules.tenant.api.TenantQueryAccess;
 
 import cn.hutool.crypto.digest.DigestUtil;
-import com.yonagi.verse.common.cache.QueryCached;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 
@@ -30,13 +29,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.security.SecureRandom;
 import java.util.Date;
 import java.util.List;
-
-import static com.yonagi.verse.common.cache.QueryCacheTtl.*;
-import static com.yonagi.verse.common.constant.RedisKeyConstant.*;
 
 /**
  * API Key 管理服务实现
@@ -60,6 +57,7 @@ public class ApiKeyService {
     private final TenantAccessPort tenantAccess;
     private final ApiKeyBudgetPort costBudgetService;
     private final ApiKeyListStateAssembler listStateAssembler;
+    private final QueryCache queryCache;
     private final StringRedisTemplate stringRedisTemplate;
 
     @Transactional(rollbackFor = Exception.class)
@@ -115,13 +113,14 @@ public class ApiKeyService {
         return respDTO;
     }
 
-    @QueryCached(name = "ApiKeyServiceImpl.listApiKeys",
-            keyPrefix = API_KEY_LIST_KEY, seconds = HOURS_4, access = TenantQueryAccess.class,
-            tables = {"t_tenant", "t_user_tenant", "t_api_key"}, behavior = ApiKeyListCacheBehavior.class)
     public ApiKeyPageRespDTO listApiKeys(Long userId, Long tenantId, Integer pageNum, Integer pageSize) {
         PaginationPolicy.validate(pageNum == null ? 1 : pageNum, pageSize == null ? 10 : pageSize);
-        return listStateAssembler.withCurrentListState(userId, tenantId,
-                listStateAssembler.listApiKeyMetadata(userId, tenantId, pageNum, pageSize));
+        ApiKeyPageRespDTO metadata = listStateAssembler.listApiKeyMetadata(userId, tenantId, pageNum, pageSize);
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            return listStateAssembler.withCurrentListState(userId, tenantId, metadata);
+        }
+        // 高频使用时间只按当前页批量回源，并通过 QueryCache 并发许可防止缓存命中期击穿数据库。
+        return queryCache.check(() -> listStateAssembler.withCurrentListState(userId, tenantId, metadata));
     }
 
     @Transactional(rollbackFor = Exception.class)

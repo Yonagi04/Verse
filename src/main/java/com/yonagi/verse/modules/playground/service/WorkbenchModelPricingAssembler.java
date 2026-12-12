@@ -1,5 +1,8 @@
 package com.yonagi.verse.modules.playground.service;
 
+import com.yonagi.verse.common.cache.QueryCacheTtl;
+import com.yonagi.verse.common.cache.QueryCached;
+import com.yonagi.verse.common.constant.RedisKeyConstant;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.llm.api.LlmModelReadPort;
@@ -29,6 +32,11 @@ public class WorkbenchModelPricingAssembler {
     private final PricingResolverPort pricingResolver;
 
     /** 缓存只保存模型元数据，不冻结随请求时间变化的最终价格。 */
+    @QueryCached(name = "PlaygroundWorkbenchServiceImpl.models",
+            keyPrefix = RedisKeyConstant.PLAYGROUND_WORKBENCH_MODELS_KEY,
+            seconds = QueryCacheTtl.HOURS_4,
+            access = PlaygroundQueryAccess.class,
+            tables = {"t_tenant", "t_user_tenant", "t_llm_service", "t_llm_service_capability"})
     public List<ModelVO> modelMetadata(UserContext actor, Long tenant) {
         return playgroundService.models(actor, tenant).items().stream().map(item -> {
             Long serviceId = Long.valueOf(item.serviceId());

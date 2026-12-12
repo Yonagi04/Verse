@@ -111,9 +111,6 @@ public class PlaygroundWorkbenchService {
     private void enabled(UserContext actor, Long tenant) {
         playgroundAccess.requireEnabled(actor, tenant);
     }
-    @QueryCached(name = "PlaygroundWorkbenchServiceImpl.models", keyPrefix = PLAYGROUND_WORKBENCH_MODELS_KEY, seconds = HOURS_4, access = PlaygroundQueryAccess.class,
-            tables = {"t_tenant", "t_user_tenant", "t_llm_service", "t_llm_service_capability"},
-            behavior = WorkbenchModelsCacheBehavior.class)
     public List<ModelVO> models(UserContext actor, Long tenant) {
         return withCurrentPrices(tenant, modelMetadata(actor, tenant));
     }

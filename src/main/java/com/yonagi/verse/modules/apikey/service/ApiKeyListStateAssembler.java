@@ -2,6 +2,9 @@ package com.yonagi.verse.modules.apikey.service;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.yonagi.verse.common.cache.QueryCacheTtl;
+import com.yonagi.verse.common.cache.QueryCached;
+import com.yonagi.verse.common.constant.RedisKeyConstant;
 import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.modules.apikey.infra.entity.ApiKeyDO;
 import com.yonagi.verse.modules.apikey.infra.mapper.ApiKeyMapper;
@@ -9,6 +12,7 @@ import com.yonagi.verse.modules.apikey.web.dto.ApiKeyListRespDTO;
 import com.yonagi.verse.modules.apikey.web.dto.ApiKeyPageRespDTO;
 import com.yonagi.verse.modules.apikey.api.CostLimitConfig;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
+import com.yonagi.verse.modules.tenant.api.TenantQueryAccess;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Component;
@@ -29,6 +33,11 @@ public class ApiKeyListStateAssembler {
     private final ApiKeyMapper apiKeyMapper;
 
     /** 缓存稳定的分页配置，不含 Key 哈希和高频最近使用时间，也不在读取中回写过期状态。 */
+    @QueryCached(name = "ApiKeyServiceImpl.listApiKeys",
+            keyPrefix = RedisKeyConstant.API_KEY_LIST_KEY,
+            seconds = QueryCacheTtl.HOURS_4,
+            access = TenantQueryAccess.class,
+            tables = {"t_tenant", "t_user_tenant", "t_api_key"})
     public ApiKeyPageRespDTO listApiKeyMetadata(Long userId, Long tenantId, Integer pageNum, Integer pageSize) {
         tenantAccess.requireMember(userId, tenantId);
         int resolvedPage = pageNum == null ? 1 : pageNum;

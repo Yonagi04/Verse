@@ -68,6 +68,7 @@ class ApiKeyCostConfigurationTest {
                 tenantAccess,
                 budget,
                 new com.yonagi.verse.modules.apikey.service.ApiKeyListStateAssembler(tenantAccess, keys),
+                mock(com.yonagi.verse.common.cache.QueryCache.class),
                 mock(StringRedisTemplate.class));
     }
 

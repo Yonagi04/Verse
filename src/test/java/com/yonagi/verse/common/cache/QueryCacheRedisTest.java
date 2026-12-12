@@ -344,12 +344,14 @@ class QueryCacheRedisTest {
                 .name("alias").provider("custom").status(1).build(); service.setDelFlag(0);
         org.mockito.Mockito.when(mapper.selectOne(org.mockito.ArgumentMatchers.any())).thenReturn(service, service, null);
         var availability = new com.yonagi.verse.modules.llm.service.ModelAvailabilityChecker(mapper);
-        var resolver = new com.yonagi.verse.modules.llm.service.DefaultModelResolver(redis, mapper,
+        var reader = new com.yonagi.verse.modules.llm.service.ModelRouteCacheReader(mapper,
                 org.mockito.Mockito.mock(com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper.class),
-                new com.yonagi.verse.modules.llm.infra.provider.AdapterRegistry(List.of()), availability);
-        var factory = new org.springframework.aop.aspectj.annotation.AspectJProxyFactory(resolver);
-        factory.addAspect(QueryCacheTestSupport.aspect(cache, availability));
-        com.yonagi.verse.modules.llm.api.ModelResolver proxy = factory.getProxy();
+                new com.yonagi.verse.modules.llm.infra.provider.AdapterRegistry(List.of()));
+        var factory = new org.springframework.aop.aspectj.annotation.AspectJProxyFactory(reader);
+        factory.setProxyTargetClass(true);
+        factory.addAspect(QueryCacheTestSupport.aspect(cache));
+        com.yonagi.verse.modules.llm.api.ModelResolver proxy = new com.yonagi.verse.modules.llm.service.DefaultModelResolver(
+                factory.getProxy(), availability);
         assertEquals("custom", proxy.resolve(20L, "alias").getProvider());
         assertEquals("custom", proxy.resolve(20L, "alias").getProvider());
         assertThrows(ClientException.class, () -> proxy.resolve(30L, "alias"));
@@ -630,14 +632,16 @@ class QueryCacheRedisTest {
             });
             var tenantAccess = new TenantAccessPolicy(tenants, memberships);
             var assembler = new com.yonagi.verse.modules.apikey.service.ApiKeyListStateAssembler(tenantAccess, mapper);
-            var target = new ApiKeyService(mapper,
+            var guard = new TenantQueryAccess(tenantAccess);
+            var assemblerProxy = new AspectJProxyFactory(assembler);
+            assemblerProxy.setProxyTargetClass(true);
+            assemblerProxy.addAspect(QueryCacheTestSupport.aspect(cache, guard));
+            service = new ApiKeyService(mapper,
                 tenantAccess,
                 mock(CostBudgetService.class),
-                assembler,
+                assemblerProxy.getProxy(),
+                cache,
                 redis);
-            var guard = new TenantQueryAccess(tenantAccess);
-            var proxy = new AspectJProxyFactory(target); proxy.setProxyTargetClass(true);
-            proxy.addAspect(QueryCacheTestSupport.aspect(cache, guard, assembler)); service = proxy.getProxy();
         }
     }
 

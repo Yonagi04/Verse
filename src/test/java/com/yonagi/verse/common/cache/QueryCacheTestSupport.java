@@ -1,14 +1,7 @@
 package com.yonagi.verse.common.cache;
 
 import com.yonagi.verse.modules.apikey.infra.adapter.ApiKeyLastUsedWriteExemption;
-import com.yonagi.verse.modules.apikey.service.ApiKeyListCacheBehavior;
-import com.yonagi.verse.modules.apikey.service.ApiKeyListStateAssembler;
-import com.yonagi.verse.modules.llm.service.LiveModelBindingCacheBehavior;
-import com.yonagi.verse.modules.llm.service.LiveModelRouteCacheBehavior;
-import com.yonagi.verse.modules.llm.service.ModelAvailabilityChecker;
 import com.yonagi.verse.modules.playground.service.WorkbenchListCacheBehavior;
-import com.yonagi.verse.modules.playground.service.WorkbenchModelPricingAssembler;
-import com.yonagi.verse.modules.playground.service.WorkbenchModelsCacheBehavior;
 import com.yonagi.verse.modules.usage.service.UsageReportWindowCacheBehavior;
 import com.yonagi.verse.modules.tenant.service.TenantOverviewCacheBehavior;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
@@ -59,17 +52,10 @@ final class QueryCacheTestSupport {
 
     static CoreQueryCacheAspect aspect(QueryCache cache, Object... collaborators) {
         var beans = new DefaultListableBeanFactory();
-        var availability = findOrMock(ModelAvailabilityChecker.class, collaborators);
-        var apiKeyAssembler = findOrMock(ApiKeyListStateAssembler.class, collaborators);
-        var workbenchAssembler = findOrMock(WorkbenchModelPricingAssembler.class, collaborators);
         beans.registerSingleton("hourly", new HourlyCacheBehavior());
         beans.registerSingleton("overview", new TenantOverviewCacheBehavior());
         beans.registerSingleton("reportWindow", new UsageReportWindowCacheBehavior());
-        beans.registerSingleton("workbenchModels", new WorkbenchModelsCacheBehavior(workbenchAssembler));
         beans.registerSingleton("workbenchList", new WorkbenchListCacheBehavior());
-        beans.registerSingleton("apiKeys", new ApiKeyListCacheBehavior(cache, apiKeyAssembler));
-        beans.registerSingleton("liveModelRoute", new LiveModelRouteCacheBehavior(availability));
-        beans.registerSingleton("liveModelBinding", new LiveModelBindingCacheBehavior(availability));
         for (Class<? extends QueryAccessPolicy> type : catalogue().policies().values().stream().map(QueryCatalogue.Policy::access).distinct().toList()) {
             if (type == NoQueryAccess.class) {
                 continue;
