@@ -36,6 +36,9 @@ import com.yonagi.verse.modules.llm.api.ModelResolver;
 import com.yonagi.verse.modules.llm.api.ChatMessage;
 import com.yonagi.verse.modules.llm.infra.provider.ProviderAdapter;
 import com.yonagi.verse.modules.usage.api.UpstreamExecutionOutcome;
+import com.yonagi.verse.modules.llm.infra.config.LlmHttpClientConfig;
+import com.yonagi.verse.modules.llm.infra.config.LlmUpstreamProperties;
+import com.yonagi.verse.modules.llm.infra.provider.AnthropicChatAdapter;
 import com.yonagi.verse.modules.llm.infra.provider.OpenAiCompatibleAdapter;
 import com.yonagi.verse.modules.llm.infra.provider.OpenAiJsonOperationAdapter;
 import com.yonagi.verse.modules.llm.infra.provider.OpenAiMediaAdapter;
@@ -74,8 +77,8 @@ class LlmForwardUsagePublicationTest {
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"API_KEY,false","PLAYGROUND,false","API_KEY,true","PLAYGROUND,true"})
     void costingOffStillCapturesOneSuccessWithoutWeakeningBudgetFenceOrChangingStream(String source,boolean unavailable) {
-        ReflectionTestUtils.setField(service,"costingEnabled",false);
-        var personal=(com.yonagi.verse.modules.usage.api.UserModelUsageFactPublisher) ReflectionTestUtils.getField(service,"userModelUsagePublisher");
+        setCostingEnabled(false);
+        var personal = userModelUsagePublisher;
         when(personal.enabled()).thenReturn(true);
         if (unavailable) doThrow(new IllegalStateException("outbox unavailable")).when(personal).publish(any());
         when(providerAdapter.stream(any())).thenReturn(Flux.just(ServerSentEvent.builder("{\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}").build(),ServerSentEvent.builder("[DONE]").build()));
@@ -130,24 +133,35 @@ class LlmForwardUsagePublicationTest {
         server.start();
         try {
             primary.setApiUrl("http://127.0.0.1:" + server.getAddress().getPort());
-            ProviderAdapter adapter;
-            if (provider.equals("anthropic")) {
-                adapter = new com.yonagi.verse.modules.llm.infra.provider.NativeChatAdapters.Anthropic();
-                primary.setProvider("anthropic");
-                when(modelResolver.protocolFor(primary, ModelOperation.CHAT_COMPLETIONS)).thenReturn(UpstreamProtocol.ANTHROPIC_MESSAGES);
-            } else adapter = new OpenAiCompatibleAdapter(5000, 5000);
-            ReflectionTestUtils.setField(service, "providerAdapter", adapter);
-            var received = new java.util.ArrayList<ServerSentEvent<String>>();
-            assertThrows(UpstreamFailureException.class, () -> service.chatCompletionStream(context, body,
-                    "http-eof", Instant.now()).doOnNext(received::add).blockLast(java.time.Duration.ofSeconds(5)));
-            assertEquals(1, calls.get());
-            assertFalse(received.stream().anyMatch(e -> "[DONE]".equals(e.data())));
-            var event = terminalEvent();
-            assertEquals("FAIL", event.getStatus());
-            assertEquals(UpstreamExecutionOutcome.UNKNOWN, event.getExecutionOutcome());
-            assertEquals("ESTIMATED", event.getUsageSource());
-            assertEquals(7, event.getTotalTokens());
-            assertEquals(CostStatus.CALCULATED, event.getCostResult().status());
+            LlmUpstreamProperties upstreamProperties = new LlmUpstreamProperties();
+            upstreamProperties.setConnectTimeout(5000);
+            upstreamProperties.setReadTimeout(5000);
+            upstreamProperties.setStreamIdleTimeoutMs(5000L);
+            try (var httpClient = LlmHttpClientConfig.buildHttpClient(upstreamProperties)) {
+                var restClient = LlmHttpClientConfig.buildRestClient(httpClient);
+                var connProvider = LlmHttpClientConfig.buildConnectionProvider(upstreamProperties);
+                try {
+                    var webClient = LlmHttpClientConfig.buildWebClient(connProvider, upstreamProperties);
+                    ProviderAdapter adapter;
+                    if (provider.equals("anthropic")) {
+                        adapter = new AnthropicChatAdapter(restClient, webClient);
+                        primary.setProvider("anthropic");
+                        when(modelResolver.protocolFor(primary, ModelOperation.CHAT_COMPLETIONS)).thenReturn(UpstreamProtocol.ANTHROPIC_MESSAGES);
+                    } else adapter = new OpenAiCompatibleAdapter(restClient, webClient);
+                    setProviderAdapter(adapter);
+                    var received = new java.util.ArrayList<ServerSentEvent<String>>();
+                    assertThrows(UpstreamFailureException.class, () -> service.chatCompletionStream(context, body,
+                            "http-eof", Instant.now()).doOnNext(received::add).blockLast(java.time.Duration.ofSeconds(5)));
+                    assertEquals(1, calls.get());
+                    assertFalse(received.stream().anyMatch(e -> "[DONE]".equals(e.data())));
+                    var event = terminalEvent();
+                    assertEquals("FAIL", event.getStatus());
+                    assertEquals(UpstreamExecutionOutcome.UNKNOWN, event.getExecutionOutcome());
+                    assertEquals("ESTIMATED", event.getUsageSource());
+                    assertEquals(7, event.getTotalTokens());
+                    assertEquals(CostStatus.CALCULATED, event.getCostResult().status());
+                } finally { connProvider.dispose(); }
+            } catch (java.io.IOException e) { throw new RuntimeException(e); }
         } finally { server.stop(0); }
     }
 
@@ -156,8 +170,8 @@ class LlmForwardUsagePublicationTest {
         ModelOperation op = ModelOperation.valueOf(operation);
         when(budgets.recordUpstreamIntent(anyLong(), anyString(), anyLong(), anyString(), eq(op)))
                 .thenReturn(42L);
-        var adapter = new OpenAiMediaAdapter(op, UpstreamProtocol.OPENAI_COMPAT);
-        ReflectionTestUtils.setField(service, "providerAdapter", adapter);
+        var adapter = new OpenAiMediaAdapter(op, UpstreamProtocol.OPENAI_COMPAT, mock(org.springframework.web.client.RestClient.class));
+        setProviderAdapter(adapter);
         AdapterExchange.Request request = op == ModelOperation.SPEECH
                 ? new AdapterExchange.JsonRequest(op, JSON.parseObject("{\"input\":\"\",\"voice\":\"alloy\"}"))
                 : new AdapterExchange.MultipartRequest(op, Map.of(), "clip.wav",
@@ -212,8 +226,8 @@ class LlmForwardUsagePublicationTest {
 
     @Test
     void mediaRejectionEvidenceFailureStillPublishesOriginalNotSentTerminal() {
-        var adapter = new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.OPENAI_COMPAT);
-        ReflectionTestUtils.setField(service, "providerAdapter", adapter);
+        var adapter = new OpenAiMediaAdapter(ModelOperation.SPEECH, UpstreamProtocol.OPENAI_COMPAT, mock(org.springframework.web.client.RestClient.class));
+        setProviderAdapter(adapter);
         when(budgets.recordUpstreamIntent(anyLong(), anyString(), anyLong(), anyString(), any())).thenReturn(42L);
         doThrow(new IllegalStateException("evidence unavailable"))
                 .when(budgets).recordUpstreamRejection(42L, UpstreamExecutionOutcome.NOT_SENT);
@@ -326,30 +340,36 @@ class LlmForwardUsagePublicationTest {
         });
         server.start();
         var limiter = new Resilience4jTimeLimiter(5000, 1, 0);
-        try {
-            primary.setApiUrl("http://127.0.0.1:" + server.getAddress().getPort());
-            ReflectionTestUtils.setField(service, "timeLimiter", limiter);
-            ReflectionTestUtils.setField(service, "maxRetries", 3);
-            if (op == ModelOperation.IMAGE_GENERATION) {
-                var adapter = new OpenAiJsonOperationAdapter(op, "/images/generations");
-                ReflectionTestUtils.setField(adapter, "maxImageJsonBytes", 4);
-                ReflectionTestUtils.setField(service, "providerAdapter", adapter);
-                assertThrows(UpstreamFailureException.class, () -> service.jsonCompletion(context, op,
-                        "{\"model\":\"alias\",\"prompt\":\"cat\"}", "real-image-limit", Instant.now()));
-            } else {
-                var adapter = new OpenAiMediaAdapter(op, UpstreamProtocol.OPENAI_COMPAT);
-                ReflectionTestUtils.setField(adapter, "maxOutputBytes", 4);
-                ReflectionTestUtils.setField(service, "providerAdapter", adapter);
-                AdapterExchange.Request request = op == ModelOperation.SPEECH
-                        ? new AdapterExchange.JsonRequest(op, JSON.parseObject("{\"input\":\"hi\",\"voice\":\"alloy\"}"))
-                        : new AdapterExchange.MultipartRequest(op, Map.of(), "clip.wav",
-                        org.springframework.http.MediaType.parseMediaType("audio/wav"), "audio".getBytes(StandardCharsets.UTF_8));
-                assertThrows(UpstreamFailureException.class, () -> service.media(context, op, "alias", request,
-                        "real-audio-limit", Instant.now()));
-            }
-            assertEquals(1, calls.get());
-            assertUnknownTerminal("FAIL");
-            verifyNoInteractions(fallbackExecutor);
+        LlmUpstreamProperties upstreamProperties = new LlmUpstreamProperties();
+        try (var httpClient = LlmHttpClientConfig.buildHttpClient(upstreamProperties)) {
+            var restClient = LlmHttpClientConfig.buildRestClient(httpClient);
+            var connProvider = LlmHttpClientConfig.buildConnectionProvider(upstreamProperties);
+            try {
+                var webClient = LlmHttpClientConfig.buildWebClient(connProvider, upstreamProperties);
+                primary.setApiUrl("http://127.0.0.1:" + server.getAddress().getPort());
+                setTimeLimiter(limiter);
+                setMaxRetries(3);
+                if (op == ModelOperation.IMAGE_GENERATION) {
+                    var adapter = new OpenAiJsonOperationAdapter(op, "/images/generations", restClient, webClient);
+                    ReflectionTestUtils.setField(adapter, "maxImageJsonBytes", 4);
+                    setProviderAdapter(adapter);
+                    assertThrows(UpstreamFailureException.class, () -> service.jsonCompletion(context, op,
+                            "{\"model\":\"alias\",\"prompt\":\"cat\"}", "real-image-limit", Instant.now()));
+                } else {
+                    var adapter = new OpenAiMediaAdapter(op, UpstreamProtocol.OPENAI_COMPAT, restClient);
+                    ReflectionTestUtils.setField(adapter, "maxOutputBytes", 4);
+                    setProviderAdapter(adapter);
+                    AdapterExchange.Request request = op == ModelOperation.SPEECH
+                            ? new AdapterExchange.JsonRequest(op, JSON.parseObject("{\"input\":\"hi\",\"voice\":\"alloy\"}"))
+                            : new AdapterExchange.MultipartRequest(op, Map.of(), "clip.wav",
+                            org.springframework.http.MediaType.parseMediaType("audio/wav"), "audio".getBytes(StandardCharsets.UTF_8));
+                    assertThrows(UpstreamFailureException.class, () -> service.media(context, op, "alias", request,
+                            "real-audio-limit", Instant.now()));
+                }
+                assertEquals(1, calls.get());
+                assertUnknownTerminal("FAIL");
+                verifyNoInteractions(fallbackExecutor);
+            } finally { connProvider.dispose(); }
         } finally { limiter.close(); server.stop(0); }
     }
 
@@ -365,7 +385,7 @@ class LlmForwardUsagePublicationTest {
             verify(timeLimiter, times(1)).execute(any(), any());
         } else {
             var media = mock(ProviderAdapter.class, withSettings().extraInterfaces(MediaOperationAdapter.class));
-            ReflectionTestUtils.setField(service, "providerAdapter", media);
+            setProviderAdapter(media);
             when(((MediaOperationAdapter) media).invoke(any(), any())).thenThrow(failure);
             assertSame(failure, assertThrows(UpstreamFailureException.class, () -> service.media(
                     context, op, "alias", new AdapterExchange.JsonRequest(op, new JSONObject()),
@@ -385,7 +405,7 @@ class LlmForwardUsagePublicationTest {
         stream(op, "cancel-unknown").take(1).blockLast();
         assertUnknownTerminal("ABORTED");
         reset(usagePublisher);
-        ReflectionTestUtils.setField(service, "streamIdleTimeoutMs", 20L);
+        setStreamIdleTimeoutMs(20L);
         assertThrows(RuntimeException.class, () -> stream(op, "idle-unknown").blockLast());
         assertUnknownTerminal("FAIL");
     }
@@ -514,10 +534,39 @@ class LlmForwardUsagePublicationTest {
     private RateLimiter rateLimiter;
     private CircuitBreaker circuitBreaker;
     private LlmServiceMapper serviceMapper;
+    private LlmUpstreamProperties upstreamProperties;
+    private LlmForwardGuard forwardGuard;
+    private LlmUsageAuditPublisher usageAuditPublisher;
+    private LlmBlockingExecutionPipeline blockingPipeline;
+    private LlmStreamForwardOrchestrator streamOrchestrator;
+    private LlmMediaForwardOrchestrator mediaOrchestrator;
+    private com.yonagi.verse.modules.usage.api.UserModelUsageFactPublisher userModelUsagePublisher;
     private DefaultLlmForwardService service;
     private LlmServiceDO primary;
     private UserContext context;
     private TenantDO tenant;
+
+    private void setMaxRetries(int retries) {
+        upstreamProperties.setMaxRetries(retries);
+    }
+
+    private void setStreamIdleTimeoutMs(long timeoutMs) {
+        upstreamProperties.setStreamIdleTimeoutMs(timeoutMs);
+    }
+
+    private void setCostingEnabled(boolean enabled) {
+        ReflectionTestUtils.setField(usageAuditPublisher, "costingEnabled", enabled);
+    }
+
+    private void setProviderAdapter(ProviderAdapter adapter) {
+        ReflectionTestUtils.setField(blockingPipeline, "providerAdapter", adapter);
+        ReflectionTestUtils.setField(streamOrchestrator, "providerAdapter", adapter);
+        ReflectionTestUtils.setField(mediaOrchestrator, "providerAdapter", adapter);
+    }
+
+    private void setTimeLimiter(Resilience4jTimeLimiter limiter) {
+        ReflectionTestUtils.setField(blockingPipeline, "timeLimiter", limiter);
+    }
 
     @BeforeEach
     void setUp() {
@@ -548,13 +597,29 @@ class LlmForwardUsagePublicationTest {
                 new DeepSeekUsageNormalizer(), new ZhipuUsageNormalizer(), new QwenUsageNormalizer(),
                 new DoubaoUsageNormalizer(), new KimiUsageNormalizer(), new MiniMaxUsageNormalizer(),
                 new OpenAiCompatibleUsageNormalizer()));
-        service = new DefaultLlmForwardService(modelResolver, providerAdapter, aesUtil, eventPublisher,
-                new com.yonagi.verse.modules.tenant.service.TenantAccessPolicy(tenantMapper, mock(com.yonagi.verse.modules.tenant.infra.mapper.UserTenantMapper.class)),
-                serviceMapper, rateLimiter, circuitBreaker, fallbackExecutor,
-                timeLimiter, registry, pricingResolver, new CostCalculator(), budgets, mock(com.yonagi.verse.modules.usage.api.UserModelUsageFactPublisher.class));
-        ReflectionTestUtils.setField(service, "maxRetries", 0);
-        ReflectionTestUtils.setField(service, "streamIdleTimeoutMs", 5000L);
-        ReflectionTestUtils.setField(service, "costingEnabled", true);
+        userModelUsagePublisher = mock(com.yonagi.verse.modules.usage.api.UserModelUsageFactPublisher.class);
+        upstreamProperties = new LlmUpstreamProperties();
+        upstreamProperties.setMaxRetries(0);
+        upstreamProperties.setStreamIdleTimeoutMs(5000L);
+        var tenantAccess = new com.yonagi.verse.modules.tenant.service.TenantAccessPolicy(
+                tenantMapper, mock(com.yonagi.verse.modules.tenant.infra.mapper.UserTenantMapper.class));
+        forwardGuard = new LlmForwardGuard(tenantAccess, aesUtil, rateLimiter);
+        usageAuditPublisher = new LlmUsageAuditPublisher(
+                eventPublisher, registry, pricingResolver, new CostCalculator(),
+                budgets, userModelUsagePublisher, forwardGuard);
+        setCostingEnabled(true);
+        blockingPipeline = new LlmBlockingExecutionPipeline(
+                modelResolver, providerAdapter, rateLimiter, circuitBreaker, fallbackExecutor,
+                timeLimiter, registry, budgets, upstreamProperties, forwardGuard, usageAuditPublisher);
+        var jsonOrchestrator = new LlmJsonForwardOrchestrator(
+                modelResolver, budgets, forwardGuard, blockingPipeline, usageAuditPublisher);
+        streamOrchestrator = new LlmStreamForwardOrchestrator(
+                modelResolver, providerAdapter, serviceMapper, rateLimiter, circuitBreaker,
+                registry, budgets, upstreamProperties, forwardGuard, usageAuditPublisher);
+        mediaOrchestrator = new LlmMediaForwardOrchestrator(
+                modelResolver, providerAdapter, rateLimiter, circuitBreaker,
+                registry, budgets, forwardGuard, usageAuditPublisher);
+        service = new DefaultLlmForwardService(jsonOrchestrator, streamOrchestrator, mediaOrchestrator, serviceMapper);
 
         tenant = new TenantDO();
         tenant.setTenantId(2L);
@@ -596,7 +661,7 @@ class LlmForwardUsagePublicationTest {
     }
 
     @Test void retryBudgetRejectionStopsAttemptsAndPreservesOneOriginalFailureTerminal() {
-        ReflectionTestUtils.setField(service, "maxRetries", 3);
+        setMaxRetries(3);
         when(timeLimiter.execute(any(), any())).thenThrow(retryableFailure());
         doNothing().doNothing().doThrow(new com.yonagi.verse.modules.llm.api.CostBudgetUnavailableException()).when(budgets).check(context, 10L);
         when(budgets.hasUpstream("retry-budget")).thenReturn(true);
@@ -652,7 +717,7 @@ class LlmForwardUsagePublicationTest {
 
     @Test
     void retryExhaustionStagesExactlyOneFailureEvent() {
-        ReflectionTestUtils.setField(service, "maxRetries", 1);
+        setMaxRetries(1);
         when(timeLimiter.execute(any(), any())).thenThrow(retryableFailure());
         when(fallbackExecutor.resolveFallback(primary)).thenReturn(null);
 
@@ -873,7 +938,7 @@ class LlmForwardUsagePublicationTest {
         verify(timeLimiter, times(1)).execute(any(), any());
 
         reset(timeLimiter, fallbackExecutor, usagePublisher);
-        ReflectionTestUtils.setField(service, "maxRetries", 3);
+        setMaxRetries(3);
         when(timeLimiter.execute(any(), any())).thenThrow(retryableFailure());
         assertThrows(UpstreamFailureException.class, () -> service.jsonCompletion(context,
                 ModelOperation.IMAGE_GENERATION, "{\"model\":\"alias\",\"prompt\":\"cat\"}",
@@ -1027,7 +1092,7 @@ class LlmForwardUsagePublicationTest {
     }
 
     @Test void unknownTimeoutNeverRetriesOrFallsBackAndDoesNotAssertFreeExecution() {
-        ReflectionTestUtils.setField(service, "maxRetries", 1);
+        setMaxRetries(1);
         var timeout = new UpstreamFailureException("timeout", LlmForwardErrorCodeEnum.UPSTREAM_TIMEOUT, true);
         when(timeLimiter.execute(any(), any())).thenThrow(timeout);
 
@@ -1054,7 +1119,7 @@ class LlmForwardUsagePublicationTest {
     }
 
     @Test void explicitRejectionCanRetryAndEachAttemptConsumesRateLimit() {
-        ReflectionTestUtils.setField(service, "maxRetries", 1);
+        setMaxRetries(1);
         when(timeLimiter.execute(any(), any())).thenAnswer(invocation -> ((Callable<?>) invocation.getArgument(1)).call());
         when(providerAdapter.forward(any())).thenThrow(UpstreamErrors.from(429, null))
                 .thenReturn("{\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}");
@@ -1066,7 +1131,7 @@ class LlmForwardUsagePublicationTest {
 
     @Test void realLimiterPreservesUpstreamValidationErrorAndAvoidsRetry() {
         var realLimiter = new Resilience4jTimeLimiter(1000, 1, 0);
-        ReflectionTestUtils.setField(service, "timeLimiter", realLimiter);
+        setTimeLimiter(realLimiter);
         var rejected = UpstreamErrors.from(400, "{\"error\":{\"message\":\"invalid input\"}}");
         when(providerAdapter.forward(any())).thenThrow(rejected);
         try {
@@ -1082,7 +1147,7 @@ class LlmForwardUsagePublicationTest {
     @ParameterizedTest @ValueSource(strings={"unavailable","limited"})
     void realLimiterPreservesBudgetRejectionBeforeAdapterWithoutUnknownFees(String reason) {
         var limiter = new Resilience4jTimeLimiter(2000,1,0);
-        ReflectionTestUtils.setField(service,"timeLimiter",limiter);
+        setTimeLimiter(limiter);
         RuntimeException refusal = reason.equals("unavailable") ? new com.yonagi.verse.modules.llm.api.CostBudgetUnavailableException()
                 : new com.yonagi.verse.modules.llm.api.CostLimitExceededException(new com.yonagi.verse.modules.llm.api.CostBudgetDecision(
                 List.of(new com.yonagi.verse.modules.apikey.api.ApiKeyCostStatusRespDTO.Hit("TENANT","MONTH","2026-11-01T00:00+08:00")),false));
@@ -1099,7 +1164,7 @@ class LlmForwardUsagePublicationTest {
 
     @Test void timeoutDuringBudgetWaitCannotSendWhenTheWorkerReturnsLate() throws Exception {
         var limiter = new Resilience4jTimeLimiter(100,1,1000);
-        ReflectionTestUtils.setField(service,"timeLimiter",limiter);
+        setTimeLimiter(limiter);
         var entered=new CountDownLatch(1); var release=new CountDownLatch(1); var finished=new CountDownLatch(1);
         doAnswer(i -> {
             entered.countDown();
@@ -1119,7 +1184,7 @@ class LlmForwardUsagePublicationTest {
     }
 
     @Test void ordinaryAdapterValidationIsRecordedAsDispatchFailure() {
-        var limiter=new Resilience4jTimeLimiter(1000,1,0); ReflectionTestUtils.setField(service,"timeLimiter",limiter);
+        var limiter=new Resilience4jTimeLimiter(1000,1,0); setTimeLimiter(limiter);
         var invalid=new ClientException(LlmForwardErrorCodeEnum.OUTPUT_TOKEN_LIMIT_INVALID);
         when(providerAdapter.forward(any())).thenThrow(invalid);
         when(budgets.hasUpstream("local-validation")).thenReturn(true);
@@ -1164,7 +1229,7 @@ class LlmForwardUsagePublicationTest {
     @ParameterizedTest @ValueSource(strings={"permit","adapter"})
     void mediaFailureRetainsOriginalStageAndNeverFabricatesSuccess(String stage) {
         var media=mock(ProviderAdapter.class,withSettings().extraInterfaces(MediaOperationAdapter.class));
-        ReflectionTestUtils.setField(service,"providerAdapter",media);
+        setProviderAdapter(media);
         RuntimeException failure=stage.equals("permit") ? new com.yonagi.verse.modules.llm.api.CostBudgetUnavailableException()
                 : new IllegalStateException("media conversion failed");
         if(stage.equals("permit")) doThrow(failure).when(budgets).permit(context,10L,"media-local");
@@ -1197,11 +1262,18 @@ class LlmForwardUsagePublicationTest {
             finally { exchange.close(); completed.countDown(); }
         });
         server.start();
+        var upstreamProperties = new LlmUpstreamProperties();
+        upstreamProperties.setConnectTimeout(1000);
+        upstreamProperties.setReadTimeout(3000);
+        var httpClient = LlmHttpClientConfig.buildHttpClient(upstreamProperties);
+        var connProvider = LlmHttpClientConfig.buildConnectionProvider(upstreamProperties);
         var realLimiter = new Resilience4jTimeLimiter(500, 1, 0);
         primary.setApiUrl("http://127.0.0.1:" + server.getAddress().getPort());
-        ReflectionTestUtils.setField(service, "timeLimiter", realLimiter);
-        ReflectionTestUtils.setField(service, "providerAdapter", new OpenAiCompatibleAdapter(1000, 3000));
-        ReflectionTestUtils.setField(service, "maxRetries", 1);
+        setTimeLimiter(realLimiter);
+        setProviderAdapter(new OpenAiCompatibleAdapter(
+                LlmHttpClientConfig.buildRestClient(httpClient),
+                LlmHttpClientConfig.buildWebClient(connProvider, upstreamProperties)));
+        setMaxRetries(1);
         try {
             var result = caller.submit(() -> assertThrows(UpstreamFailureException.class, () -> service.chatCompletion(
                     context, "{\"model\":\"alias\"}", "http-unknown", Instant.now())));
@@ -1216,7 +1288,7 @@ class LlmForwardUsagePublicationTest {
             release.countDown(); assertTrue(completed.await(2, TimeUnit.SECONDS));
             verify(budgets, times(1)).settle(any()); assertEquals(1, calls.get());
         } finally {
-            release.countDown(); caller.shutdownNow(); realLimiter.close(); server.stop(0); serverWorkers.shutdownNow();
+            release.countDown(); caller.shutdownNow(); realLimiter.close(); httpClient.close(); connProvider.dispose(); server.stop(0); serverWorkers.shutdownNow();
         }
     }
 

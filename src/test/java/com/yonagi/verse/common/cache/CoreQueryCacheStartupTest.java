@@ -8,13 +8,14 @@ import com.yonagi.verse.modules.llm.infra.mapper.LlmPricingPeakPeriodMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServicePricingMapper;
+import com.yonagi.verse.modules.llm.infra.config.LlmHttpClientConfig;
 import com.yonagi.verse.modules.llm.infra.provider.AdapterRegistry;
-import com.yonagi.verse.modules.llm.infra.provider.NativeChatAdapters;
+import com.yonagi.verse.modules.llm.infra.provider.AnthropicChatAdapter;
+import com.yonagi.verse.modules.llm.infra.provider.NativeChatAdapterConfiguration;
 import com.yonagi.verse.modules.llm.infra.provider.NativeEmbeddingAdapters;
 import com.yonagi.verse.modules.llm.infra.provider.RoutingProviderAdapter;
-import com.yonagi.verse.modules.llm.service.LiveModelBindingCacheBehavior;
-import com.yonagi.verse.modules.llm.service.LiveModelRouteCacheBehavior;
 import com.yonagi.verse.modules.llm.service.ModelAvailabilityChecker;
+import com.yonagi.verse.modules.llm.service.ModelRouteCacheReader;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
 import org.junit.jupiter.api.Tag;
@@ -22,6 +23,12 @@ import org.junit.jupiter.api.Tag;
 import com.yonagi.verse.support.MySqlTestDatabase;
 import com.yonagi.verse.modules.llm.service.DefaultModelResolver;
 import com.yonagi.verse.modules.llm.service.DefaultLlmForwardService;
+import com.yonagi.verse.modules.llm.service.LlmBlockingExecutionPipeline;
+import com.yonagi.verse.modules.llm.service.LlmForwardGuard;
+import com.yonagi.verse.modules.llm.service.LlmJsonForwardOrchestrator;
+import com.yonagi.verse.modules.llm.service.LlmMediaForwardOrchestrator;
+import com.yonagi.verse.modules.llm.service.LlmStreamForwardOrchestrator;
+import com.yonagi.verse.modules.llm.service.LlmUsageAuditPublisher;
 import com.yonagi.verse.modules.llm.api.LlmForwardService;
 import com.yonagi.verse.modules.budget.service.CostBudgetService;
 import com.yonagi.verse.modules.llm.service.PricingResolver;
@@ -69,9 +76,9 @@ class CoreQueryCacheStartupTest {
             assertThat(application).hasNotFailed();
             assertThat(application).hasSingleBean(ModelResolver.class);
             assertThat(application).hasSingleBean(LlmForwardService.class);
-            assertThat(org.springframework.aop.support.AopUtils.isAopProxy(application.getBean(ModelResolver.class))).isTrue();
+            assertThat(org.springframework.aop.support.AopUtils.isAopProxy(application.getBean(ModelRouteCacheReader.class))).isTrue();
             assertThat(org.springframework.aop.support.AopUtils.isAopProxy(application.getBean("anthropicChatAdapter"))).isFalse();
-            assertThat(application.getBean("anthropicChatAdapter")).isInstanceOf(NativeChatAdapters.Anthropic.class);
+            assertThat(application.getBean("anthropicChatAdapter")).isInstanceOf(AnthropicChatAdapter.class);
             assertThat(application.getBean("ollamaEmbeddingAdapter")).isInstanceOf(NativeEmbeddingAdapters.Ollama.class);
         });
     }
@@ -106,10 +113,13 @@ class CoreQueryCacheStartupTest {
     @Configuration(proxyBeanMethods = false)
     @EnableAspectJAutoProxy(proxyTargetClass = true)
     @Import({QueryCatalogue.class, CoreQueryCacheAspect.class, NoQueryAccess.class, HourlyCacheBehavior.class,
-            ModelAvailabilityChecker.class, DefaultModelResolver.class,
-            LiveModelRouteCacheBehavior.class, LiveModelBindingCacheBehavior.class, AdapterRegistry.class,
-            NativeChatAdapters.Registrations.class, NativeEmbeddingAdapters.Registrations.class,
-            RoutingProviderAdapter.class, DefaultLlmForwardService.class, PricingResolver.class,
+            ModelAvailabilityChecker.class, ModelRouteCacheReader.class, DefaultModelResolver.class,
+            AdapterRegistry.class,
+            LlmHttpClientConfig.class, NativeChatAdapterConfiguration.class, NativeEmbeddingAdapters.Registrations.class,
+            RoutingProviderAdapter.class, LlmForwardGuard.class, LlmUsageAuditPublisher.class,
+            LlmBlockingExecutionPipeline.class, LlmJsonForwardOrchestrator.class,
+            LlmStreamForwardOrchestrator.class, LlmMediaForwardOrchestrator.class,
+            DefaultLlmForwardService.class, PricingResolver.class,
             CostCalculator.class, UsageNormalizerRegistry.class, Resilience4jTimeLimiter.class})
     static class StartupConfiguration { }
 }
