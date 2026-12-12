@@ -1,0 +1,47 @@
+# Codecov 覆盖率口径配置
+# 与 AGENTS.md「当前单元测试治理范围」及 docs/agent/testing-and-delivery.md 对齐：
+# 覆盖率仅度量 Service、Controller 契约、独立业务规则和核心工具代码，
+# 排除启动类、纯数据载体、Mapper、配置/Bean 装配及 Redis/缓存/Outbox/MQ 等基础设施层。
+
+codecov:
+  require_ci_to_pass: true
+
+coverage:
+  precision: 2
+  round: down
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 1%
+        informational: true
+    patch:
+      default:
+        target: 80%
+        threshold: 2%
+        informational: true
+
+ignore:
+  # 启动类
+  - "src/main/java/com/yonagi/verse/VerseApplication.java"
+  # 全局配置、常量、枚举、错误码/异常/响应载体
+  - "src/main/java/com/yonagi/verse/common/config/**"
+  - "src/main/java/com/yonagi/verse/common/constant/**"
+  - "src/main/java/com/yonagi/verse/common/enums/**"
+  - "src/main/java/com/yonagi/verse/common/convention/**"
+  # 持久化、查询缓存切面、Outbox/MQ 基础设施
+  - "src/main/java/com/yonagi/verse/common/persistence/**"
+  - "src/main/java/com/yonagi/verse/common/cache/**"
+  - "src/main/java/com/yonagi/verse/common/async/**"
+  # 模块内配置、启动初始化器、DO/Mapper/Projection/DTO 载体
+  - "src/main/java/com/yonagi/verse/modules/*/infra/config/**"
+  - "src/main/java/com/yonagi/verse/modules/*/infra/entity/**"
+  - "src/main/java/com/yonagi/verse/modules/*/infra/mapper/**"
+  - "src/main/java/com/yonagi/verse/modules/*/infra/projection/**"
+  - "src/main/java/com/yonagi/verse/modules/*/web/dto/**"
+  # 模块内薄适配器与 MQ/Redis 限流基础设施（保留 skillhub/infra/adapter/validation/** 纯校验策略）
+  - "src/main/java/com/yonagi/verse/modules/*/infra/adapter/*.java"
+  - "src/main/java/com/yonagi/verse/modules/*/infra/messaging/**"
+  - "src/main/java/com/yonagi/verse/modules/*/infra/resilience/**"
+  # 数据库迁移与 Schema 脚本
+  - "src/main/resources/db/**"
