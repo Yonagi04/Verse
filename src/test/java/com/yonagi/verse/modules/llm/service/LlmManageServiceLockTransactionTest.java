@@ -19,6 +19,9 @@ import com.yonagi.verse.modules.llm.web.dto.LlmServiceUpdateReqDTO;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import com.yonagi.verse.modules.tenant.api.TenantActivityPort;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -27,6 +30,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -281,6 +285,46 @@ class LlmManageServiceLockTransactionTest {
         assertEquals(LlmManageErrorCodeEnum.LLM_NAME_DUPLICATED.code(), ex.getErrorCode());
         verify(txManager).rollback(any());
         assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    @Test
+    void sanitizesLineBreaksInLockFailureLogs() throws InterruptedException {
+        Logger logger = (Logger) LoggerFactory.getLogger(LlmManageService.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            when(lock.tryLock(anyLong(), anyLong(), any(TimeUnit.class)))
+                    .thenThrow(new InterruptedException("interrupted"));
+
+            assertThrows(ServerException.class,
+                    () -> service.addLlmService(1L, 2L, validAddRequest("gpt\r\nforged")));
+            assertTrue(Thread.interrupted());
+
+            LlmServiceUpdateReqDTO rename = new LlmServiceUpdateReqDTO();
+            rename.setName("upd\nforged");
+            assertThrows(ServerException.class,
+                    () -> service.updateLlmService(1L, 2L, 3L, rename));
+            assertTrue(Thread.interrupted());
+
+            when(lock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+            when(llmServiceMapper.selectCount(any())).thenReturn(0L);
+            when(llmServiceMapper.insert(any(LlmServiceDO.class))).thenReturn(1);
+            doThrow(new IllegalStateException("redis glitch")).when(lock).unlock();
+            assertTrue(service.addLlmService(1L, 2L, validAddRequest("key\r\nforged")));
+
+            assertEquals(3, appender.list.size());
+            assertTrue(appender.list.get(0).getFormattedMessage().contains("name=gpt__forged"));
+            assertTrue(appender.list.get(1).getFormattedMessage().contains("name=upd_forged"));
+            assertTrue(appender.list.get(2).getFormattedMessage().contains("key__forged"));
+            for (ILoggingEvent event : appender.list) {
+                assertFalse(event.getFormattedMessage().contains("\r"));
+                assertFalse(event.getFormattedMessage().contains("\n"));
+            }
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
     }
 
     private LlmServiceAddReqDTO validAddRequest(String name) {

@@ -177,7 +177,8 @@ public class LlmManageService {
                     userId, tenantId, normalizedName, requestParam, bindings, credentialMode.name())));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.error("llm name lock interrupt for tenantId={}, name={}", tenantId, normalizedName, e);
+            log.error("llm name lock interrupt for tenantId={}, name={}",
+                    tenantId, sanitizeForLog(normalizedName), e);
             throw new ServerException(LlmManageErrorCodeEnum.THREAD_INTERRUPTED);
         } catch (AbstractException e) {
             throw e;
@@ -345,7 +346,8 @@ public class LlmManageService {
                     userId, tenantId, serviceId, requestParam, requestedName)));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.error("llm name lock interrupt for tenantId={}, name={}", tenantId, requestedName, e);
+            log.error("llm name lock interrupt for tenantId={}, name={}",
+                    tenantId, sanitizeForLog(requestedName), e);
             throw new ServerException(LlmManageErrorCodeEnum.THREAD_INTERRUPTED);
         } catch (AbstractException e) {
             throw e;
@@ -533,8 +535,16 @@ public class LlmManageService {
                 lock.unlock();
             }
         } catch (RuntimeException ex) {
-            log.warn("释放模型名称分布式锁失败: key={}, type={}", lockKey, ex.getClass().getSimpleName(), ex);
+            log.warn("释放模型名称分布式锁失败: key={}, type={}",
+                    sanitizeForLog(lockKey), ex.getClass().getSimpleName(), ex);
         }
+    }
+
+    private static String sanitizeForLog(String value) {
+        if (value == null) {
+            return "null";
+        }
+        return value.replace('\r', '_').replace('\n', '_');
     }
 
     /**

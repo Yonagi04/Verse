@@ -48,26 +48,19 @@ public class RedisInitializer implements CommandLineRunner {
         }
 
         RLock lock = redissonClient.getLock(RedisKeyConstant.INIT_REDIS_LOCK_KEY);
-        boolean acquired;
+        boolean acquired = false;
         try {
             // 不指定固定 leaseTime，启用 Redisson watchdog 自动续期并在进程崩溃后自动释放。
             acquired = lock.tryLock(LOCK_WAIT_SECONDS, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.warn("等待存量数据初始化锁时被中断，跳过本次同步");
-            return;
-        }
-
-        if (!acquired) {
-            if (allInitialized()) {
-                log.info("其他实例已完成存量数据初始化，跳过同步");
-            } else {
-                log.warn("未能在 {}s 内获取存量数据初始化锁，跳过本次同步以避免阻塞启动", LOCK_WAIT_SECONDS);
+            if (!acquired) {
+                if (allInitialized()) {
+                    log.info("其他实例已完成存量数据初始化，跳过同步");
+                } else {
+                    log.warn("未能在 {}s 内获取存量数据初始化锁，跳过本次同步以避免阻塞启动", LOCK_WAIT_SECONDS);
+                }
+                return;
             }
-            return;
-        }
 
-        try {
             boolean bloomInitialized = isInitialized(RedisKeyConstant.INIT_BLOOM_FILTER_FLAG_KEY);
             boolean emailSetInitialized = isInitialized(RedisKeyConstant.INIT_EMAIL_SET_FLAG_KEY);
             boolean phoneSetInitialized = isInitialized(RedisKeyConstant.INIT_PHONE_SET_FLAG_KEY);
@@ -76,9 +69,18 @@ public class RedisInitializer implements CommandLineRunner {
                 return;
             }
             syncUsers(bloomInitialized, emailSetInitialized, phoneSetInitialized);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("等待存量数据初始化锁时被中断，跳过本次同步");
         } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
+            if (acquired) {
+                try {
+                    // unlock 原子校验持锁线程，避免前置远程查询及解锁异常覆盖主异常或中断启动。
+                    lock.unlock();
+                } catch (RuntimeException ex) {
+                    log.warn("释放存量数据初始化锁失败: key={}, type={}",
+                            RedisKeyConstant.INIT_REDIS_LOCK_KEY, ex.getClass().getSimpleName(), ex);
+                }
             }
         }
     }
