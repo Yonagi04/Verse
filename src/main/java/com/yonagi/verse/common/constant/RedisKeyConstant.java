@@ -23,6 +23,18 @@ public class RedisKeyConstant {
      */
     public final static String LOCK_USER_REGISTER_KEY = "verse:lock_user-register:";
 
+    /** 存量用户数据启动回填分布式锁。 */
+    public static final String INIT_REDIS_LOCK_KEY = "verse:lock:redis-init";
+
+    /** 存量用户名布隆过滤器初始化完成标记。 */
+    public static final String INIT_BLOOM_FILTER_FLAG_KEY = "verse:init:bloom-filter";
+
+    /** 存量用户邮箱集合初始化完成标记。 */
+    public static final String INIT_EMAIL_SET_FLAG_KEY = "verse:init:email-set";
+
+    /** 存量用户手机号集合初始化完成标记。 */
+    public static final String INIT_PHONE_SET_FLAG_KEY = "verse:init:phone-set";
+
     /**
      * 用户登录会话key（{userId} → LoginSessionVO）
      */

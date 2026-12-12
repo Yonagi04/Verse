@@ -3,6 +3,7 @@ package com.yonagi.verse.modules.identity.infra.mapper;
 import org.apache.ibatis.annotations.Mapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.yonagi.verse.modules.identity.infra.entity.UserDO;
+import com.yonagi.verse.modules.identity.infra.projection.UserRedisInitProjection;
 import com.yonagi.verse.modules.identity.api.CurrentTenantState;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
@@ -20,6 +21,17 @@ import java.util.List;
 
 @Mapper
 public interface UserMapper extends BaseMapper<UserDO> {
+
+    /** 启动预热按自增主键游标分页读取有效用户的最小字段。 */
+    @Select("""
+            SELECT id, user_id AS userId, username, phone_hash AS phoneHash, email_hash AS emailHash
+            FROM t_user
+            WHERE del_flag = 0 AND id > #{afterId}
+            ORDER BY id ASC
+            LIMIT #{limit}
+            """)
+    List<UserRedisInitProjection> selectRedisInitBatch(@Param("afterId") long afterId,
+                                                       @Param("limit") int limit);
 
     /** 用量写入和注销清理共用用户行锁；注销后不允许统计重新落库。 */
     @Select("SELECT user_id,status,del_flag FROM t_user WHERE user_id=#{userId} FOR UPDATE")
