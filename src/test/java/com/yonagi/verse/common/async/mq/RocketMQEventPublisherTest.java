@@ -64,7 +64,11 @@ class RocketMQEventPublisherTest {
                     EventHandlerRegistry.class, RocketMQConsumerDispatcher.class)
             .withBean(RocketMQTemplate.class, () -> mock(RocketMQTemplate.class))
             .withBean(UserMapper.class, () -> mock(UserMapper.class))
+            .withBean(com.yonagi.verse.modules.identity.api.UserDirectoryPort.class,
+                    () -> mock(com.yonagi.verse.modules.identity.api.UserDirectoryPort.class))
             .withBean(com.yonagi.verse.modules.budget.service.TenantCostBudgetLedger.class, () -> mock(com.yonagi.verse.modules.budget.service.TenantCostBudgetLedger.class))
+            .withBean(com.yonagi.verse.modules.llm.api.ModelBudgetConfigPort.class,
+                    () -> mock(com.yonagi.verse.modules.llm.api.ModelBudgetConfigPort.class))
             .withBean(TenantMapper.class, () -> mock(TenantMapper.class))
             .withBean(com.yonagi.verse.modules.tenant.service.TenantAccessPolicy.class,
                     () -> mock(com.yonagi.verse.modules.tenant.service.TenantAccessPolicy.class))
