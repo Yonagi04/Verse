@@ -64,7 +64,7 @@ class UserLoginSessionServiceTest {
     @Mock ValueOperations<String, String> tokens;
     @Mock LoginDeviceService deviceProjection;
     @InjectMocks UserLoginSessionService sessions;
-    @InjectMocks UserService userService;
+    @InjectMocks UserAuthService userAuthService;
 
     private final MockHttpServletRequest request = new MockHttpServletRequest();
 
@@ -169,9 +169,9 @@ class UserLoginSessionServiceTest {
                 "original-device", sessionJson("token", 10L), "another-device", sessionJson("other-token", 10L)));
         request.addHeader("User-Agent", "different-agent");
         request.setRemoteAddr("203.0.113.12");
-        ReflectionTestUtils.setField(userService, "loginSessions", sessions);
+        ReflectionTestUtils.setField(userAuthService, "loginSessions", sessions);
 
-        assertTrue(userService.logout(10L));
+        assertTrue(userAuthService.logout(10L));
 
         verify(redis).delete(RedisKeyConstant.USER_LOGIN_TOKEN_KEY + DigestUtil.md5Hex("token"));
         verify(redis, never()).delete(RedisKeyConstant.USER_LOGIN_TOKEN_KEY + DigestUtil.md5Hex("other-token"));

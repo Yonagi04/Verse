@@ -58,7 +58,7 @@ public class ExternalAuthService {
     private final PasswordEncoder passwords;
     private final JwtUtil jwt;
     private final UserLoginSessionService sessions;
-    private final UserService registration;
+    private final UserRegistrationWriter registration;
     private final CurrentTenantLookupPort tenants;
     private final UserSecurityLocks locks;
     private final TransactionTemplate tx;
@@ -71,7 +71,7 @@ public class ExternalAuthService {
     public ExternalAuthService(ExternalAuthProperties config, ExternalProviderAdapter providers, ExternalAuthFlowMapper flows,
             ExternalIdentityMapper identities, UserExternalBindingMapper bindings, UserSecurityGuardMapper guards, UserMapper users,
             StringRedisTemplate redis, AesUtil aes, PasswordEncoder passwords, JwtUtil jwt, UserLoginSessionService sessions,
-            UserService registration, CurrentTenantLookupPort tenants, UserSecurityLocks locks, PlatformTransactionManager manager) {
+            UserRegistrationWriter registration, CurrentTenantLookupPort tenants, UserSecurityLocks locks, PlatformTransactionManager manager) {
         this.config=config; this.providers=providers; this.flows=flows; this.identities=identities; this.bindings=bindings;
         this.guards=guards; this.users=users; this.redis=redis; this.aes=aes; this.passwords=passwords; this.jwt=jwt;
         this.sessions=sessions; this.registration=registration; this.tenants=tenants; this.locks=locks;

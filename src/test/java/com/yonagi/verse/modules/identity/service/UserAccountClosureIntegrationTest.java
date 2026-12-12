@@ -85,7 +85,8 @@ public class UserAccountClosureIntegrationTest {
     private LlmServiceMapper models;
     private DomainEventOutboxMapper outbox;
     private ReliableDomainEventPublisher events;
-    private UserService account;
+    private UserAccountClosureService account;
+    private UserPasswordService passwordService;
     private UserClosedEventHandler handler;
     private UserAccountCleanupService cleanup;
     private final LocalDateTime bucket = LocalDateTime.of(2026, 10, 1, 10, 0);
@@ -145,9 +146,11 @@ public class UserAccountClosureIntegrationTest {
                 new com.yonagi.verse.modules.tenant.infra.adapter.TenantPersonalProvisionerAdapter(tenants));
         dependencies.put(com.yonagi.verse.modules.identity.api.UserRegistrationWelcomeNotifier.class,
                 new com.yonagi.verse.modules.notification.infra.adapter.UserRegistrationWelcomeNotificationAdapter(events));
-        account = transactional(bean(UserService.class, Map.of(
-                com.yonagi.verse.modules.identity.api.AccountContactChangeListener.class, List.of(),
+        var accountSupport = bean(UserAccountSupport.class);
+        dependencies.put(UserAccountSupport.class, accountSupport);
+        account = transactional(bean(UserAccountClosureService.class, Map.of(
                 com.yonagi.verse.modules.identity.api.AccountClosureSyncParticipant.class, List.of(tenantParticipant, skillParticipant))));
+        passwordService = transactional(bean(UserPasswordService.class));
         when(((VerificationSmsService) dependencies.get(VerificationSmsService.class)).sendAccountClosure(1L, "13800138000"))
                 .thenReturn(true);
         when(((AesUtil) dependencies.get(AesUtil.class)).decrypt("encrypted-phone")).thenReturn("13800138000");
@@ -270,12 +273,12 @@ public class UserAccountClosureIntegrationTest {
         var aes = (AesUtil) dependencies.get(AesUtil.class);
         when(aes.hashForLookup("13800138000")).thenReturn("phone1");
         when(sms.sendPasswordReset("13800138000")).thenReturn(true);
-        assertTrue(account.sendingPhoneCode(request));
+        assertTrue(passwordService.sendingPhoneCode(request));
         verify(sms).sendPasswordReset("13800138000");
         clearInvocations(sms);
         request.setPhone("13900139000");
         when(aes.hashForLookup("13900139000")).thenReturn("not-registered");
-        assertThrows(ClientException.class, () -> account.sendingPhoneCode(request));
+        assertThrows(ClientException.class, () -> passwordService.sendingPhoneCode(request));
         verifyNoInteractions(sms);
     }
 

@@ -44,7 +44,7 @@ class ExternalAuthServiceTest {
     ValueOperations<String,String> values=mock(ValueOperations.class);
     ExternalProviderAdapter adapter=mock(ExternalProviderAdapter.class);
     UserLoginSessionService sessions=mock(UserLoginSessionService.class);
-    UserService registration=mock(UserService.class);
+    UserRegistrationWriter registration=mock(UserRegistrationWriter.class);
     com.yonagi.verse.modules.identity.api.CurrentTenantLookupPort tenants=mock(com.yonagi.verse.modules.identity.api.CurrentTenantLookupPort.class);
     UserSecurityLocks locks=mock(UserSecurityLocks.class);
     PlatformTransactionManager manager = mock(PlatformTransactionManager.class);

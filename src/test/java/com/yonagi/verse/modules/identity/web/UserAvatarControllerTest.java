@@ -9,7 +9,11 @@ import com.yonagi.verse.common.web.GlobalExceptionHandler;
 import com.yonagi.verse.modules.identity.api.UserErrorCodeEnum;
 import com.yonagi.verse.modules.identity.service.LoginDeviceService;
 import com.yonagi.verse.modules.identity.service.LoginHistoryService;
-import com.yonagi.verse.modules.identity.service.UserService;
+import com.yonagi.verse.modules.identity.service.UserAccountClosureService;
+import com.yonagi.verse.modules.identity.service.UserAuthService;
+import com.yonagi.verse.modules.identity.service.UserPasswordService;
+import com.yonagi.verse.modules.identity.service.UserProfileService;
+import com.yonagi.verse.modules.identity.service.UserRegistrationService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,13 +38,19 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 class UserAvatarControllerTest {
 
-    private final UserService userService = mock(UserService.class);
+    private final UserProfileService userProfileService = mock(UserProfileService.class);
     private MockMvc mvc;
 
     @BeforeEach
     void setUp() {
         UserController controller = new UserController(
-                userService, mock(LoginDeviceService.class), mock(LoginHistoryService.class));
+                mock(UserRegistrationService.class),
+                mock(UserAuthService.class),
+                userProfileService,
+                mock(UserPasswordService.class),
+                mock(UserAccountClosureService.class),
+                mock(LoginDeviceService.class),
+                mock(LoginHistoryService.class));
         mvc = MockMvcBuilders.standaloneSetup(controller)
                 .setCustomArgumentResolvers(new CurrentUserArgumentResolver())
                 .setControllerAdvice(new GlobalExceptionHandler())
@@ -57,14 +67,14 @@ class UserAvatarControllerTest {
     void bindsMultipartFilePartAndReturnsAvatarUrl() throws Exception {
         MockMultipartFile file = new MockMultipartFile(
                 "file", "avatar.png", "image/png", new byte[] {1, 2, 3, 4});
-        when(userService.uploadAvatar(eq(42L), any())).thenReturn("https://cdn.example.test/verse/avatars/42/a.webp");
+        when(userProfileService.uploadAvatar(eq(42L), any())).thenReturn("https://cdn.example.test/verse/avatars/42/a.webp");
 
         mvc.perform(multipart("/api/v1/users/me/avatar").file(file))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("0"))
                 .andExpect(jsonPath("$.data").value("https://cdn.example.test/verse/avatars/42/a.webp"));
 
-        verify(userService).uploadAvatar(eq(42L), any());
+        verify(userProfileService).uploadAvatar(eq(42L), any());
     }
 
     @Test
@@ -73,7 +83,7 @@ class UserAvatarControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(BaseErrorCode.CLIENT_ERROR.code()));
 
-        verifyNoInteractions(userService);
+        verifyNoInteractions(userProfileService);
     }
 
     @Test
@@ -84,14 +94,14 @@ class UserAvatarControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(BaseErrorCode.CLIENT_ERROR.code()));
 
-        verifyNoInteractions(userService);
+        verifyNoInteractions(userProfileService);
     }
 
     @Test
     void propagatesAvatarValidationFailureCode() throws Exception {
         MockMultipartFile file = new MockMultipartFile(
                 "file", "bad.gif", "image/gif", new byte[] {1, 2, 3});
-        when(userService.uploadAvatar(eq(42L), any()))
+        when(userProfileService.uploadAvatar(eq(42L), any()))
                 .thenThrow(new ClientException(UserErrorCodeEnum.AVATAR_TYPE_INVALID));
 
         mvc.perform(multipart("/api/v1/users/me/avatar").file(file))

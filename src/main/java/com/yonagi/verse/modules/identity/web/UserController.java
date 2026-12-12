@@ -23,7 +23,11 @@ import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.security.CurrentUser;
 import com.yonagi.verse.modules.identity.service.LoginDeviceService;
 import com.yonagi.verse.modules.identity.service.LoginHistoryService;
-import com.yonagi.verse.modules.identity.service.UserService;
+import com.yonagi.verse.modules.identity.service.UserAccountClosureService;
+import com.yonagi.verse.modules.identity.service.UserAuthService;
+import com.yonagi.verse.modules.identity.service.UserPasswordService;
+import com.yonagi.verse.modules.identity.service.UserProfileService;
+import com.yonagi.verse.modules.identity.service.UserRegistrationService;
 import com.yonagi.verse.common.web.ClientRequestContexts;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
@@ -54,86 +58,90 @@ import java.util.List;
 @RequestMapping("/api/v1/users")
 public class UserController {
 
-    private final UserService userService;
+    private final UserRegistrationService userRegistrationService;
+    private final UserAuthService userAuthService;
+    private final UserProfileService userProfileService;
+    private final UserPasswordService userPasswordService;
+    private final UserAccountClosureService userAccountClosureService;
     private final LoginDeviceService loginDeviceService;
     private final LoginHistoryService loginHistoryService;
 
     @GetMapping("/hasUsername")
     public Result<Boolean> hasUsername(@RequestParam String username) {
-        return Results.success(userService.hasUsername(username));
+        return Results.success(userRegistrationService.hasUsername(username));
     }
 
     @PostMapping("/register")
     public Result<UserRegisterRespDTO> register(@Valid @RequestBody UserRegisterReqDTO requestParam) {
-        UserRegisterRespDTO dto = userService.register(requestParam);
+        UserRegisterRespDTO dto = userRegistrationService.register(requestParam);
         return Results.success(dto);
     }
 
     @PostMapping("/login")
     public Result<UserLoginRespDTO> login(@Valid @RequestBody UserLoginReqDTO requestParam,
                                           HttpServletRequest request) {
-        UserLoginRespDTO dto = userService.login(requestParam, ClientRequestContexts.from(request));
+        UserLoginRespDTO dto = userAuthService.login(requestParam, ClientRequestContexts.from(request));
         return Results.success(dto);
     }
 
     @GetMapping("/me")
     public Result<UserRespDTO> getCurrentUser(@CurrentUser Long userId,
                                               @RequestParam(defaultValue = "true") boolean mask) {
-        UserRespDTO dto = userService.getCurrentUser(userId, mask);
+        UserRespDTO dto = userProfileService.getCurrentUser(userId, mask);
         return Results.success(dto);
     }
 
     @GetMapping("/getUserInfo")
     public Result<UserInfoRespDTO> getUserInfo(@RequestParam Long userId) {
-        return Results.success(userService.getUserInfo(userId));
+        return Results.success(userProfileService.getUserInfo(userId));
     }
 
     @PostMapping("/me")
     public Result<Boolean> updateProfile(@CurrentUser Long userId,
                                          @Valid @RequestBody UserUpdateReqDTO requestParam) {
-        return Results.success(userService.updateProfile(userId, requestParam));
+        return Results.success(userProfileService.updateProfile(userId, requestParam));
     }
 
     @GetMapping("/logout")
     public Result<Boolean> logout(@CurrentUser Long userId) {
-        return Results.success(userService.logout(userId));
+        return Results.success(userAuthService.logout(userId));
     }
 
     @PostMapping("/updatePassword")
     public Result<Boolean> updatePassword(@CurrentUser Long userId,
                                           @Valid @RequestBody UserUpdatePasswordReqDTO requestParam) {
-        return Results.success(userService.updatePassword(userId, requestParam));
+        return Results.success(userPasswordService.updatePassword(userId, requestParam));
     }
 
     @PostMapping("/password/reset/sendCode")
     public Result<Boolean> sendingPhoneCode(@Valid @RequestBody UserSendingPhoneCodeReqDTO requestParam) {
-        return Results.success(userService.sendingPhoneCode(requestParam));
+        return Results.success(userPasswordService.sendingPhoneCode(requestParam));
     }
 
     @PostMapping("/password/reset/verifyCode")
     public Result<UserVerifyPhoneCodeRespDTO> verifyCode(@Valid @RequestBody UserVerifyPhoneCodeReqDTO requestParam) {
-        return Results.success(userService.verifyCode(requestParam));
+        return Results.success(userPasswordService.verifyCode(requestParam));
     }
 
     @PostMapping("/password/reset")
     public Result<Boolean> resetPassword(@Valid @RequestBody UserResetPasswordReqDTO requestParam) {
-        return Results.success(userService.resetPassword(requestParam));
+        return Results.success(userPasswordService.resetPassword(requestParam));
     }
 
     @GetMapping("/account/cancel/prepare")
     public Result<PrepareCloseAccountRespDTO> prepareCloseAccount(@CurrentUser Long userId) {
-        return Results.success(userService.prepareCloseAccount(userId));
+        return Results.success(userAccountClosureService.prepareCloseAccount(userId));
     }
 
     @PostMapping("/account/cancel/sendCode")
     public Result<Boolean> closeAccountSendCode(@CurrentUser Long userId) {
-        return Results.success(userService.closeAccountSendCode(userId));
+        return Results.success(userAccountClosureService.closeAccountSendCode(userId));
     }
 
     @PostMapping("/account/cancel/confirm")
     public Result<Boolean> confirmCloseAccount(@CurrentUser Long userId,
                                                @Valid @RequestBody ConfirmCloseAccountReqDTO requestParam) {
-        return Results.success(userService.confirmCloseAccount(userId, requestParam));
+        return Results.success(userAccountClosureService.confirmCloseAccount(userId, requestParam));
     }
 
     @GetMapping("/me/devices")
@@ -158,12 +166,12 @@ public class UserController {
     @PostMapping(value = "/me/avatar", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public Result<String> uploadAvatar(@CurrentUser Long userId,
                                        @RequestPart("file") MultipartFile file) {
-        return Results.success(userService.uploadAvatar(userId, file));
+        return Results.success(userProfileService.uploadAvatar(userId, file));
     }
 
     @PostMapping("/me/privacy")
     public Result<Boolean> updatePrivacy(@CurrentUser Long userId,
                                          @RequestBody @Valid UserPrivacyUpdateReqDTO requestParam) {
-        return Results.success(userService.updatePrivacy(userId, requestParam));
+        return Results.success(userProfileService.updatePrivacy(userId, requestParam));
     }
 }

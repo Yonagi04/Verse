@@ -55,7 +55,7 @@ class UserPasswordResetRedisIntegrationTest {
     private static StringRedisTemplate redis;
     private MySqlTestDatabase database;
     private JdbcTemplate jdbc;
-    private UserService service;
+    private UserPasswordService service;
     private VerificationCodeStore codes;
     private LoginDeviceService devices;
     private UserSecurityLocks locks;
@@ -107,24 +107,17 @@ class UserPasswordResetRedisIntegrationTest {
         codes = new VerificationCodeStore(redis);
         credentials = spy(new PasswordResetCredentialStore(redis));
         users = spy(session.getMapper(UserMapper.class));
-        Map<Class<?>, Object> dependencies = new HashMap<>();
-        dependencies.put(UserMapper.class, users);
-        dependencies.put(AesUtil.class, aes); dependencies.put(PasswordEncoder.class, encoder);
-        dependencies.put(StringRedisTemplate.class, redis); dependencies.put(UserSecurityLocks.class, locks);
-        dependencies.put(UserSecurityGuardMapper.class, session.getMapper(UserSecurityGuardMapper.class));
-        dependencies.put(LoginDeviceService.class, devices); dependencies.put(VerificationCodeStore.class, codes);
-        dependencies.put(PasswordResetCredentialStore.class, credentials);
-        dependencies.put(JwtUtil.class, new JwtUtil("reset-test-secret-key-with-at-least-32-bytes", 600_000));
-        var constructor = UserService.class.getConstructors()[0];
-        Object[] arguments = new Object[constructor.getParameterCount()];
-        for (int n = 0; n < arguments.length; n++) {
-            Class<?> type = constructor.getParameterTypes()[n];
-            arguments[n] = type == List.class ? List.of() : dependencies.computeIfAbsent(type, key -> mock(key));
-        }
-        var target = (UserService) constructor.newInstance(arguments);
-        var proxy = new ProxyFactory(target); proxy.setProxyTargetClass(true);
-        proxy.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(database), new AnnotationTransactionAttributeSource()));
-        service = (UserService) proxy.getProxy(); ReflectionTestUtils.setField(target, "self", service);
+        var securityGuards = session.getMapper(UserSecurityGuardMapper.class);
+        var accountSupport = new UserAccountSupport(users, aes, securityGuards, redis, devices);
+        var executorTarget = new UserPasswordResetExecutor(users, encoder, securityGuards, credentials, accountSupport);
+        var executorProxy = new ProxyFactory(executorTarget);
+        executorProxy.setProxyTargetClass(true);
+        executorProxy.addAdvice(new TransactionInterceptor(
+                new DataSourceTransactionManager(database), new AnnotationTransactionAttributeSource()));
+        var executor = (UserPasswordResetExecutor) executorProxy.getProxy();
+        var jwtUtil = new JwtUtil("reset-test-secret-key-with-at-least-32-bytes", 600_000);
+        service = new UserPasswordService(users, encoder, aes, jwtUtil, securityGuards, locks,
+                mock(VerificationSmsService.class), codes, accountSupport, executor);
     }
 
     @AfterEach void clear() {
