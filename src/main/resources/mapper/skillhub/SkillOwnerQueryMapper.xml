@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
-<mapper namespace="com.yonagi.verse.dao.mapper.skillhub.SkillOwnerQueryMapper">
-    <resultMap id="ownerView" type="com.yonagi.verse.dao.projection.SkillOwnerProjection">
+<mapper namespace="com.yonagi.verse.modules.skillhub.infra.mapper.SkillOwnerQueryMapper">
+    <resultMap id="ownerView" type="com.yonagi.verse.modules.skillhub.infra.projection.SkillOwnerProjection">
         <id column="skill_id" property="skillId"/>
         <result column="draft_id" property="draftId"/>
         <result column="name" property="name"/>

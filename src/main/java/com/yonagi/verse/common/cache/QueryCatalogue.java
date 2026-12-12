@@ -96,7 +96,7 @@ public final class QueryCatalogue implements BeanFactoryPostProcessor, SmartInit
         }
         if (!QueryMutationResolver.class.isAssignableFrom(type) || type.isInterface()
                 || Modifier.isAbstract(type.getModifiers()) || binding.tables().length == 0
-                || binding.statementIds().length == 0) {
+                || (binding.statementIds().length == 0 && binding.mappings().length == 0)) {
             throw new IllegalStateException("写缓存解析器元数据无效: " + type);
         }
         Set<String> tables = new HashSet<>(Arrays.asList(binding.tables()));
@@ -107,7 +107,21 @@ public final class QueryCatalogue implements BeanFactoryPostProcessor, SmartInit
         }
         dependencies.addAll(tables);
         Class<? extends QueryMutationResolver> resolver = type.asSubclass(QueryMutationResolver.class);
-        for (String statementId : binding.statementIds()) {
+        List<String> resolvedStatementIds = new java.util.ArrayList<>(Arrays.asList(binding.statementIds()));
+        for (QueryMutationBinding.MapperBinding mapping : binding.mappings()) {
+            Class<?> mapper = mapping.mapper();
+            if (mapper == null || !mapper.isInterface() || mapping.methods().length == 0) {
+                throw new IllegalStateException("写缓存 Mapper 绑定无效: " + type);
+            }
+            for (String methodName : mapping.methods()) {
+                if (!hasMethod(mapper, methodName)) {
+                    throw new IllegalStateException("写缓存绑定的 Mapper 方法不存在: "
+                            + mapper.getName() + "." + methodName);
+                }
+                resolvedStatementIds.add(mapper.getName() + "." + methodName);
+            }
+        }
+        for (String statementId : resolvedStatementIds) {
             if (statementId.isBlank() || !statementId.contains(".")) {
                 throw new IllegalStateException("写缓存绑定必须使用完整 statementId: " + type);
             }
@@ -117,6 +131,18 @@ public final class QueryCatalogue implements BeanFactoryPostProcessor, SmartInit
                 throw new IllegalStateException("写缓存 statementId 重复绑定: " + statementId);
             }
         }
+    }
+
+    private static boolean hasMethod(Class<?> mapper, String methodName) {
+        if (methodName == null || methodName.isBlank()) {
+            return false;
+        }
+        for (Method candidate : mapper.getMethods()) {
+            if (candidate.getName().equals(methodName)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** @return 当前写目标的完整保护集合，未绑定或显式全表影响均包含广播 */
@@ -208,7 +234,10 @@ public final class QueryCatalogue implements BeanFactoryPostProcessor, SmartInit
                 && (resolver.isInterface() || Modifier.isAbstract(resolver.getModifiers()))) {
             throw new IllegalStateException("查询缓存依赖解析器必须为具体类型: " + method);
         }
-        return new Policy(method.getDeclaringClass().getSimpleName() + "." + method.getName(),
+        String policyName = annotation.name().isBlank()
+                ? method.getDeclaringClass().getSimpleName() + "." + method.getName()
+                : annotation.name();
+        return new Policy(policyName,
                 annotation.keyPrefix(), annotation.seconds(), annotation.access(), tables,
                 annotation.behavior(), resolver);
     }

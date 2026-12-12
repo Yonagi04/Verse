@@ -2,11 +2,11 @@ package com.yonagi.verse.support;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
-import com.yonagi.verse.dao.entity.UserTenantDO;
-import com.yonagi.verse.dao.mapper.TenantMapper;
-import com.yonagi.verse.dao.mapper.UserTenantMapper;
-import com.yonagi.verse.service.UserTenantService;
-import com.yonagi.verse.service.tenant.TenantAccessPolicy;
+import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
+import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
+import com.yonagi.verse.modules.tenant.infra.mapper.UserTenantMapper;
+import com.yonagi.verse.modules.tenant.service.UserTenantService;
+import com.yonagi.verse.modules.tenant.service.TenantAccessPolicy;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import static org.mockito.Mockito.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -27,8 +27,6 @@ public final class AccessTestSupport {
             var values = query.getParamNameValuePairs();
             Long user = (Long) values.get("MPGENVAL1");
             Long tenant = (Long) values.get("MPGENVAL2");
-            UserTenantDO existing = users.getOne(query);
-            if (existing != null) return existing;
             if (!Boolean.TRUE.equals(users.isUserJoinedTenant(user, tenant))) return null;
             UserTenantDO relation = new UserTenantDO();
             relation.setUserId(user); relation.setTenantId(tenant);

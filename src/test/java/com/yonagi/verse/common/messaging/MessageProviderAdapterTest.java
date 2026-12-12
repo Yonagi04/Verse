@@ -1,11 +1,10 @@
 package com.yonagi.verse.common.messaging;
 
-import com.yonagi.verse.common.enums.MessageSubmissionStatus;
+import com.yonagi.verse.common.messaging.model.EmailSendReqDTO;
+import com.yonagi.verse.common.messaging.model.SmsSendReqDTO;
 
-import com.yonagi.verse.common.config.MessagingProperties;
 import com.yonagi.verse.common.messaging.provider.impl.*;
-import com.yonagi.verse.dto.req.*;
-import com.yonagi.verse.dto.resp.MessageSubmissionRespDTO;
+import com.yonagi.verse.common.messaging.model.MessageSubmissionRespDTO;
 import com.aliyun.teaopenapi.models.Config;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;

@@ -3,7 +3,7 @@ package com.yonagi.verse.common.messaging;
 import com.yonagi.verse.common.config.*;
 import com.yonagi.verse.common.messaging.provider.*;
 import com.yonagi.verse.common.convention.exception.MessageSendException;
-import com.yonagi.verse.dto.req.SmsSendReqDTO;
+import com.yonagi.verse.common.messaging.model.SmsSendReqDTO;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import java.util.Map;

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
-<mapper namespace="com.yonagi.verse.dao.mapper.skillhub.SkillCommentAccessMapper">
-    <resultMap id="resource" type="com.yonagi.verse.dao.projection.SkillCommentResourceProjection">
+<mapper namespace="com.yonagi.verse.modules.skillhub.infra.mapper.SkillCommentAccessMapper">
+    <resultMap id="resource" type="com.yonagi.verse.modules.skillhub.infra.projection.SkillCommentResourceProjection">
         <result column="skill_id" property="skillId"/>
         <result column="publisher_id" property="publisherId"/>
         <result column="owner_user_id" property="ownerUserId"/>
@@ -15,20 +15,20 @@
     </select>
     <select id="available" resultMap="resource">
         SELECT s.skill_id,s.publisher_id,p.user_id AS owner_user_id,r.name
-        <include refid="com.yonagi.verse.dao.mapper.skillhub.SkillPublicQueryMapper.availableJoins"/>
+        <include refid="com.yonagi.verse.modules.skillhub.infra.mapper.SkillPublicQueryMapper.availableJoins"/>
         WHERE s.skill_id=#{skillId}
-        AND <include refid="com.yonagi.verse.dao.mapper.skillhub.SkillPublicQueryMapper.available"/>
+        AND <include refid="com.yonagi.verse.modules.skillhub.infra.mapper.SkillPublicQueryMapper.available"/>
     </select>
-    <select id="lockPublisher" resultType="com.yonagi.verse.dao.entity.skillhub.SkillPublisherDO">
+    <select id="lockPublisher" resultType="com.yonagi.verse.modules.skillhub.infra.entity.SkillPublisherDO">
         SELECT publisher_id,user_id,status FROM t_skill_publisher WHERE publisher_id=#{id} FOR SHARE
     </select>
-    <select id="lockSkill" resultType="com.yonagi.verse.dao.entity.skillhub.SkillDO">
+    <select id="lockSkill" resultType="com.yonagi.verse.modules.skillhub.infra.entity.SkillDO">
         SELECT skill_id,publisher_id,status,current_version_id,public_revision_id FROM t_skill WHERE skill_id=#{id} FOR SHARE
     </select>
-    <select id="lockVersion" resultType="com.yonagi.verse.dao.entity.skillhub.SkillVersionDO">
+    <select id="lockVersion" resultType="com.yonagi.verse.modules.skillhub.infra.entity.SkillVersionDO">
         SELECT version_id,skill_id,artifact_id,status,version_type FROM t_skill_version WHERE version_id=#{id} FOR SHARE
     </select>
-    <select id="lockArtifact" resultType="com.yonagi.verse.dao.entity.skillhub.SkillArtifactDO">
+    <select id="lockArtifact" resultType="com.yonagi.verse.modules.skillhub.infra.entity.SkillArtifactDO">
         SELECT artifact_id,owner_user_id,status FROM t_skill_artifact WHERE artifact_id=#{id} FOR SHARE
     </select>
 </mapper>

@@ -1,13 +1,23 @@
 package com.yonagi.verse.common.cache;
 
+import com.yonagi.verse.modules.playground.infra.entity.PlaygroundWorkspaceDO;
+import com.yonagi.verse.modules.playground.infra.mapper.PlaygroundWorkspaceMapper;
+import com.yonagi.verse.modules.playground.service.PlaygroundAccessPolicy;
+import com.yonagi.verse.modules.playground.service.PlaygroundQueryAccess;
+import com.yonagi.verse.modules.tenant.api.TenantQueryAccess;
+import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
+import com.yonagi.verse.modules.tenant.infra.entity.TenantInviteDO;
+import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
+import com.yonagi.verse.modules.tenant.infra.mapper.TenantInviteMapper;
+import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
+import com.yonagi.verse.modules.tenant.infra.mapper.UserTenantMapper;
+import com.yonagi.verse.modules.tenant.service.OverviewQueryAccess;
+import com.yonagi.verse.modules.tenant.service.TenantAccessPolicy;
+import com.yonagi.verse.modules.tenant.service.TenantInviteAccessPolicy;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.security.UserContext;
-import com.yonagi.verse.dao.entity.*;
-import com.yonagi.verse.dao.mapper.*;
-import com.yonagi.verse.service.tenant.*;
-import com.yonagi.verse.service.playground.*;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.*;
 import java.util.*;
@@ -47,7 +57,7 @@ class QueryAccessPoliciesTest {
         var query = new PlaygroundQueryAccess(playground);
         query.check(new Object[]{actor, 20L});
         actor.setApiKeyId(99L);
-        assertEquals(com.yonagi.verse.common.enums.TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH.code(), assertThrows(ClientException.class, () -> query.check(new Object[]{actor, 20L})).getErrorCode());
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH.code(), assertThrows(ClientException.class, () -> query.check(new Object[]{actor, 20L})).getErrorCode());
         assertThrows(ClientException.class, () -> playground.requireEnabled(actor, 20L));
         actor.setApiKeyId(null).setCurrentTenantId(21L);
         assertThrows(ClientException.class, () -> query.check(new Object[]{actor, 20L}));

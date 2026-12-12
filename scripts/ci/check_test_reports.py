@@ -12,7 +12,7 @@ OPTIONAL = {
     (SIMULATOR, "sendsAndReadsSmsDevMessage"),
     (SIMULATOR, "sendsAndFindsMailpitMessage"),
 }
-TEST = re.compile(r"@(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b")
+TEST = re.compile(r"@(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|ArchTest)\b")
 
 
 def inventory():

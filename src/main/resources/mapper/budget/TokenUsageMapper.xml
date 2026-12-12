@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
-<mapper namespace="com.yonagi.verse.dao.mapper.TokenUsageMapper">
+<mapper namespace="com.yonagi.verse.modules.usage.infra.mapper.TokenUsageMapper">
     <sql id="effectiveExportFacts">
         SELECT u.id, CASE WHEN u.event_id IS NULL THEN CONCAT('0:',LPAD(u.id,20,'0'))
                           ELSE CONCAT('1:',u.event_id) END AS event_cursor,
@@ -53,7 +53,7 @@
         SELECT COUNT(*) FROM (<include refid="effectiveExportFacts"/>) f
     </select>
 
-    <select id="selectEffectiveRawExport" resultType="com.yonagi.verse.dao.projection.UsageRawExportRow">
+    <select id="selectEffectiveRawExport" resultType="com.yonagi.verse.modules.usage.infra.projection.UsageRawExportRow">
         SELECT f.id, f.event_cursor AS eventCursor, f.request_started_at AS requestStartedAt, f.request_id AS requestId,
                CASE WHEN f.user_id=0 THEN '已注销成员'
                     ELSE COALESCE(NULLIF(usr.nickname,''),usr.username,CONCAT('成员 ',f.user_id)) END AS memberLabel,

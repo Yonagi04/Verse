@@ -96,4 +96,13 @@ class JwtUtilTest {
         assertFalse(jwt.validateToken("not-a-jwt"));
         assertTrue(jwt.validateToken(valid));
     }
+
+    @Test
+    void rejectsNullBlankWhitespacePaddedAndShortSecrets() {
+        assertThrows(IllegalArgumentException.class, () -> new JwtUtil(null, 600_000));
+        assertThrows(IllegalArgumentException.class, () -> new JwtUtil("   ", 600_000));
+        assertThrows(IllegalArgumentException.class, () -> new JwtUtil(" " + SECRET, 600_000));
+        assertThrows(IllegalArgumentException.class, () -> new JwtUtil(SECRET + " ", 600_000));
+        assertThrows(IllegalArgumentException.class, () -> new JwtUtil("short-secret-under-32-bytes", 600_000));
+    }
 }

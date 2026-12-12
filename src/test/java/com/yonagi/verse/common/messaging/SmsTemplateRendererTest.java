@@ -1,7 +1,6 @@
 package com.yonagi.verse.common.messaging;
 
 import com.yonagi.verse.common.convention.exception.MessageSendException;
-import com.yonagi.verse.common.messaging.SmsTemplateRenderer;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.ByteArrayResource;

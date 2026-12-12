@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
-<mapper namespace="com.yonagi.verse.dao.mapper.CostBudgetSettlementMapper">
-    <resultMap id="effectiveContribution" type="com.yonagi.verse.dao.projection.EffectiveCostContribution">
+<mapper namespace="com.yonagi.verse.modules.budget.infra.mapper.CostBudgetSettlementMapper">
+    <resultMap id="effectiveContribution" type="com.yonagi.verse.modules.budget.infra.projection.EffectiveCostContribution">
         <id column="event_id" property="eventId"/>
         <result column="tenant_id" property="tenantId"/>
         <result column="user_id" property="userId"/>
@@ -67,7 +67,7 @@
         LIMIT 500
     </select>
 
-    <resultMap id="effectiveTotals" type="com.yonagi.verse.dao.projection.TenantCostBudgetAggregate">
+    <resultMap id="effectiveTotals" type="com.yonagi.verse.modules.budget.infra.projection.TenantCostBudgetAggregate">
         <result column="used_cost_fen" property="usedCostFen"/>
         <result column="calculated_count" property="calculatedCount"/>
         <result column="unpriced_count" property="unpricedCount"/>

@@ -1,45 +1,94 @@
 # 后端架构与职责边界
 
+## 模块化单体（Modular Monolith）目录规范
+
+后端根包 `com.yonagi.verse` 统一划分为两层：**纯技术底座 `common/*`** 与 **9 个业务模块 `modules/{domain}/*`**。禁止重新引入顶层 `controller/`、`service/`、`service/impl/`、`dao/`、`dto/`、`adapter/`、`job/`、`async/`、`resilience/` 混排结构。
+
+```text
+com.yonagi.verse
+├── VerseApplication.java
+├── common/
+│   ├── async/           # 通用 Outbox 与可靠事件发布基础设施
+│   ├── cache/           # 统一查询缓存切面、写失效拦截器与目录校验
+│   ├── config/          # 全局框架配置（Security、MyBatis-Plus、Web、Redis、S3 等）
+│   ├── constant/        # 全局常量与缓存键前缀
+│   ├── convention/      # Result、基础错误码、业务异常体系
+│   ├── enums/           # 跨模块稳定基础枚举（如 RoleEnum）
+│   ├── messaging/       # 通用 SMS/Email 外发记录、重试与投递工作器
+│   ├── persistence/     # BaseDO、审计字段自动填充等持久层底座
+│   ├── resilience/      # 通用熔断与限流抽象
+│   ├── security/        # 认证上下文、JWT/API Key 过滤器及安全端口 SPI
+│   ├── util/            # 纯工具类（加密、Snowflake、周期日历、数字解析等）
+│   ├── validation/      # 通用分页与参数校验规则
+│   └── web/             # 全局异常处理、请求上下文提取与脱敏工具
+└── modules/{domain}/    # identity, tenant, notification, apikey, usage, llm, budget, playground, skillhub
+    ├── api/             # 模块对外公开契约（Port/SPI、事件、值对象、公共错误码）
+    ├── web/             # @RestController 与 web/dto（请求/响应 DTO）
+    ├── service/         # 具体业务用例 @Service 与模块内协作组件
+    ├── domain/          # 领域策略、状态机、错误码枚举与值对象
+    ├── infra/           # entity(@TableName)、mapper(@Mapper)、projection、adapter、config、messaging、provider、resilience
+    └── job/             # 定时补偿与后台任务
+```
+
+### 9 模块无环依赖拓扑（DAG）
+
+跨模块依赖必须保持严格无环，且**只允许访问目标模块的 `modules.{domain}.api` 包**；下游需要反向触发上游能力时，由上游在自身 `api` 包定义 SPI，由下游在 `infra/adapter` 或 `service` 实现：
+
+```text
+common (Layer 0, 零业务模块依赖)
+identity (Layer 1)
+  <- tenant (Layer 2)
+       <- notification (Layer 3)
+       <- apikey (Layer 4)
+            <- usage (Layer 5)
+                 <- llm (Layer 6)
+                      <- budget (Layer 7, -> identity/tenant/notification/apikey/usage/llm.api)
+                      <- playground (Layer 8, -> identity/tenant/usage/llm.api，不依赖 budget)
+       <- skillhub (Layer 9, -> identity/tenant/notification.api)
+```
+
+上述全部边界由 `ArchitectureRulesTest` 的 10 条硬阻断 ArchUnit 规则在 `mvn test` 阶段自动强制校验。
+
 ## 依赖方向
 
 常规业务请求遵循：
 
 ```text
-Controller -> Application/Service -> Domain policy / Port -> Mapper or Adapter
+web (Controller) -> service (Use Case) -> domain (Policy / Port) -> infra (Mapper / Adapter)
 ```
 
-- `controller`：请求绑定、Bean Validation、认证上下文接入、调用用例、返回响应。
-- `service`：用例编排、业务不变量、权限判断和事务边界。
-- `dao.mapper`：持久化查询与原子更新，不承载业务决策。
-- `dao.entity`：数据库结构映射，不作为 HTTP 请求或响应模型。
-- `service.forward` / Adapter：Provider 协议转换、能力适配和上游错误归一化。
-- `async`：事件契约、发布、消费、重试、幂等和死信处理。
-- `common`：真正跨领域且稳定的基础能力，不能成为无归属业务逻辑的收容所。
-
-低层模块不得反向依赖 Controller。跨领域协作通过公开 Service/Port 完成，不直接操作对方 Mapper 或内部对象。
+- `web`：请求绑定、Bean Validation、认证上下文接入、调用用例、返回响应；禁止直接依赖 `infra.mapper` 或 `infra.entity`。
+- `service`：用例编排、业务不变量、权限判断和事务边界；禁止依赖 `jakarta.servlet.*`。
+- `infra.mapper`：持久化查询与原子更新，必须标注 `@Mapper`，不承载业务决策，禁止依赖 `web` 或 HTTP DTO（复杂联表返回 `infra.projection`）。
+- `infra.entity`：数据库结构映射（`@TableName`），不作为 HTTP 请求或响应模型。
+- `infra.provider` / `infra.adapter`：Provider 协议转换、能力适配、上游错误归一化及跨模块端口实现。
+- `common.async` / `modules.*.infra.messaging`：事件契约、Outbox 发布、消费、重试、幂等和死信处理。
+- `common`：真正跨领域且稳定的基础能力，禁止反向依赖任何 `modules.*` 业务代码。
 
 ## Controller 基准
 
+- 所有 `@RestController` 必须位于 `modules.{domain}.web` 包，并按子域保持单一职责（禁止堆砌跨子域巨型控制器）。
 - Controller 保持薄：不得编写查询、事务、缓存、Provider 选择或复杂业务分支。
-- 使用请求/响应 DTO，边界输入使用 Jakarta Validation。
+- 使用 `web/dto` 请求/响应 DTO，边界输入使用 Jakarta Validation。
 - 身份信息取自可信认证上下文，不能相信请求体中的 userId/tenantId 所有权声明。
 - Controller 不捕获通用异常转换成功结果；统一交给 `GlobalExceptionHandler`。
 - 文件上传、流式响应和协议透传需显式设置媒体类型、大小限制、取消与异常行为。
 
 ## Service 与领域逻辑
 
-- Service 以用例命名和组织，避免演变成包含整个领域所有行为的 God Service。
+- Service 以用例命名和组织，直接编写具体 `@Service` 类，避免演变成包含整个领域所有行为的 God Service。
 - 事务放在 Service 用例边界；事务方法应明确读写范围和锁/并发策略。
-- 复杂且可独立测试的判断提取为领域策略或值对象，不塞入 Controller、Mapper 或 Util。
-- 不以 `ServiceImpl` 继承关系泄漏持久化能力；调用者依赖业务方法，而不是通用 CRUD 细节。
-- 接口只在存在边界、多个实现或测试替身价值时创建，不能为了形式为每个类建立一一对应接口。
+- 复杂且可独立测试的判断提取为 `domain` 策略或值对象，不塞入 Controller、Mapper 或 Util。
+- 禁止继承 MyBatis-Plus `IService` / `ServiceImpl` 泄漏持久化能力；统一通过构造器注入 `Mapper` 或跨模块 `.api` Port。
+- 接口只在跨模块契约（`api/`）、多实现策略或外部端口扩展点时创建，不得为单实现 Service 创建无意义的 1:1 `*ServiceImpl` 和 `service.impl` 包。
+- 敏感账号变更序列化切面使用显式注解 `@UserSecuritySerialized`；`@QueryCached` 在需要稳定监控指标标签时使用显式 `name` 属性。
 
 ## LLM Provider 边界
 
 稳定流程应为：
 
 ```text
-Controller -> Forward use case -> Model/route resolver -> Capability adapter -> Provider
+web (Controller) -> service (Forward Use Case) -> DefaultModelResolver -> infra.provider Adapter -> Provider
 ```
 
 Provider Adapter 负责：

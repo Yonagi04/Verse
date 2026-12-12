@@ -1,0 +1,35 @@
+package com.yonagi.verse.modules.tenant.api;
+
+/**
+ * 租户基础设置读写与行锁协同端口，供预算域在整份设置保存事务内与成本限额保持一致的锁序和版本推进。
+ */
+public interface TenantSettingsPort {
+
+    /**
+     * 在写事务内按固定锁序锁定活跃租户、活跃用户与成员关系，并按需校验管理员权限。
+     *
+     * @param userId       操作用户 ID
+     * @param tenantId     租户 ID
+     * @param requireAdmin 是否要求管理员权限
+     * @return 持锁后的租户设置状态与成员角色快照
+     */
+    LockedTenantSettings lockTenantForSettings(Long userId, Long tenantId, boolean requireAdmin);
+
+    /** 读取当前租户基础设置视图。 */
+    TenantSettingsRespDTO getSettings(Long userId, Long tenantId);
+
+    /** 在当前事务内更新租户基础设置并返回最新视图。 */
+    TenantSettingsRespDTO updateSettings(Long userId, Long tenantId, TenantSettingsUpdateReqDTO request);
+
+    /** 仅当成本预算变化而基础设置字段未变化时，按期望版本原子递增一次租户设置版本号。 */
+    void bumpSettingsVersion(Long tenantId, long expectedVersion, long nextVersion);
+
+    /** 持锁后的租户设置状态与调用者角色快照。 */
+    record LockedTenantSettings(
+            /** 租户 ID。 */ Long tenantId,
+            /** 租户类型（PERSONAL / TEAM）。 */ String type,
+            /** 当前设置版本号。 */ long settingsVersion,
+            /** 是否启用演练场（1=启用）。 */ Integer playgroundEnabled,
+            /** 调用者在租户内的有效角色。 */ String memberRole) {
+    }
+}

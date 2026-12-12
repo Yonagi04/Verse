@@ -1,11 +1,7 @@
 package com.yonagi.verse.common.convention.errorcode;
 
 /**
- * @author Yonagi
- * @version 1.0
- * @program Verse
- * @description
- * @date 2026/06/18 14:57
+ * 平台通用与跨层底座错误码定义。
  */
 public enum BaseErrorCode implements IErrorCode {
 
@@ -27,10 +23,14 @@ public enum BaseErrorCode implements IErrorCode {
     IDEMPOTENT_TOKEN_NULL_ERROR("A000200", "幂等Token为空"),
     IDEMPOTENT_TOKEN_DELETE_ERROR("A000201", "幂等Token已被使用或失效"),
 
-    // ========== 二级宏观错误码 Token 认证 ==========
+    // ========== 二级宏观错误码 Token 与安全认证 ==========
     TOKEN_INVALID("A000210", "Token 无效"),
     TOKEN_EXPIRED("A000212", "Token 已过期"),
     TOKEN_MISSING("A000213", "缺少认证 Token"),
+    API_KEY_INVALID("A000801", "API Key 无效或已吊销"),
+    COST_LIMIT_EXCEEDED("A000809", "此 API Key 的调用成本已达到限额"),
+    SESSION_CHANGED("A002107", "发起绑定的登录会话已变化，请重新发起"),
+    SECURITY_FLOW_IN_PROGRESS("A002110", "认证正在处理，请稍后查询"),
 
     // ========== 二级宏观错误码 用户登录 ==========
     USER_LOGIN_ERROR("A000130", "用户登录失败"),
@@ -40,8 +40,13 @@ public enum BaseErrorCode implements IErrorCode {
 
     // ========== 一级宏观错误码 系统执行出错 ==========
     SERVICE_ERROR("B000001", "系统执行出错"),
-    // ========== 二级宏观错误码 系统执行超时 ==========
+    // ========== 二级宏观错误码 系统执行超时与安全底座 ==========
     SERVICE_TIMEOUT_ERROR("B000100", "系统执行超时"),
+    DATA_ENCRYPT_ERROR("B000214", "数据加密失败"),
+    DATA_DECRYPT_ERROR("B000215", "数据解密失败"),
+    DATA_HASH_ERROR("B000216", "数据哈希失败"),
+    TENANT_CONTEXT_MISMATCH("B000338", "租户上下文已变化，请刷新后重试"),
+    COST_BUDGET_UNAVAILABLE("B000802", "预算校验暂不可用，请稍后重试"),
 
     // ========== 一级宏观错误码 调用第三方服务出错 ==========
     REMOTE_ERROR("C000001", "调用第三方服务出错");

@@ -1,7 +1,7 @@
 package com.yonagi.verse.common.messaging.provider;
 
-import com.yonagi.verse.dto.req.SmsSendReqDTO;
-import com.yonagi.verse.dto.resp.MessageSubmissionRespDTO;
+import com.yonagi.verse.common.messaging.model.SmsSendReqDTO;
+import com.yonagi.verse.common.messaging.model.MessageSubmissionRespDTO;
 
 public interface SmsProvider {
     String name();

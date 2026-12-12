@@ -3,6 +3,7 @@ package com.yonagi.verse.common.cache;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
+import com.yonagi.verse.common.config.SchedulingConfig;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -94,7 +95,8 @@ public class QueryFenceRecovery {
         }
     }
 
-    @Scheduled(fixedDelayString = "${verse.query-cache.fence-retry-delay-millis:5000}")
+    @Scheduled(fixedDelayString = "${verse.query-cache.fence-retry-delay-millis:5000}",
+            scheduler = SchedulingConfig.RELAY_SCHEDULER)
     public synchronized void recover() {
         List<Completion> local;
         synchronized (pending) { local = pending.stream().limit(properties.getFenceRetryBatch()).toList(); }

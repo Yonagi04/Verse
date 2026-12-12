@@ -1,7 +1,6 @@
 package com.yonagi.verse.common.security;
 
 import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
-import com.yonagi.verse.service.WebSocketSessionService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.event.EventListener;
@@ -27,7 +26,7 @@ import java.util.List;
 @RequiredArgsConstructor
 public class JwtChannelInterceptor implements ChannelInterceptor {
 
-    private final WebSocketSessionService sessions;
+    private final WebSocketSessionPort sessions;
 
     @Override
     public Message<?> preSend(Message<?> message, MessageChannel channel) {
@@ -46,7 +45,7 @@ public class JwtChannelInterceptor implements ChannelInterceptor {
             }
 
             String token = authHeader.substring(7);
-            String userId = sessions.connect(accessor.getSessionId(), token).userId().toString();
+            String userId = sessions.connectUser(accessor.getSessionId(), token).toString();
             accessor.setUser(new UsernamePasswordAuthenticationToken(userId, null, List.of()));
             log.debug("[ws] STOMP 用户 {} 已连接", userId);
         } else {

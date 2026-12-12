@@ -15,11 +15,14 @@ import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.MultipartException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -47,6 +50,28 @@ class GlobalExceptionHandlerTest {
         assertEquals(BaseErrorCode.UPLOAD_FILE_SIZE_EXCEED.code(), result.getCode());
         assertEquals(BaseErrorCode.UPLOAD_FILE_SIZE_EXCEED.message(), result.getMessage());
         assertThat(output.getAll()).contains("maxUploadSize=5242880").doesNotContain(PATH_VALUE, QUERY_VALUE);
+    }
+
+    @Test
+    void shouldReturnClientErrorAndSanitizedLogsForMultipartProtocolFailures(CapturedOutput output) {
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/v1/users/" + PATH_VALUE);
+        request.setQueryString("token=" + QUERY_VALUE);
+
+        Result<Void> missingPart = exceptionHandler.handleMissingServletRequestPartException(
+                request, new MissingServletRequestPartException("file"));
+        assertEquals(BaseErrorCode.CLIENT_ERROR.code(), missingPart.getCode());
+
+        Result<Void> malformedMultipart = exceptionHandler.handleMultipartException(
+                request, new MultipartException(EXCEPTION_DETAIL));
+        assertEquals(BaseErrorCode.CLIENT_ERROR.code(), malformedMultipart.getCode());
+
+        Result<Void> unsupportedType = exceptionHandler.handleHttpMediaTypeNotSupportedException(
+                request, new HttpMediaTypeNotSupportedException(EXCEPTION_DETAIL));
+        assertEquals(BaseErrorCode.CLIENT_ERROR.code(), unsupportedType.getCode());
+
+        assertThat(output.getAll())
+                .contains("part=file", "MultipartException", "HttpMediaTypeNotSupportedException")
+                .doesNotContain(PATH_VALUE, QUERY_VALUE, EXCEPTION_DETAIL);
     }
 
     @ParameterizedTest

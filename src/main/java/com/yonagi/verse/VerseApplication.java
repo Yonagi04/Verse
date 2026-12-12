@@ -1,5 +1,6 @@
 package com.yonagi.verse;
 
+import org.apache.ibatis.annotations.Mapper;
 import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.SpringBootConfiguration;
@@ -11,7 +12,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 @SpringBootConfiguration
 @ConfigurationPropertiesScan
 @EnableScheduling
-@MapperScan("com.yonagi.verse.dao.mapper")
+@MapperScan(basePackages = "com.yonagi.verse", annotationClass = Mapper.class)
 public class VerseApplication {
 
     public static void main(String[] args) {

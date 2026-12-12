@@ -1,6 +1,7 @@
 package com.yonagi.verse.support;
-import com.yonagi.verse.service.budget.*;
-import com.yonagi.verse.dao.entity.TenantCostBudgetDO;
+import com.yonagi.verse.modules.budget.service.TenantCostBudgetLedger;
+import com.yonagi.verse.modules.llm.api.CostBudgetDecision;
+import com.yonagi.verse.modules.budget.infra.entity.TenantCostBudgetDO;
 import java.util.List;
 import static org.mockito.Mockito.*;
 /** 一二期遗留 fixture 明确使用关闭的租户作用域，不扩张其基础设施场景。 */

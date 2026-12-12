@@ -1,7 +1,7 @@
 package com.yonagi.verse.common.security;
 
+import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
 import com.yonagi.verse.common.convention.exception.ClientException;
-import com.yonagi.verse.common.enums.TenantErrorCodeEnum;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Value;
@@ -45,7 +45,7 @@ public class TenantContextInterceptor implements HandlerInterceptor {
         Long requestTenantId = parseTenantId(variables.get("tenantId"));
         if (requestTenantId == null || context.getCurrentTenantId() == null
                 || !requestTenantId.equals(context.getCurrentTenantId())) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH);
+            throw new ClientException(BaseErrorCode.TENANT_CONTEXT_MISMATCH);
         }
         return true;
     }

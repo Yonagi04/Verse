@@ -41,6 +41,19 @@ class ReportGateTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             check_test_reports.verify("unit")
 
+    def test_arch_test_is_included_in_unit_suite(self):
+        source = self.root / "src/test/java/example"
+        (source / "ArchitectureRulesTest.java").write_text(
+            'package example;\nclass ArchitectureRulesTest {\n @ArchTest static final Object RULE = null;\n}',
+            encoding="utf-8")
+        self.assertIn("example.ArchitectureRulesTest", check_test_reports.inventory()["unit"])
+        self.report()
+        (self.reports / "TEST-arch.xml").write_text(
+            '<testsuite name="example.ArchitectureRulesTest" tests="1" errors="0" failures="0">'
+            '<testcase name="RULE"/></testsuite>', encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            check_test_reports.verify("unit")
+
     def test_missing_report_fails(self):
         with self.assertRaisesRegex(ValueError, "No XML"):
             check_test_reports.verify("unit")

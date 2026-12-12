@@ -8,10 +8,6 @@ import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.enums.PermissionEnum;
 import com.yonagi.verse.common.enums.RoleEnum;
-import com.yonagi.verse.dao.projection.CurrentTenantState;
-import com.yonagi.verse.service.CurrentTenantStateService;
-import com.yonagi.verse.service.LoginSessionValidationService;
-import com.yonagi.verse.service.budget.CostReconciliationSessionService;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -35,9 +31,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * JWT 认证过滤器 — 从请求头提取 Token，验证、查询权限并设置认证上下文
- *
- * @author Yonagi
+ * JWT 认证过滤器 — 从请求头提取 Token，通过安全端口校验会话、解析活动租户并写入认证上下文。
  */
 @Slf4j
 @Component
@@ -47,9 +41,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     private static final String AUTH_HEADER = "Authorization";
     private static final String BEARER_PREFIX = "Bearer ";
 
-    private final LoginSessionValidationService sessions;
-    private final CurrentTenantStateService currentTenantStateService;
-    private final CostReconciliationSessionService reconciliationSessions;
+    private final SessionAuthPort sessions;
+    private final TenantContextPort tenantContext;
+    private final ScopedSessionAuthPort scopedSessions;
 
     @Override
     protected boolean shouldNotFilterAsyncDispatch() {
@@ -60,10 +54,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getServletPath();
-        // /ws 走 WebSocket 握手认证；/api/v1/openai/** 走 API Key 认证（ApiKeyAuthenticationFilter）
+        // /ws 走 WebSocket 握手认证；/api/v1/openai/** 与 /api/v1/rerank 走 API Key 认证
         if (path.startsWith("/ws") || path.startsWith("/api/v1/openai/") || "/api/v1/rerank".equals(path)) {
             String token = extractToken(request);
-            return token == null || !CostReconciliationSessionService.isScopedCredential(token);
+            return token == null || !scopedSessions.supportsCredential(token);
         }
         return false;
     }
@@ -74,9 +68,8 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                                     FilterChain filterChain) throws ServletException, IOException {
         String token = extractToken(request);
         String path = request.getServletPath();
-        boolean handoff = CostReconciliationSessionRoutes.HANDOFF_PATH.equals(path);
-        boolean exchange = CostReconciliationSessionRoutes.EXCHANGE_PATH.equals(path);
-        if (handoff || exchange) {
+        boolean handoff = scopedSessions.isHandoffPath(path);
+        if (scopedSessions.requiresNoStore(path)) {
             response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
         }
 
@@ -86,38 +79,40 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             return;
         }
 
-        LoginSessionValidationService.Identity identity;
-        boolean scoped = CostReconciliationSessionService.isScopedCredential(token);
+        AuthenticatedSession identity;
+        boolean scoped = scopedSessions.supportsCredential(token);
         try {
-            identity = scoped ? reconciliationSessions.authenticate(token,
-                    CostReconciliationSessionRoutes.scopedBatch(request.getMethod(), path))
-                    : sessions.authenticate(token);
+            identity = scoped
+                    ? scopedSessions.authenticateScoped(token, request.getMethod(), path)
+                    : sessions.authenticateSession(token);
         } catch (ClientException e) {
             writeErrorResponse(response, HttpServletResponse.SC_UNAUTHORIZED,
                     BaseErrorCode.TOKEN_EXPIRED.code().equals(e.getErrorCode())
-                    ? BaseErrorCode.TOKEN_EXPIRED : BaseErrorCode.TOKEN_INVALID);
+                            ? BaseErrorCode.TOKEN_EXPIRED : BaseErrorCode.TOKEN_INVALID);
             return;
         } catch (DataAccessException | ServerException e) {
             if (!scoped && !handoff) {
                 throw e;
             }
-            log.warn("补账会话认证依赖不可用: type={}", e.getClass().getSimpleName());
+            log.warn("受限会话认证依赖不可用: type={}", e.getClass().getSimpleName());
             writeErrorResponse(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, BaseErrorCode.SERVICE_ERROR);
             return;
         }
 
         try {
             Long userId = identity.userId();
-            // 每次请求均以数据库状态服务为权威来源，切换租户后无需重新签发 JWT。
+            // 每次请求均以数据库状态端口为权威来源，切换租户后无需重新签发 JWT。
             boolean accountScoped = path.equals("/api/v1/skills") || path.startsWith("/api/v1/skills/")
-                    || path.startsWith(CostReconciliationSessionRoutes.BATCHES_PREFIX) || handoff;
+                    || scopedSessions.isAccountScopedPath(path);
             if (handoff && !scoped) {
-                request.setAttribute(CostReconciliationSessionRoutes.PARENT_IDENTITY_ATTRIBUTE, identity);
+                request.setAttribute(scopedSessions.parentIdentityAttribute(),
+                        scopedSessions.toParentIdentityAttribute(identity));
             }
-            CurrentTenantState tenantState = accountScoped ? new CurrentTenantState()
-                    : currentTenantStateService.resolveCurrentTenant(userId);
-            Long activeTenantId = tenantState.getTenantId();
-            RoleEnum role = parseRole(tenantState.getRole(), userId, activeTenantId);
+            TenantContextPort.ActiveTenant tenantState = accountScoped
+                    ? TenantContextPort.ActiveTenant.EMPTY
+                    : tenantContext.resolveActiveTenant(userId);
+            Long activeTenantId = tenantState == null ? null : tenantState.tenantId();
+            RoleEnum role = parseRole(tenantState == null ? null : tenantState.role(), userId, activeTenantId);
             Set<PermissionEnum> permissions = role != null
                     ? role.getPermissions()
                     : Collections.emptySet();
