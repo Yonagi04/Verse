@@ -31,6 +31,7 @@ dependency-vulnerabilities.json
 !**/src/main/**/target/
 !**/src/test/**/target/
 src/main/resources/application-dev.yml
+src/main/resources/geoip/*.mmdb
 
 ### IntelliJ IDEA ###
 .idea/
