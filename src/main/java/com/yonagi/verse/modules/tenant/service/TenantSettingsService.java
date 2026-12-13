@@ -13,6 +13,10 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.common.enums.RoleEnum;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
+import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
 import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
@@ -86,6 +90,11 @@ public class TenantSettingsService {
         boolean oldPlaygroundEnabled = Integer.valueOf(1).equals(tenant.getPlaygroundEnabled());
         boolean newPlaygroundEnabled = requestParam.getPlaygroundEnabled() == null
                 ? oldPlaygroundEnabled : Boolean.TRUE.equals(requestParam.getPlaygroundEnabled());
+
+        TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenant.getType(), tenant.getPlanTier());
+        validatePlanDelta(tenant, entitlement, approvalMode,
+                Boolean.TRUE.equals(requestParam.getAuditEnabled()), newActivityEnabled, rpm, tpm);
+
         java.util.List<String> changedFields = changedFields(tenant, name, description, approvalMode,
                 requestParam.getAuditEnabled(), rpm, tpm, newActivityEnabled, newPlaygroundEnabled);
         if (changedFields.isEmpty()) return toResponse(tenant, membership.getRole());
@@ -141,21 +150,59 @@ public class TenantSettingsService {
     }
 
     private TenantSettingsRespDTO toResponse(TenantDO tenant, String role) {
+        TenantPlanTier tier = TenantPlanPolicy.effectiveTier(tenant.getType(), tenant.getPlanTier());
+        TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenant.getType(), tier);
+        boolean auditConfigured = Integer.valueOf(1).equals(tenant.getAuditEnabled());
+        boolean activityConfigured = Integer.valueOf(1).equals(tenant.getActivityRecordingEnabled());
         TenantSettingsRespDTO response = new TenantSettingsRespDTO();
         response.setTenantId(tenant.getTenantId());
         response.setSettingsVersion(String.valueOf(tenant.getSettingsVersion()));
         response.setType(tenant.getType());
+        response.setPlanTier(tier.name());
         response.setName(tenant.getName());
         response.setDescription(tenant.getDescription());
         response.setJoinApprovalMode(tenant.getJoinApprovalMode());
-        response.setAuditEnabled(Integer.valueOf(1).equals(tenant.getAuditEnabled()));
-        response.setActivityRecordingEnabled(Integer.valueOf(1).equals(tenant.getActivityRecordingEnabled()));
+        response.setAuditEnabled(auditConfigured);
+        response.setEffectiveAuditEnabled(auditConfigured && entitlement.auditEnabled());
+        response.setActivityRecordingEnabled(activityConfigured);
+        response.setEffectiveActivityRecordingEnabled(activityConfigured && entitlement.activityRecordingEnabled());
         response.setPlaygroundEnabled(Integer.valueOf(1).equals(tenant.getPlaygroundEnabled()));
         response.setRateLimitRpm(tenant.getRateLimitRpm());
         response.setRateLimitTpm(tenant.getRateLimitTpm());
+        response.setMaxRpmCap(entitlement.maxRpm());
+        response.setMaxTpmCap(entitlement.maxTpm());
         response.setRole(role);
         response.setEditable(RoleEnum.valueOf(role).isAdmin());
         return response;
+    }
+
+    /** 差量软超限校验：允许保留降级前未变动的存量高配值，仅拒绝新增开启或调高受限项。 */
+    private void validatePlanDelta(TenantDO old, TenantPlanEntitlement entitlement,
+                                   int approvalMode, boolean newAuditEnabled,
+                                   boolean newActivityEnabled, Integer rpm, Integer tpm) {
+        boolean oldApprovalOn = Integer.valueOf(1).equals(old.getJoinApprovalMode());
+        if (approvalMode == 1 && !oldApprovalOn && !entitlement.joinApprovalEnabled()) {
+            throw new ClientException("当前方案不支持开启加入审批，请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+        boolean oldAuditOn = Integer.valueOf(1).equals(old.getAuditEnabled());
+        if (newAuditEnabled && !oldAuditOn && !entitlement.auditEnabled()) {
+            throw new ClientException("当前方案不支持开启模型调用审计，请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+        boolean oldActivityOn = Integer.valueOf(1).equals(old.getActivityRecordingEnabled());
+        if (newActivityEnabled && !oldActivityOn && !entitlement.activityRecordingEnabled()) {
+            throw new ClientException("当前方案不支持开启租户动态记录，请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+        if (rpm != null && rpm > entitlement.maxRpm() && !java.util.Objects.equals(old.getRateLimitRpm(), rpm)) {
+            throw new ClientException("租户 RPM 限流不能超过当前方案上限（" + entitlement.maxRpm() + "），请调低或升级方案",
+                    TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP);
+        }
+        if (tpm != null && tpm > entitlement.maxTpm() && !java.util.Objects.equals(old.getRateLimitTpm(), tpm)) {
+            throw new ClientException("租户 TPM 限流不能超过当前方案上限（" + entitlement.maxTpm() + "），请调低或升级方案",
+                    TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP);
+        }
     }
 
     private Integer normalizeLimit(Integer value) {

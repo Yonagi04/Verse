@@ -10,6 +10,7 @@ import com.yonagi.verse.modules.tenant.api.TenantActivityDraft;
 import com.yonagi.verse.modules.tenant.api.TenantActivityPort;
 import com.yonagi.verse.modules.tenant.api.TenantActivityTargetType;
 import com.yonagi.verse.modules.tenant.api.TenantActivityType;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
 import lombok.RequiredArgsConstructor;
@@ -31,13 +32,19 @@ public class TenantActivityRecorder implements TenantActivityPort {
     private final ReliableDomainEventPublisher publisher;
     private final DomainOutboxProperties properties;
 
-    /** 普通事件仅在当前事务观察到开关开启时记录。 */
+    /** 普通事件仅在当前事务观察到开关开启且当前套餐允许记录时写入。 */
     @Override
     public boolean record(Long tenantId, TenantActivityDraft draft) {
         TenantDO tenant = tenantMapper.selectOne(Wrappers.lambdaQuery(TenantDO.class)
-                .select(TenantDO::getTenantId, TenantDO::getActivityRecordingEnabled)
+                .select(TenantDO::getTenantId, TenantDO::getType, TenantDO::getPlanTier,
+                        TenantDO::getActivityRecordingEnabled)
                 .eq(TenantDO::getTenantId, tenantId).eq(TenantDO::getDelFlag, 0));
-        if (tenant == null || !Integer.valueOf(1).equals(tenant.getActivityRecordingEnabled())) return false;
+        if (tenant == null || !Integer.valueOf(1).equals(tenant.getActivityRecordingEnabled())) {
+            return false;
+        }
+        if (!TenantPlanPolicy.resolve(tenant.getType(), tenant.getPlanTier()).activityRecordingEnabled()) {
+            return false;
+        }
         publish(tenantId, draft);
         return true;
     }

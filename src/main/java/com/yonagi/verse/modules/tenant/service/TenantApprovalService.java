@@ -21,6 +21,9 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.common.enums.RoleEnum;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.domain.TenantJoinRequestStatusEnum;
 import com.yonagi.verse.common.util.SnowflakeIdUtil;
 import com.yonagi.verse.modules.tenant.web.dto.TenantJoinRejectReqDTO;
@@ -86,10 +89,17 @@ public class TenantApprovalService {
 
     @Transactional(rollbackFor = Exception.class)
     public Boolean approveJoinRequest(Long userId, Long tenantId, Long requestId) {
-        TenantDO tenantDO = validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+        TenantDO tenantDO = tenantAccess.lockActiveTenantForUpdateEntity(tenantId);
+        if (!"TEAM".equals(tenantDO.getType())) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+        }
         Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
         if (!isJoinedTenant) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
+        }
+        TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenantDO.getType(), tenantDO.getPlanTier());
+        if (userTenantService.countActiveMembers(tenantId) >= entitlement.maxMembers()) {
+            throw new ClientException(TenantPlanErrorCodeEnum.PLAN_MEMBER_LIMIT_EXCEEDED);
         }
         TenantJoinRequestDO requestDO = validateJoinRequest(userId, tenantId, requestId);
         LambdaUpdateWrapper<TenantJoinRequestDO> updateWrapper = Wrappers.lambdaUpdate(TenantJoinRequestDO.class)

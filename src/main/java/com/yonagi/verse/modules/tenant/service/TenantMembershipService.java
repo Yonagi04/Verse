@@ -21,6 +21,9 @@ import com.yonagi.verse.modules.tenant.api.TenantActivityType;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.common.enums.RoleEnum;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
 import com.yonagi.verse.modules.tenant.web.dto.TenantJoinReqDTO;
 import com.yonagi.verse.modules.tenant.web.dto.TenantMemberRoleUpdateReqDTO;
@@ -29,6 +32,7 @@ import com.yonagi.verse.modules.tenant.api.TenantNotificationPort;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
@@ -132,7 +136,10 @@ public class TenantMembershipService {
 
     @Transactional(rollbackFor = Exception.class)
     public Boolean updateMemberRole(Long userId, Long tenantId, Long memberId, TenantMemberRoleUpdateReqDTO requestParam) {
-        TenantDO tenantDO = validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_UPDATE);
+        TenantDO tenantDO = tenantMapper.selectActiveTenantForUpdate(tenantId);
+        if (tenantDO == null || !"TEAM".equals(tenantDO.getType())) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_UPDATE);
+        }
         Boolean userJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
         if (!userJoinedTenant) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
@@ -153,6 +160,12 @@ public class TenantMembershipService {
         String targetRole = requestParam.getNewRole();
         if (RoleEnum.valueOf(targetRole).isNotLowerThan(operator)) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_UPDATE);
+        }
+        if (RoleEnum.ADMIN.name().equals(targetRole) && !RoleEnum.ADMIN.name().equals(memberRole)) {
+            TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenantDO.getType(), tenantDO.getPlanTier());
+            if (entitlement.maxAdmins() != null && userTenantService.countActiveAdmins(tenantId) >= entitlement.maxAdmins()) {
+                throw new ClientException(TenantPlanErrorCodeEnum.PLAN_ADMIN_LIMIT_EXCEEDED);
+            }
         }
         userTenantService.updateUserRole(memberId, tenantId, memberRole, targetRole);
         record(tenantId, TenantActivityDraft.of(TenantActivityType.MEMBER_ROLE_CHANGED).actor(userId)
@@ -204,7 +217,14 @@ public class TenantMembershipService {
         return Boolean.TRUE;
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    /**
+     * 成员凭邀请码加入团队租户。
+     *
+     * <p>必须使用 {@code READ_COMMITTED}：方法开头需先读取邀请码以确定目标 {@code tenantId}，
+     * 之后才加 {@code t_tenant} 排他锁；若使用 MySQL 默认 {@code REPEATABLE READ}，
+     * 锁后的 {@code countActiveMembers} 普通快照读会命中锁前旧 ReadView，导致并发加入突破成员配额上限。</p>
+     */
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public TenantJoinRespDTO joinTenant(Long userId, TenantJoinReqDTO requestParam) {
         Long joinedTenantCount = userTenantService.getUserJoinedTenantCount(userId);
         if (joinedTenantCount >= 10) {
@@ -221,17 +241,22 @@ public class TenantMembershipService {
             throw new ClientException(TenantErrorCodeEnum.TENANT_HAS_BEEN_JOINED);
         }
 
-        // 校验租户
-        TenantDO tenantDO = tenantMapper.selectOne(Wrappers.lambdaQuery(TenantDO.class)
-                .eq(TenantDO::getTenantId, tenantId)
-                .eq(TenantDO::getStatus, 1)
-                .eq(TenantDO::getDelFlag, 0));
+        // 锁定目标租户行（全局锁序第一位），保证成员配额统计与加入动作原子串行
+        TenantDO tenantDO = tenantMapper.selectActiveTenantForUpdate(tenantId);
         if (tenantDO == null || !"TEAM".equals(tenantDO.getType())) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_JOIN_PROHIBITED);
         }
+        TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenantDO.getType(), tenantDO.getPlanTier());
+        if (userTenantService.countActiveMembers(tenantId) >= entitlement.maxMembers()) {
+            throw new ClientException(TenantPlanErrorCodeEnum.PLAN_MEMBER_LIMIT_EXCEEDED);
+        }
+
+        // 有效加入审批模式：降级至免费版后存量 mode=1 在运行时自动回落为直接加入
+        int effectiveApprovalMode = entitlement.joinApprovalEnabled() && Integer.valueOf(1).equals(tenantDO.getJoinApprovalMode())
+                ? 1 : 0;
 
         // 直接加入模式
-        if (tenantDO.getJoinApprovalMode() == 0) {
+        if (effectiveApprovalMode == 0) {
             joinMember(userId, tenantId);
             record(tenantId, TenantActivityDraft.of(TenantActivityType.MEMBER_JOINED).actor(userId)
                     .target(TenantActivityTargetType.MEMBER, userId, userDisplayName(userId))
