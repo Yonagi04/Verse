@@ -25,6 +25,8 @@ import com.yonagi.verse.common.messaging.SendAttemptContext;
 import com.yonagi.verse.common.messaging.SendRecordStore;
 import com.yonagi.verse.common.messaging.SmsSendService;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -155,12 +157,17 @@ public class CostReconciliationNotifications implements MessageSendEligibility {
         if (row.getRecipientsJson() != null) {
             return row;
         }
-        String tenantName;
+        TenantSnapshot tenantSnapshot;
         try {
-            tenantName = tenants.requireActiveTenant(row.getTenantId()).name();
+            tenantSnapshot = tenants.requireActiveTenant(row.getTenantId());
         } catch (ClientException closed) {
             return null;
         }
+        TenantPlanEntitlement entitlement = tenantSnapshot.entitlement();
+        if (!entitlement.reconciliationEnabled()) {
+            return null;
+        }
+        String tenantName = tenantSnapshot.name();
         var groups = new LinkedHashMap<String, Group>();
         long after = 0;
         List<com.yonagi.verse.modules.budget.infra.projection.CostAlertRecipient> page;
@@ -168,7 +175,9 @@ public class CostReconciliationNotifications implements MessageSendEligibility {
             page = recipients.reconciliationAdmins(row.getTenantId(), after);
             for (var recipient : page) {
                 add(groups, row, MessageChannel.EMAIL, recipient.getEmail(), recipient.getUserId());
-                add(groups, row, MessageChannel.SMS, recipient.getPhone(), recipient.getUserId());
+                if (entitlement.reconciliationSmsEnabled()) {
+                    add(groups, row, MessageChannel.SMS, recipient.getPhone(), recipient.getUserId());
+                }
                 after = recipient.getUserId();
             }
         } while (page.size() == 200);
@@ -256,10 +265,18 @@ public class CostReconciliationNotifications implements MessageSendEligibility {
         if (batch == null || batch.getRecipientsJson() == null) {
             return MessageSubmissionRespDTO.rejected("BATCH_UNAVAILABLE");
         }
+        TenantSnapshot tenantSnapshot;
         try {
-            tenants.lockActiveTenantForShare(batch.getTenantId());
+            tenantSnapshot = tenants.lockActiveTenantForShare(batch.getTenantId());
         } catch (ClientException closed) {
             return MessageSubmissionRespDTO.rejected("BATCH_UNAVAILABLE");
+        }
+        if (tenantSnapshot != null) {
+            TenantPlanEntitlement entitlement = tenantSnapshot.entitlement();
+            if (!entitlement.reconciliationEnabled()
+                    || (attempt.channel() == MessageChannel.SMS && !entitlement.reconciliationSmsEnabled())) {
+                return MessageSubmissionRespDTO.rejected("PLAN_CHANNEL_NOT_ALLOWED");
+            }
         }
         var group = JSON.parseObject(batch.getRecipientsJson(), Plan.class).groups().stream()
                 .filter(row -> row.requestId().equals(requestId) && row.channel() == attempt.channel()

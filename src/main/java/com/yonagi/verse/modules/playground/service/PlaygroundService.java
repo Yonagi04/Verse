@@ -68,8 +68,9 @@ public class PlaygroundService {
     private final LlmForwardService llmForwardService;
     public PlaygroundDtos.Status status(UserContext actor, Long tenantId) {
         var tenant = requireTenant(actor, tenantId);
+        var entitlement = tenant.entitlement();
         return new PlaygroundDtos.Status(Integer.valueOf(1).equals(tenant.playgroundEnabled()),
-                PlaygroundRateLimiter.RPM, PlaygroundRateLimiter.RPH);
+                entitlement.playgroundRpm(), entitlement.playgroundRph());
     }
     @QueryCached(name = "PlaygroundServiceImpl.models", keyPrefix = PLAYGROUND_MODELS_KEY, seconds = HOURS_4, access = PlaygroundQueryAccess.class,
             tables = {"t_tenant", "t_user_tenant", "t_llm_service", "t_llm_service_capability"})
@@ -173,7 +174,8 @@ public class PlaygroundService {
             com.yonagi.verse.modules.llm.api.CostBudgetUnavailableException.class})
     public PreparedTurn prepareSend(UserContext actor, Long tenantId, Long sessionId, String prompt,
                                     String idempotencyKey) {
-        requireEnabled(actor, tenantId);
+        var tenant = playgroundAccess.requireEnabled(actor, tenantId);
+        var entitlement = tenant.entitlement();
         if (prompt == null || prompt.isBlank() || prompt.length() > 100_000) {
             throw new ClientException(PlaygroundErrorCodeEnum.INVALID_PROMPT);
         }
@@ -212,7 +214,8 @@ public class PlaygroundService {
             }
             throw new ClientException(PlaygroundErrorCodeEnum.GENERATING);
         }
-        playgroundRateLimiter.check(tenantId, service.serviceId());
+        playgroundRateLimiter.check(tenantId, service.serviceId(),
+                entitlement.playgroundRpm(), entitlement.playgroundRph());
         String requestId = Long.toString(SnowflakeIdUtil.nextId());
         PlaygroundTurnDO turn = new PlaygroundTurnDO();
         turn.setTurnId(SnowflakeIdUtil.nextId());

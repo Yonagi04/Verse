@@ -152,7 +152,7 @@ public class PlaygroundController {
 
     public static ResponseEntity<Result<?>> failure(AbstractException error) {
         HttpStatus status = switch (error.getErrorCode()) {
-            case "A001000" -> HttpStatus.FORBIDDEN;
+            case "A001000", "A001808", "A001809", "A001814" -> HttpStatus.FORBIDDEN;
             case "A001001" -> HttpStatus.NOT_FOUND;
             case "A001002", "A001004", "A001010", "A001013", "A001015" -> HttpStatus.CONFLICT;
             case "A001005", "A001006", "A001007", "A000809" -> HttpStatus.TOO_MANY_REQUESTS;

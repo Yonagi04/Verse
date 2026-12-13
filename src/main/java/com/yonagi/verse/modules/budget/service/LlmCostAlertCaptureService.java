@@ -14,20 +14,56 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.yonagi.verse.common.async.api.ReliableDomainEventPublisher;
 import com.yonagi.verse.modules.budget.infra.messaging.event.LlmCostAlertEvent;
 import com.yonagi.verse.common.util.SnowflakeIdUtil;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.*;
 import java.math.BigDecimal;
 import java.util.*;
 
 /** 与费用累计同事务落事实和收件快照，外部服务故障不进入此事务。 */
-@Service @RequiredArgsConstructor
+@Service
 public class LlmCostAlertCaptureService {
     private final LlmCostAlertEventMapper events;
     private final LlmCostAlertDeliveryMapper deliveries;
     private final LlmModelReadPort services;
     private final ReliableDomainEventPublisher publisher;
     private final BudgetPeriodResolver time;
+    private final TenantPlanBudgetPolicy planPolicy;
+
+    @Autowired
+    public LlmCostAlertCaptureService(LlmCostAlertEventMapper events,
+                                      LlmCostAlertDeliveryMapper deliveries,
+                                      LlmModelReadPort services,
+                                      ReliableDomainEventPublisher publisher,
+                                      BudgetPeriodResolver time,
+                                      TenantPlanBudgetPolicy planPolicy) {
+        this(events, deliveries, services, publisher, time,
+                Objects.requireNonNull(planPolicy, "planPolicy"), true);
+    }
+
+    /** 兼容既有五参单测构造器（生产环境由 Spring 调用 @Autowired 全参构造器强制注入）。 */
+    public LlmCostAlertCaptureService(LlmCostAlertEventMapper events,
+                                      LlmCostAlertDeliveryMapper deliveries,
+                                      LlmModelReadPort services,
+                                      ReliableDomainEventPublisher publisher,
+                                      BudgetPeriodResolver time) {
+        this(events, deliveries, services, publisher, time, null, false);
+    }
+
+    private LlmCostAlertCaptureService(LlmCostAlertEventMapper events,
+                                       LlmCostAlertDeliveryMapper deliveries,
+                                       LlmModelReadPort services,
+                                       ReliableDomainEventPublisher publisher,
+                                       BudgetPeriodResolver time,
+                                       TenantPlanBudgetPolicy planPolicy,
+                                       boolean ignored) {
+        this.events = events;
+        this.deliveries = deliveries;
+        this.services = services;
+        this.publisher = publisher;
+        this.time = time;
+        this.planPolicy = planPolicy;
+    }
 
     @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
     public void capture(LlmCostBudgetDO config, List<CostBudgetPeriodDO> current) {
@@ -40,11 +76,15 @@ public class LlmCostAlertCaptureService {
     }
     @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
     public void capture(TenantCostBudgetDO config, List<CostBudgetPeriodDO> current) {
+        if (planPolicy != null && !planPolicy.isTenantBudgetEffective(config)) {
+            return;
+        }
         var tenant = events.tenantSnapshot(config.getTenantId());
         capture(config.getTenantId(), "TENANT", config.getTenantId(), tenant.getName(),
                 Boolean.TRUE.equals(config.getCostLimitEnabled()), Boolean.TRUE.equals(config.getWarningEnabled()),
                 config.getWarningThresholdPercent(), config.getConfigVersion(), TenantCostBudgetLedger.channels(config),
-                p -> TenantCostBudgetLedger.limit(config, p), current);
+                p -> planPolicy == null ? TenantCostBudgetLedger.limit(config, p) : planPolicy.effectiveTenantLimit(config, p),
+                current);
     }
     private void capture(Long tenantId, String scope, Long scopeId, String scopeName, boolean enabled, boolean warning,
             int threshold, long version, List<String> warningChannels, java.util.function.Function<String,BigDecimal> limit,
@@ -52,10 +92,15 @@ public class LlmCostAlertCaptureService {
         var now = time.local(time.now());
         var retryAt = current.stream().filter(row -> LlmCostAlertPolicy.event(true, limit.apply(row.getPeriodType()),
                 row.getUsedCostFen(), false, 80) != null).map(CostBudgetPeriodDO::getPeriodEnd).max(Comparator.naturalOrder()).orElse(null);
+        boolean warningEffective = warning && (planPolicy == null || planPolicy.isThresholdWarningAllowed(tenantId));
         for (var period : current) {
             String type = LlmCostAlertPolicy.event(enabled, limit.apply(period.getPeriodType()),
-                    period.getUsedCostFen(), warning, threshold);
+                    period.getUsedCostFen(), warningEffective, threshold);
             if (type == null || !period.getPeriodEnd().isAfter(now)) continue;
+            var rawChannels = "LIMIT".equals(type) ? List.of("IN_APP", "SMS", "EMAIL") : warningChannels;
+            var channels = planPolicy == null ? rawChannels : planPolicy.filterAlertChannels(tenantId, rawChannels);
+            // 降级后预警渠道被套餐全部过滤时不写入空壳事件，避免占坑唯一键导致当期升级后跳过真实预警。
+            if ("WARNING".equals(type) && channels.isEmpty()) continue;
             // 调用方已持有配置行锁；相同服务的周期创建串行，DB 唯一键仍是最终保障。
             var existing = events.selectOne(Wrappers.lambdaQuery(LlmCostAlertEventDO.class).eq(LlmCostAlertEventDO::getTenantId, tenantId)
                     .eq(LlmCostAlertEventDO::getScopeType, scope).eq(LlmCostAlertEventDO::getScopeId, scopeId).eq(LlmCostAlertEventDO::getPeriodType, period.getPeriodType())
@@ -69,9 +114,10 @@ public class LlmCostAlertCaptureService {
             event.setLimitFen(limit.apply(period.getPeriodType())); event.setUsedCostFen(period.getUsedCostFen());
             event.setRemainingCostFen(event.getLimitFen().subtract(event.getUsedCostFen()).max(BigDecimal.ZERO));
             event.setThresholdPercent(threshold); event.setConfigVersion(version);
-            var channels = "LIMIT".equals(type) ? List.of("IN_APP", "SMS", "EMAIL") : warningChannels;
             event.setChannelsJson(JSON.toJSONString(channels)); event.setTenantName(tenant.getName()); event.setServiceName("LLM".equals(scope) ? scopeName : null);
-            event.setRetryAt(retryAt); event.setActivityEnabledSnapshot(Integer.valueOf(1).equals(tenant.getActivityRecordingEnabled()));
+            event.setRetryAt(retryAt);
+            boolean activityAllowed = planPolicy == null || planPolicy.isActivityRecordingAllowed(tenantId);
+            event.setActivityEnabledSnapshot(Integer.valueOf(1).equals(tenant.getActivityRecordingEnabled()) && activityAllowed);
             event.setActivityEventId(String.valueOf(SnowflakeIdUtil.nextId())); event.setNotificationId(SnowflakeIdUtil.nextId());
             event.setStatus("CREATED"); event.setCreateTime(now); event.setUpdateTime(now); events.insert(event);
             if ("LIMIT".equals(type)) events.cancelWarning(tenantId, scope, scopeId, period.getPeriodType(), period.getPeriodStart(), now);

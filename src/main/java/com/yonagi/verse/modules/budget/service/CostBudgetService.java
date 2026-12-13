@@ -61,6 +61,7 @@ public class CostBudgetService implements ApiKeyBudgetPort, UsageEventIdResolver
     public void setMetrics(io.micrometer.core.instrument.MeterRegistry registry) { this.metrics = registry; }
     private CostReconciliationTracking reconciliation;
     private CostReconciliationBudgetRead reconciledBudgets;
+    private final TenantPlanBudgetPolicy planPolicy;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setReconciliationTracking(CostReconciliationTracking tracking) {
@@ -86,14 +87,37 @@ public class CostBudgetService implements ApiKeyBudgetPort, UsageEventIdResolver
     private record PendingSettlement(TokenUsageEvent event, UpstreamCompletionProof proof) { }
     @Value("${verse.llm.costing.enabled:true}") private boolean costingEnabled;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public CostBudgetService(ApiKeyBudgetStorePort keys, CostBudgetInvocationMapper invocations,
             CostBudgetSettlementMapper settlements, CostBudgetPeriodMapper periods,
             BudgetPeriodResolver time, BudgetExecutionRegistry registry, UsageOutboxStagerPort outbox,
-            UsageOutboxProperties outboxProperties, PlatformTransactionManager manager, LlmCostBudgetLedger llmBudgets, TenantCostBudgetLedger tenantBudgets, UserDirectoryPort users) {
+            UsageOutboxProperties outboxProperties, PlatformTransactionManager manager, LlmCostBudgetLedger llmBudgets,
+            TenantCostBudgetLedger tenantBudgets, UserDirectoryPort users, TenantPlanBudgetPolicy planPolicy) {
+        this(keys, invocations, settlements, periods, time, registry, outbox, outboxProperties, manager,
+                llmBudgets, tenantBudgets, users, Objects.requireNonNull(planPolicy, "planPolicy"), true);
+    }
+
+    /** 兼容既有十二参单测构造器（生产环境由 Spring 调用 @Autowired 全参构造器强制注入）。 */
+    public CostBudgetService(ApiKeyBudgetStorePort keys, CostBudgetInvocationMapper invocations,
+            CostBudgetSettlementMapper settlements, CostBudgetPeriodMapper periods,
+            BudgetPeriodResolver time, BudgetExecutionRegistry registry, UsageOutboxStagerPort outbox,
+            UsageOutboxProperties outboxProperties, PlatformTransactionManager manager, LlmCostBudgetLedger llmBudgets,
+            TenantCostBudgetLedger tenantBudgets, UserDirectoryPort users) {
+        this(keys, invocations, settlements, periods, time, registry, outbox, outboxProperties, manager,
+                llmBudgets, tenantBudgets, users, null, false);
+    }
+
+    private CostBudgetService(ApiKeyBudgetStorePort keys, CostBudgetInvocationMapper invocations,
+            CostBudgetSettlementMapper settlements, CostBudgetPeriodMapper periods,
+            BudgetPeriodResolver time, BudgetExecutionRegistry registry, UsageOutboxStagerPort outbox,
+            UsageOutboxProperties outboxProperties, PlatformTransactionManager manager, LlmCostBudgetLedger llmBudgets,
+            TenantCostBudgetLedger tenantBudgets, UserDirectoryPort users, TenantPlanBudgetPolicy planPolicy,
+            boolean ignored) {
         this.llmBudgets = llmBudgets; this.tenantBudgets = tenantBudgets; this.users = users;
         this.keys = keys; this.invocations = invocations; this.settlements = settlements;
         this.periods = periods; this.time = time; this.registry = registry;
         this.outbox = outbox; this.outboxProperties = outboxProperties;
+        this.planPolicy = planPolicy;
         transaction = new TransactionTemplate(manager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -197,7 +221,9 @@ public class CostBudgetService implements ApiKeyBudgetPort, UsageEventIdResolver
     }
 
     private CostBudgetDecision confirmedDecision(TenantCostBudgetDO tenant, ApiKeyBudgetState key, LlmCostBudgetDO model) {
-        boolean tenantEnabled = Boolean.TRUE.equals(tenant.getCostLimitEnabled());
+        boolean tenantEnabled = planPolicy == null
+                ? Boolean.TRUE.equals(tenant.getCostLimitEnabled())
+                : planPolicy.isTenantBudgetEffective(tenant);
         boolean modelEnabled = Boolean.TRUE.equals(model.getCostLimitEnabled());
         boolean keyEnabled = key != null && Boolean.TRUE.equals(key.getCostLimitEnabled());
         if (!tenantEnabled && !modelEnabled && !keyEnabled) {
@@ -217,7 +243,10 @@ public class CostBudgetService implements ApiKeyBudgetPort, UsageEventIdResolver
         List<ApiKeyCostStatusRespDTO.Hit> hits = new ArrayList<>();
         for (var period : time.resolve(now)) {
             if (tenantEnabled) {
-                confirmedHit(hits, "TENANT", period, TenantCostBudgetLedger.limit(tenant, period.type()),
+                BigDecimal tenantLimit = planPolicy == null
+                        ? TenantCostBudgetLedger.limit(tenant, period.type())
+                        : planPolicy.effectiveTenantLimit(tenant, period.type());
+                confirmedHit(hits, "TENANT", period, tenantLimit,
                         staged.include(tenantBudgets.load(tenant, period), period, null, null).getUsedCostFen());
             }
             if (modelEnabled) {

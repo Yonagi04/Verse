@@ -10,6 +10,8 @@ import com.yonagi.verse.modules.tenant.api.TenantActivityPort;
 import com.yonagi.verse.modules.tenant.api.TenantActivityTargetType;
 import com.yonagi.verse.modules.tenant.api.TenantActivityType;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.tenant.api.TenantSettingsPort;
 import com.yonagi.verse.modules.tenant.api.TenantSettingsRespDTO;
 import com.yonagi.verse.modules.apikey.api.CostLimitPatch;
@@ -54,6 +56,7 @@ public class TenantCostBudgetConfigurationService {
         var before = snapshot(userId, tenantId, current);
         var target = copy(current);
         merge(target, request.getCostLimit(), request.getCostWarning());
+        validatePlanDelta(tenant.entitlement(), current, target);
         normalize(request, tenant);
         boolean confirming = request.getConfirmationToken() != null;
         if (confirming && !explicitTarget(request)) throw new ClientException(CostBudgetErrorCodeEnum.CONFIRMATION_INVALID);
@@ -124,6 +127,55 @@ public class TenantCostBudgetConfigurationService {
                 && (!enabled || TenantCostBudgetLedger.channels(row).isEmpty() || row.getWarningThresholdPercent() < 50 || row.getWarningThresholdPercent() > 99))
             throw new ClientException(CostBudgetErrorCodeEnum.WARNING_INVALID);
     }
+    /** 差量软超限校验：免费版禁开租户预算，标准版仅允许月度与站内/邮件预警；允许保留未改动存量值或主动关闭。 */
+    private void validatePlanDelta(TenantPlanEntitlement entitlement,
+                                   TenantCostBudgetDO current,
+                                   TenantCostBudgetDO target) {
+        boolean oldEnabled = Boolean.TRUE.equals(current.getCostLimitEnabled());
+        boolean newEnabled = Boolean.TRUE.equals(target.getCostLimitEnabled());
+        boolean dailyChanged = !Objects.equals(current.getDailyLimitFen(), target.getDailyLimitFen());
+        boolean weeklyChanged = !Objects.equals(current.getWeeklyLimitFen(), target.getWeeklyLimitFen());
+        boolean monthlyChanged = !Objects.equals(current.getMonthlyLimitFen(), target.getMonthlyLimitFen());
+        boolean oldWarning = Boolean.TRUE.equals(current.getWarningEnabled());
+        boolean newWarning = Boolean.TRUE.equals(target.getWarningEnabled());
+        List<String> oldChannels = TenantCostBudgetLedger.channels(current);
+        List<String> newChannels = TenantCostBudgetLedger.channels(target);
+
+        if (!entitlement.tenantCostLimitEnabled()) {
+            boolean activatingOrAddingLimit = (newEnabled && !oldEnabled)
+                    || (dailyChanged && target.getDailyLimitFen() != null)
+                    || (weeklyChanged && target.getWeeklyLimitFen() != null)
+                    || (monthlyChanged && target.getMonthlyLimitFen() != null);
+            if (activatingOrAddingLimit) {
+                throw new ClientException("当前方案不支持租户级成本预算拦截，请升级至标准版或尊享版",
+                        TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+            }
+        } else {
+            if (dailyChanged && target.getDailyLimitFen() != null && !entitlement.isTenantCostPeriodAllowed("DAY")) {
+                throw new ClientException("当前方案不支持租户日预算限额，请升级至尊享版",
+                        TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+            }
+            if (weeklyChanged && target.getWeeklyLimitFen() != null && !entitlement.isTenantCostPeriodAllowed("WEEK")) {
+                throw new ClientException("当前方案不支持租户周预算限额，请升级至尊享版",
+                        TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+            }
+        }
+
+        if (newWarning && !oldWarning && !entitlement.externalAlertEnabled()) {
+            throw new ClientException("当前方案不支持租户成本多渠道预警，请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+        if (newWarning) {
+            for (String channel : newChannels) {
+                if (!oldChannels.contains(channel) && !entitlement.isAlertChannelAllowed(channel)) {
+                    String required = "SMS".equals(channel) ? "尊享版" : "标准版或尊享版";
+                    throw new ClientException("当前方案不支持 " + channel + " 预警渠道，请升级至" + required,
+                            TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+                }
+            }
+        }
+    }
+
     private void persist(TenantCostBudgetDO row) {
         budgets.update(Wrappers.lambdaUpdate(TenantCostBudgetDO.class).eq(TenantCostBudgetDO::getId, row.getId())
                 .set(TenantCostBudgetDO::getCostLimitEnabled, row.getCostLimitEnabled()).set(TenantCostBudgetDO::getDailyLimitFen, row.getDailyLimitFen())

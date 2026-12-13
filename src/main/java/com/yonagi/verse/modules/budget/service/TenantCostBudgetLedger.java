@@ -18,7 +18,7 @@ import com.alibaba.fastjson2.JSON;
 import com.yonagi.verse.modules.usage.api.UsageOutboxProperties;
 import com.yonagi.verse.common.util.SnowflakeIdUtil;
 import com.yonagi.verse.modules.tenant.api.TenantBudgetInitializer;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
@@ -26,7 +26,7 @@ import java.time.Instant;
 import java.util.*;
 
 /** 调用者先锁租户配置；费用与准入共用主库真相，不缓存。 */
-@Service @RequiredArgsConstructor
+@Service
 public class TenantCostBudgetLedger implements TenantBudgetInitializer {
     private final TenantCostBudgetMapper budgets;
     private final CostBudgetSettlementMapper settlements;
@@ -38,6 +38,54 @@ public class TenantCostBudgetLedger implements TenantBudgetInitializer {
     private final LlmCostAlertCaptureService alerts;
     @Value("${verse.llm.costing.enabled:true}") private boolean costingEnabled;
     private CostReconciliationBudgetRead reconciledBudgets;
+    private final TenantPlanBudgetPolicy planPolicy;
+
+    @Autowired
+    public TenantCostBudgetLedger(TenantCostBudgetMapper budgets,
+                                  CostBudgetSettlementMapper settlements,
+                                  CostBudgetInvocationMapper invocations,
+                                  CostBudgetPeriodMapper periods,
+                                  BudgetExecutionRegistry registry,
+                                  BudgetPeriodResolver time,
+                                  UsageOutboxProperties outbox,
+                                  LlmCostAlertCaptureService alerts,
+                                  TenantPlanBudgetPolicy planPolicy) {
+        this(budgets, settlements, invocations, periods, registry, time, outbox, alerts,
+                Objects.requireNonNull(planPolicy, "planPolicy"), true);
+    }
+
+    /** 兼容既有八参单测构造器（生产环境由 Spring 调用 @Autowired 全参构造器强制注入）。 */
+    public TenantCostBudgetLedger(TenantCostBudgetMapper budgets,
+                                  CostBudgetSettlementMapper settlements,
+                                  CostBudgetInvocationMapper invocations,
+                                  CostBudgetPeriodMapper periods,
+                                  BudgetExecutionRegistry registry,
+                                  BudgetPeriodResolver time,
+                                  UsageOutboxProperties outbox,
+                                  LlmCostAlertCaptureService alerts) {
+        this(budgets, settlements, invocations, periods, registry, time, outbox, alerts, null, false);
+    }
+
+    private TenantCostBudgetLedger(TenantCostBudgetMapper budgets,
+                                   CostBudgetSettlementMapper settlements,
+                                   CostBudgetInvocationMapper invocations,
+                                   CostBudgetPeriodMapper periods,
+                                   BudgetExecutionRegistry registry,
+                                   BudgetPeriodResolver time,
+                                   UsageOutboxProperties outbox,
+                                   LlmCostAlertCaptureService alerts,
+                                   TenantPlanBudgetPolicy planPolicy,
+                                   boolean ignored) {
+        this.budgets = budgets;
+        this.settlements = settlements;
+        this.invocations = invocations;
+        this.periods = periods;
+        this.registry = registry;
+        this.time = time;
+        this.outbox = outbox;
+        this.alerts = alerts;
+        this.planPolicy = planPolicy;
+    }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setReconciledBudgets(CostReconciliationBudgetRead read) {
@@ -70,13 +118,13 @@ public class TenantCostBudgetLedger implements TenantBudgetInitializer {
                 && registry.confirmed(pending).size() == pending.size();
     }
     public CostBudgetDecision decision(TenantCostBudgetDO config) {
-        if (!Boolean.TRUE.equals(config.getCostLimitEnabled())) return new CostBudgetDecision(List.of(), false);
+        if (!effectiveEnabled(config)) return new CostBudgetDecision(List.of(), false);
         var state = snapshot(config, null);
         return new CostBudgetDecision(state.limits(), "UNKNOWN".equals(state.budgetState()));
     }
     /** 确认预览只读费用事实，不重建 period、不触发写入。 */
     public CostBudgetDecision preview(TenantCostBudgetDO config) {
-        if (!Boolean.TRUE.equals(config.getCostLimitEnabled())) return new CostBudgetDecision(List.of(), false);
+        if (!effectiveEnabled(config)) return new CostBudgetDecision(List.of(), false);
         var now = time.now();
         if (!ready(config, now)) return new CostBudgetDecision(List.of(), true);
         var staged = stagedCosts(config.getTenantId(), now);
@@ -84,7 +132,7 @@ public class TenantCostBudgetLedger implements TenantBudgetInitializer {
         List<ApiKeyCostStatusRespDTO.Hit> hits = new ArrayList<>();
         for (var p : time.resolve(now)) {
             var row = staged.include(aggregate(config, p), p, null, null);
-            var limit = limit(config, p.type());
+            var limit = effectiveLimit(config, p.type());
             if (limit != null && row.getUsedCostFen().compareTo(limit) >= 0)
                 hits.add(new ApiKeyCostStatusRespDTO.Hit("TENANT", p.type(), time.iso(p.end())));
         }
@@ -94,17 +142,18 @@ public class TenantCostBudgetLedger implements TenantBudgetInitializer {
         var now = time.now();
         boolean ready = ready(config, now);
         var staged = ready ? stagedCosts(config.getTenantId(), now) : CostReconciliationBudgetRead.StagedCosts.EMPTY;
-        boolean available = ready && staged.available(), enabled = Boolean.TRUE.equals(config.getCostLimitEnabled());
+        boolean available = ready && staged.available(), enabled = effectiveEnabled(config);
         List<ApiKeyCostStatusRespDTO.PeriodStatus> details = new ArrayList<>();
         List<ApiKeyCostStatusRespDTO.Hit> hits = new ArrayList<>();
         for (var p : time.resolve(now)) {
-            var limit = limit(config, p.type());
+            var configuredLimit = limit(config, p.type());
+            var effectiveLimit = effectiveLimit(config, p.type());
             var row = available ? staged.include(load(config, p), p, null, null) : null;
-            Boolean exceeded = row == null ? null : limit != null && row.getUsedCostFen().compareTo(limit) >= 0;
+            Boolean exceeded = row == null ? null : effectiveLimit != null && row.getUsedCostFen().compareTo(effectiveLimit) >= 0;
             boolean effective = enabled && Boolean.TRUE.equals(exceeded);
             if (effective) hits.add(new ApiKeyCostStatusRespDTO.Hit("TENANT", p.type(), time.iso(p.end())));
-            details.add(new ApiKeyCostStatusRespDTO.PeriodStatus(p.type(), time.iso(p.start()), time.iso(p.end()), amount(limit),
-                    row == null ? null : amount(row.getUsedCostFen()), row == null || limit == null ? null : amount(limit.subtract(row.getUsedCostFen()).max(BigDecimal.ZERO)),
+            details.add(new ApiKeyCostStatusRespDTO.PeriodStatus(p.type(), time.iso(p.start()), time.iso(p.end()), amount(configuredLimit),
+                    row == null ? null : amount(row.getUsedCostFen()), row == null || configuredLimit == null ? null : amount(configuredLimit.subtract(row.getUsedCostFen()).max(BigDecimal.ZERO)),
                     exceeded, effective, row == null ? null : String.valueOf(row.getCalculatedCount()), row == null ? null : String.valueOf(row.getUnpricedCount()),
                     row == null ? null : String.valueOf(row.getUncalculableCount()), row == null ? null : String.valueOf(row.getNotChargeableCount())));
         }
@@ -113,7 +162,23 @@ public class TenantCostBudgetLedger implements TenantBudgetInitializer {
                 "CNY", "Asia/Shanghai", List.of("API_KEY", "PLAYGROUND"), time.iso(time.local(now)), available ? "READY" : "UNAVAILABLE",
                 !enabled ? "DISABLED" : !available ? "UNKNOWN" : hits.isEmpty() ? "AVAILABLE" : "LIMITED",
                 decision.retryAt(), details, decision.limits(),
-                reconciledBudgets != null && reconciledBudgets.enabled() ? reconciledBudgets.summary(config.getTenantId(), now) : null);
+                reconciledBudgets != null && reconciledBudgets.enabled()
+                        && (planPolicy == null || planPolicy.isReconciliationEnabled(config.getTenantId()))
+                        ? reconciledBudgets.summary(config.getTenantId(), now) : null);
+    }
+
+    /** 结合租户当前套餐判断租户级成本拦截是否实际生效。 */
+    public boolean effectiveEnabled(TenantCostBudgetDO config) {
+        return planPolicy == null
+                ? Boolean.TRUE.equals(config.getCostLimitEnabled())
+                : planPolicy.isTenantBudgetEffective(config);
+    }
+
+    /** 结合租户当前套餐裁剪允许生效的周期限额。 */
+    public BigDecimal effectiveLimit(TenantCostBudgetDO config, String periodType) {
+        return planPolicy == null
+                ? limit(config, periodType)
+                : planPolicy.effectiveTenantLimit(config, periodType);
     }
     public CostBudgetPeriodDO load(TenantCostBudgetDO config, BudgetPeriodResolver.Period period) {
         var row = periods.lockScope(config.getTenantId(), "TENANT", config.getTenantId(), period.type(), period.start());
@@ -139,7 +204,7 @@ public class TenantCostBudgetLedger implements TenantBudgetInitializer {
     }
     public void capture(TenantCostBudgetDO config) {
         var now = time.now();
-        if (!Boolean.TRUE.equals(config.getCostLimitEnabled()) || !ready(config, now)) {
+        if (!effectiveEnabled(config) || !ready(config, now)) {
             return;
         }
         capture(config, now, stagedCosts(config.getTenantId(), now));

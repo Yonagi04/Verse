@@ -18,6 +18,9 @@ import com.yonagi.verse.modules.llm.api.LlmModelReadPort;
 import com.yonagi.verse.modules.budget.web.dto.CostReconciliationResolveReqDTO;
 import com.yonagi.verse.modules.budget.web.dto.CostReconciliationRespDTO;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import lombok.RequiredArgsConstructor;
 import org.redisson.api.RateIntervalUnit;
 import org.redisson.api.RateType;
@@ -120,6 +123,25 @@ public class CostReconciliationQueries {
             access.requireAdmin(userId, batch.getTenantId());
         } catch (ClientException denied) {
             throw new ClientException(CostReconciliationErrorCode.BATCH_UNAVAILABLE);
+        }
+        TenantSnapshot tenant = access.requireActiveTenant(batch.getTenantId());
+        if (tenant != null) {
+            TenantPlanEntitlement entitlement = tenant.entitlement();
+            if (!entitlement.reconciliationEnabled()) {
+                throw new ClientException("当前方案不支持自动成本对账，请升级至标准版或尊享版",
+                        TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+            }
+            var scan = scans.selectById(batch.getScanId());
+            if (scan == null || !"SEALED".equals(scan.getState())) {
+                throw CostReconciliationCorrectionService.unavailable();
+            }
+            if (scan.getCutoffAt() != null
+                    && scan.getCutoffAt().isBefore(time.local(time.now()).minusDays(entitlement.reconciliationRetentionDays()))) {
+                throw new ClientException("该对账批次已超出当前方案历史留存查看窗口（"
+                        + entitlement.reconciliationRetentionDays() + " 天），请升级方案",
+                        TenantPlanErrorCodeEnum.PLAN_USAGE_WINDOW_EXCEEDED);
+            }
+            return batch;
         }
         var scan = scans.selectById(batch.getScanId());
         if (scan == null || !"SEALED".equals(scan.getState())) {

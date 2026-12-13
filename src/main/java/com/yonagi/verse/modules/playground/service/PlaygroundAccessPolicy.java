@@ -28,6 +28,20 @@ public class PlaygroundAccessPolicy {
         if (!Integer.valueOf(1).equals(tenant.playgroundEnabled())) throw new ClientException(PlaygroundErrorCodeEnum.DISABLED);
         return tenant;
     }
+
+    /** 仅用于 PRESET 写事务首位锁租户行，避免与 fork 的工作区锁倒置。 */
+    public TenantAccessPort.TenantSnapshot lockEnabledForUpdate(UserContext actor, Long tenantId) {
+        if (actor == null || actor.getApiKeyId() != null || actor.getUserId() == null
+                || tenantId == null || !tenantId.equals(actor.getCurrentTenantId())) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH);
+        }
+        TenantAccessPort.TenantSnapshot locked = tenants.lockActiveTenantForUpdate(tenantId);
+        tenants.requireContext(actor, tenantId);
+        if (!Integer.valueOf(1).equals(locked.playgroundEnabled())) {
+            throw new ClientException(PlaygroundErrorCodeEnum.DISABLED);
+        }
+        return locked;
+    }
     public PlaygroundWorkspaceDO requireWorkspace(UserContext actor, Long tenantId, Long workspaceId) {
         PlaygroundWorkspaceDO workspace = findOwnedWorkspace(actor, tenantId, workspaceId);
         if (workspace == null) throw new ClientException(PlaygroundErrorCodeEnum.SESSION_NOT_FOUND);

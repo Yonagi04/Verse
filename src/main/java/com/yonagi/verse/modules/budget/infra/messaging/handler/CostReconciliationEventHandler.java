@@ -57,6 +57,10 @@ public class CostReconciliationEventHandler implements DomainEventHandler<CostRe
             automatic(event);
             return;
         }
+        if (event.getStagedEventId() != null) {
+            budgets.apply(event.getStagedEventId());
+            return;
+        }
         var adjustment = adjustments.selectById(event.getAdjustmentId());
         var row = adjustment == null ? null : cases.selectById(adjustment.getCaseId());
         if (row == null) {

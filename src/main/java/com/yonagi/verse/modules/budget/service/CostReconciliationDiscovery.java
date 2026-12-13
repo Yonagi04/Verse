@@ -17,8 +17,8 @@ import com.yonagi.verse.modules.budget.infra.mapper.CostReconciliationAttemptMap
 import com.yonagi.verse.modules.budget.infra.mapper.CostReconciliationBatchMapper;
 import com.yonagi.verse.modules.budget.infra.mapper.CostReconciliationCaseMapper;
 import com.yonagi.verse.modules.budget.infra.mapper.CostReconciliationScanMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -29,7 +29,6 @@ import java.util.Objects;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class CostReconciliationDiscovery {
     private static final String LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     private static final String CHARACTERS = LETTERS + "0123456789";
@@ -48,6 +47,79 @@ public class CostReconciliationDiscovery {
     private final ReconciliationEvidence evidence;
     private final ReliableDomainEventPublisher events;
     private final CostReconciliationTracking tracking;
+    private final TenantPlanBudgetPolicy planPolicy;
+
+    @Autowired
+    public CostReconciliationDiscovery(CostBudgetService budgets,
+                                       TenantCostBudgetLedger tenants,
+                                       LlmCostBudgetLedger models,
+                                       CostBudgetInvocationMapper invocations,
+                                       CostBudgetSettlementMapper settlements,
+                                       CostReconciliationAttemptMapper attempts,
+                                       CostReconciliationPageBarrier barrier,
+                                       CostReconciliationSignals signals,
+                                       CostReconciliationScanMapper scans,
+                                       CostReconciliationBatchMapper batches,
+                                       CostReconciliationCaseMapper cases,
+                                       ReconciliationEvidence evidence,
+                                       ReliableDomainEventPublisher events,
+                                       CostReconciliationTracking tracking,
+                                       TenantPlanBudgetPolicy planPolicy) {
+        this(budgets, tenants, models, invocations, settlements, attempts, barrier, signals, scans, batches,
+                cases, evidence, events, tracking, Objects.requireNonNull(planPolicy, "planPolicy"), true);
+    }
+
+    /** 兼容既有十四参单测构造器（生产环境由 Spring 调用 @Autowired 全参构造器强制注入）。 */
+    public CostReconciliationDiscovery(CostBudgetService budgets,
+                                       TenantCostBudgetLedger tenants,
+                                       LlmCostBudgetLedger models,
+                                       CostBudgetInvocationMapper invocations,
+                                       CostBudgetSettlementMapper settlements,
+                                       CostReconciliationAttemptMapper attempts,
+                                       CostReconciliationPageBarrier barrier,
+                                       CostReconciliationSignals signals,
+                                       CostReconciliationScanMapper scans,
+                                       CostReconciliationBatchMapper batches,
+                                       CostReconciliationCaseMapper cases,
+                                       ReconciliationEvidence evidence,
+                                       ReliableDomainEventPublisher events,
+                                       CostReconciliationTracking tracking) {
+        this(budgets, tenants, models, invocations, settlements, attempts, barrier, signals, scans, batches,
+                cases, evidence, events, tracking, null, false);
+    }
+
+    private CostReconciliationDiscovery(CostBudgetService budgets,
+                                        TenantCostBudgetLedger tenants,
+                                        LlmCostBudgetLedger models,
+                                        CostBudgetInvocationMapper invocations,
+                                        CostBudgetSettlementMapper settlements,
+                                        CostReconciliationAttemptMapper attempts,
+                                        CostReconciliationPageBarrier barrier,
+                                        CostReconciliationSignals signals,
+                                        CostReconciliationScanMapper scans,
+                                        CostReconciliationBatchMapper batches,
+                                        CostReconciliationCaseMapper cases,
+                                        ReconciliationEvidence evidence,
+                                        ReliableDomainEventPublisher events,
+                                        CostReconciliationTracking tracking,
+                                        TenantPlanBudgetPolicy planPolicy,
+                                        boolean ignored) {
+        this.budgets = budgets;
+        this.tenants = tenants;
+        this.models = models;
+        this.invocations = invocations;
+        this.settlements = settlements;
+        this.attempts = attempts;
+        this.barrier = barrier;
+        this.signals = signals;
+        this.scans = scans;
+        this.batches = batches;
+        this.cases = cases;
+        this.evidence = evidence;
+        this.events = events;
+        this.tracking = tracking;
+        this.planPolicy = planPolicy;
+    }
 
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class, timeout = 5)
     public boolean classify(CostReconciliationTaskEvent page, CostBudgetInvocationDO observed, boolean ownerActive) {
@@ -105,8 +177,22 @@ public class CostReconciliationDiscovery {
             invocations.updateById(invocation);
             return true;
         }
-        var existing = cases.lockRequest(invocation.getTenantId(), invocation.getRequestId());
         boolean unapplied = original != null && !Boolean.TRUE.equals(original.getBudgetApplied());
+        if (planPolicy != null && !planPolicy.isReconciliationEnabled(invocation.getTenantId())) {
+            // 免费版不创建对账批次/案例、不发通知；但仍通过内部 Outbox 重放 unapplied 暂存结算，避免 pendingConfirmed 堆积致 Key/模型预算 503。
+            invocation.setReconciliationDisposition("CLEAR");
+            invocation.setUpdateTime(now);
+            invocations.updateById(invocation);
+            if (unapplied) {
+                var replay = new CostReconciliationEvent();
+                replay.setEventId("cost-reconciliation-free-replay-" + original.getEventId());
+                replay.setKey(String.valueOf(invocation.getTenantId()));
+                replay.setStagedEventId(original.getEventId());
+                events.publish(replay, invocation.getTenantId());
+            }
+            return true;
+        }
+        var existing = cases.lockRequest(invocation.getTenantId(), invocation.getRequestId());
         boolean canCorrect = evidence.automatic(attempt).status() != CostStatus.UNCALCULABLE;
         String state = unapplied || canCorrect ? "AUTO" : attempt == null ? "REVIEW" : "PENDING";
         var row = existing == null ? createCase(page, invocation, original, attempt, state) : existing;
