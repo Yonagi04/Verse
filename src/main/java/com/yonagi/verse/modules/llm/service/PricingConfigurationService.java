@@ -31,8 +31,11 @@ import java.time.format.DateTimeParseException;
 import java.time.format.ResolverStyle;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
+import java.util.Set;
 
 import static com.yonagi.verse.common.cache.QueryCacheTtl.*;
 import static com.yonagi.verse.common.constant.RedisKeyConstant.*;
@@ -161,6 +164,47 @@ public class PricingConfigurationService implements PricingConfigurationPort {
             value.setRequestPriceFen(p.getPeakRequestPriceFen());
         }
         return value;
+    }
+
+    /**
+     * 判断请求中的分时段定价规则是否完全属于当前生效版本已有的存量规则（用于降级后的差量软超限校验）。
+     *
+     * <p>直接读取主库当前有效定价版本与时段行，不读取查询缓存；允许保留存量时段或移除部分时段，
+     * 新增、修改时段或切换计费模式均返回 {@code false}。</p>
+     */
+    public boolean preservesExistingPeakPeriods(Long tenantId, Long serviceId, PricingConfigReqDTO requested) {
+        if (requested == null || !Boolean.TRUE.equals(requested.getEnabled())) {
+            return true;
+        }
+        List<PricingConfigReqDTO.PeakPeriodReqDTO> rules = safeRules(requested);
+        if (rules.isEmpty()) {
+            return true;
+        }
+        LlmServicePricingDO current = active(tenantId, serviceId);
+        if (current == null || requested.getBillingMode() == null) {
+            return false;
+        }
+        String requestedMode = requested.getBillingMode().trim().toUpperCase(Locale.ROOT);
+        if (!requestedMode.equals(current.getBillingMode())) {
+            return false;
+        }
+        List<LlmPricingPeakPeriodDO> existingRows = peakMapper.selectList(
+                Wrappers.lambdaQuery(LlmPricingPeakPeriodDO.class)
+                        .eq(LlmPricingPeakPeriodDO::getPricingId, current.getPricingId()));
+        if (existingRows == null || existingRows.isEmpty()) {
+            return false;
+        }
+        Set<CanonicalPeakPeriod> existingSet = new HashSet<>();
+        for (LlmPricingPeakPeriodDO row : existingRows) {
+            existingSet.add(CanonicalPeakPeriod.fromEntity(row, current.getBillingMode()));
+        }
+        for (PricingConfigReqDTO.PeakPeriodReqDTO rule : rules) {
+            CanonicalPeakPeriod candidate = toCanonicalPeakPeriod(rule, requestedMode);
+            if (candidate == null || !existingSet.contains(candidate)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** 主库当前价格资格，不使用模型详情/定价查询缓存。零价格仍有效。 */
@@ -336,5 +380,80 @@ public class PricingConfigurationService implements PricingConfigurationPort {
 
     private String toTime(int minute) {
         return String.format("%02d:%02d", minute / 60, minute % 60);
+    }
+
+    private CanonicalPeakPeriod toCanonicalPeakPeriod(PricingConfigReqDTO.PeakPeriodReqDTO rule, String mode) {
+        if (rule == null || rule.getWeekdays() == null || rule.getWeekdays().isEmpty()) {
+            return null;
+        }
+        int mask = 0;
+        for (Integer day : rule.getWeekdays()) {
+            if (day == null || day < 1 || day > 7) {
+                return null;
+            }
+            mask |= 1 << (day - 1);
+        }
+        int start;
+        int end;
+        try {
+            start = toMinute(rule.getStartTime());
+            end = toMinute(rule.getEndTime());
+        } catch (ClientException ignored) {
+            return null;
+        }
+        if (start >= end) {
+            return null;
+        }
+        if (BillingMode.TOKEN.name().equals(mode)) {
+            if (rule.getTokenPrices() == null || rule.getRequestPriceFen() != null) {
+                return null;
+            }
+            return new CanonicalPeakPeriod(
+                    mask, start, end,
+                    normalizeDecimal(rule.getTokenPrices().getCacheMissInputPriceFen()),
+                    normalizeDecimal(rule.getTokenPrices().getCacheHitInputPriceFen()),
+                    normalizeDecimal(rule.getTokenPrices().getOutputPriceFen()),
+                    null);
+        }
+        if (rule.getTokenPrices() != null) {
+            return null;
+        }
+        return new CanonicalPeakPeriod(mask, start, end, null, null, null, normalizeDecimal(rule.getRequestPriceFen()));
+    }
+
+    private static BigDecimal normalizeDecimal(BigDecimal value) {
+        if (value == null) {
+            return null;
+        }
+        return value.compareTo(BigDecimal.ZERO) == 0 ? BigDecimal.ZERO : value.stripTrailingZeros();
+    }
+
+    private record CanonicalPeakPeriod(
+            int weekdayMask,
+            int startMinute,
+            int endMinute,
+            BigDecimal cacheMissInputPriceFen,
+            BigDecimal cacheHitInputPriceFen,
+            BigDecimal outputPriceFen,
+            BigDecimal requestPriceFen) {
+
+        private static CanonicalPeakPeriod fromEntity(LlmPricingPeakPeriodDO row, String mode) {
+            if (BillingMode.TOKEN.name().equals(mode)) {
+                return new CanonicalPeakPeriod(
+                        Objects.requireNonNullElse(row.getWeekdayMask(), 0),
+                        Objects.requireNonNullElse(row.getStartMinute(), 0),
+                        Objects.requireNonNullElse(row.getEndMinute(), 0),
+                        normalizeDecimal(row.getPeakCacheMissInputPriceFen()),
+                        normalizeDecimal(row.getPeakCacheHitInputPriceFen()),
+                        normalizeDecimal(row.getPeakOutputPriceFen()),
+                        null);
+            }
+            return new CanonicalPeakPeriod(
+                    Objects.requireNonNullElse(row.getWeekdayMask(), 0),
+                    Objects.requireNonNullElse(row.getStartMinute(), 0),
+                    Objects.requireNonNullElse(row.getEndMinute(), 0),
+                    null, null, null,
+                    normalizeDecimal(row.getPeakRequestPriceFen()));
+        }
     }
 }

@@ -63,12 +63,14 @@ public class OpenAiJsonOperationAdapter implements ProviderAdapter, AdapterRegis
                         EmbeddingPayload.validate(input), input.getInteger("dimensions"));
             }
             if (operation != ModelOperation.IMAGE_GENERATION) return request.retrieve().body(String.class);
+            int effectiveImageLimit = context.getMaxImageJsonBytes() != null && context.getMaxImageJsonBytes() > 0
+                    ? Math.min(maxImageJsonBytes, context.getMaxImageJsonBytes()) : maxImageJsonBytes;
             return request.exchange((outbound, response) -> {
                 if (!response.getStatusCode().is2xxSuccessful()) {
                     byte[] limited = response.getBody().readNBytes(1024);
                     throw UpstreamErrors.from(response.getStatusCode().value(), new String(limited, StandardCharsets.UTF_8));
                 }
-                return UpstreamResponseBody.readJson(response.getBody(), maxImageJsonBytes);
+                return UpstreamResponseBody.readJson(response.getBody(), effectiveImageLimit);
             });
         } catch (RestClientResponseException e) {
             throw UpstreamErrors.from(e.getStatusCode().value(), e.getResponseBodyAsString());

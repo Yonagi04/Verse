@@ -99,6 +99,8 @@ public class ApiKeyBudgetStoreAdapter implements ApiKeyBudgetStorePort, ApiKeyLo
                 .setApiKeyHash(key.getApiKey())
                 .setStatus(key.getStatus())
                 .setExpiresAt(key.getExpiresAt())
+                .setRateLimitRpm(key.getRateLimitRpm())
+                .setRateLimitTpm(key.getRateLimitTpm())
                 .setCostLimitEnabled(key.getCostLimitEnabled())
                 .setCostLimitDailyFen(key.getCostLimitDailyFen())
                 .setCostLimitWeeklyFen(key.getCostLimitWeeklyFen())

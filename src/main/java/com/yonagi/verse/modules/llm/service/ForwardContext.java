@@ -49,4 +49,13 @@ public class ForwardContext {
 
     /** 已验证的供应商设置 JSON。 */
     private String providerSettings;
+
+    /** 当前租户方案允许的媒体上传字节上限（可空，非空时与平台全局上限取小值）。 */
+    private Integer maxUploadBytes;
+
+    /** 当前租户方案允许的媒体输出字节上限（可空，非空时与平台全局上限取小值）。 */
+    private Integer maxOutputBytes;
+
+    /** 当前租户方案允许的图片 JSON 响应字节上限（可空，非空时与平台全局上限取小值）。 */
+    private Integer maxImageJsonBytes;
 }

@@ -53,6 +53,7 @@ public class LlmMediaForwardOrchestrator {
         TenantSnapshot tenant = guard.requireTenant(ctx);
         LlmServiceDO service = modelResolver.resolve(tenant.tenantId(), modelAlias);
         UpstreamProtocol protocol = modelResolver.protocolFor(service, operation);
+        guard.requirePlanAllows(tenant, operation, protocol);
         RateLimitContext rateCtx = guard.buildRateContext(ctx, tenant, service);
         costBudgetService.check(ctx, service.getServiceId());
         rateLimiter.check(rateCtx);
@@ -61,7 +62,7 @@ public class LlmMediaForwardOrchestrator {
             throw new UpstreamFailureException(LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN.message(),
                     LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN, true, UpstreamExecutionOutcome.NOT_SENT);
         }
-        ForwardContext context = guard.buildForwardContext(service, null, operation, protocol);
+        ForwardContext context = guard.buildForwardContext(tenant, service, null, operation, protocol);
         if (!(providerAdapter instanceof MediaOperationAdapter mediaAdapter)) {
             throw new ClientException(LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED);
         }

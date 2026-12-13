@@ -10,7 +10,9 @@ import com.yonagi.verse.modules.llm.api.InvocationBudgetPort;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.ModelResolver;
+import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.FallbackExecutor;
+import com.yonagi.verse.modules.llm.domain.LlmPlanPolicy;
 import com.yonagi.verse.modules.llm.domain.RateLimitContext;
 import com.yonagi.verse.modules.llm.domain.RateLimiter;
 import com.yonagi.verse.modules.llm.infra.config.LlmUpstreamProperties;
@@ -76,7 +78,7 @@ public class LlmBlockingExecutionPipeline {
         RateLimitContext actualCtx = primaryCtx;
         String response;
         try {
-            response = forwardWithResilience(primary, primaryCtx, body, operation, ctx, requestId);
+            response = forwardWithResilience(tenant, primary, primaryCtx, body, operation, ctx, requestId);
         } catch (UpstreamFailureException e) {
             if (!UpstreamRetryPolicy.canRetry(operation, e)
                     || costBudgetService.blocksAmbiguousRetry(e.getExecutionOutcome())) {
@@ -85,8 +87,8 @@ public class LlmBlockingExecutionPipeline {
                         LlmAuditEvent.STATUS_FAIL, e.getErrorCode(), operation);
                 throw e;
             }
-            // 主模型可重试失败/熔断打开 → 降级到备用模型
-            LlmServiceDO fallbackService = resolveValidFallback(primary, tenantId, operation);
+            // 主模型可重试失败/熔断打开 → 仅当当前方案支持 Fallback 时才降级到备用模型
+            LlmServiceDO fallbackService = resolveValidFallback(tenant, primary, tenantId, operation);
             if (fallbackService == null) {
                 usageAuditPublisher.publishFailureUsage(ctx, tenant, primary, requestId, start, operation, e);
                 usageAuditPublisher.publishAudit(ctx, tenant, primary, body, null, requestId, start,
@@ -99,7 +101,7 @@ public class LlmBlockingExecutionPipeline {
             actualCtx = guard.buildRateContext(ctx, tenant, fallbackService);
             try {
                 // 备用模型走完整韧性流程（限流 + 熔断 + 转发）
-                response = forwardWithResilience(fallbackService, actualCtx, body, operation, ctx, requestId);
+                response = forwardWithResilience(tenant, fallbackService, actualCtx, body, operation, ctx, requestId);
             } catch (UpstreamFailureException e2) {
                 log.warn("[llm-forward] 备用模型转发失败: fallback={}, reason={}",
                         fallbackService.getServiceId(), e2.getMessage());
@@ -144,6 +146,12 @@ public class LlmBlockingExecutionPipeline {
     public String forwardWithResilience(LlmServiceDO service, RateLimitContext rateCtx,
                                         String body, ModelOperation operation,
                                         UserContext ctx, String requestId) {
+        return forwardWithResilience(null, service, rateCtx, body, operation, ctx, requestId);
+    }
+
+    private String forwardWithResilience(TenantSnapshot tenant, LlmServiceDO service, RateLimitContext rateCtx,
+                                         String body, ModelOperation operation,
+                                         UserContext ctx, String requestId) {
         costBudgetService.check(ctx, service.getServiceId());
         // 降级到备用服务时也按实际服务的 API 限额校验，不沿用主服务限额。
         String effectiveBody = guard.apiOutputBody(service, body, operation);
@@ -155,8 +163,10 @@ public class LlmBlockingExecutionPipeline {
                     LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN, true, UpstreamExecutionOutcome.NOT_SENT);
         }
 
-        ForwardContext forwardContext = guard.buildForwardContext(
-                service, effectiveBody, operation, modelResolver.protocolFor(service, operation));
+        UpstreamProtocol protocol = modelResolver.protocolFor(service, operation);
+        ForwardContext forwardContext = tenant == null
+                ? guard.buildForwardContext(service, effectiveBody, operation, protocol)
+                : guard.buildForwardContext(tenant, service, effectiveBody, operation, protocol);
 
         int maxAttempts = Math.max(1, upstreamProperties.getMaxRetries() + 1);
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -203,7 +213,11 @@ public class LlmBlockingExecutionPipeline {
                 LlmForwardErrorCodeEnum.FORWARD_FAILED, true);
     }
 
-    private LlmServiceDO resolveValidFallback(LlmServiceDO primary, Long tenantId, ModelOperation operation) {
+    private LlmServiceDO resolveValidFallback(TenantSnapshot tenant, LlmServiceDO primary,
+                                              Long tenantId, ModelOperation operation) {
+        if (!tenant.entitlement().fallbackEnabled()) {
+            return null;
+        }
         LlmServiceDO fallbackService = fallbackExecutor.resolveFallback(primary);
         if (fallbackService == null) {
             return null;
@@ -215,6 +229,11 @@ public class LlmBlockingExecutionPipeline {
                 return null;
             }
             modelResolver.requireBinding(fallbackService, operation);
+            UpstreamProtocol fallbackProtocol = modelResolver.protocolFor(fallbackService, operation);
+            if (!LlmPlanPolicy.isOperationAllowed(tenant.entitlement(), operation)
+                    || !LlmPlanPolicy.isProtocolAllowed(tenant.entitlement(), fallbackProtocol)) {
+                return null;
+            }
             return fallbackService;
         } catch (ClientException unsupported) {
             return null;

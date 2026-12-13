@@ -10,6 +10,7 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -61,7 +62,12 @@ public class OpenAiMediaAdapter implements ProviderAdapter, MediaOperationAdapte
     private AdapterExchange.Result transcribe(ForwardContext context, AdapterExchange.Request request) {
         if (!(request instanceof AdapterExchange.MultipartRequest multipart)) throw unsupported();
         byte[] file = multipart.file();
-        if (file.length == 0 || file.length > maxUploadBytes) {
+        int effectiveUploadMax = effectiveLimit(maxUploadBytes, context.getMaxUploadBytes());
+        if (file.length == 0 || file.length > effectiveUploadMax) {
+            if (context.getMaxUploadBytes() != null && file.length > context.getMaxUploadBytes() && file.length <= maxUploadBytes) {
+                throw new ClientException("音频上传大小超出当前方案上限（" + (context.getMaxUploadBytes() / (1024 * 1024)) + " MB），请升级方案",
+                        TenantPlanErrorCodeEnum.PLAN_MULTIMODAL_PAYLOAD_EXCEEDED);
+            }
             throw new ClientException(LlmForwardErrorCodeEnum.REQUEST_TOO_LARGE);
         }
         String mime = multipart.fileType().toString();
@@ -83,7 +89,7 @@ public class OpenAiMediaAdapter implements ProviderAdapter, MediaOperationAdapte
         multipart.fields().forEach(parts::add);
         RestClient.RequestBodySpec outbound = client.post().uri(url(context)).contentType(MediaType.MULTIPART_FORM_DATA);
         outbound = authenticate(outbound, context);
-        byte[] bytes = read(outbound.body(parts));
+        byte[] bytes = read(outbound.body(parts), effectiveLimit(maxOutputBytes, context.getMaxOutputBytes()));
         MediaType resultType = switch (format) {
             case "json", "verbose_json" -> MediaType.APPLICATION_JSON;
             case "vtt" -> MediaType.parseMediaType("text/vtt");
@@ -127,7 +133,7 @@ public class OpenAiMediaAdapter implements ProviderAdapter, MediaOperationAdapte
         };
         body.put("model", model(context));
         byte[] bytes = read(authenticate(client.post().uri(url(context)).contentType(MediaType.APPLICATION_JSON), context)
-                .body(JSON.toJSONString(body)));
+                .body(JSON.toJSONString(body)), effectiveLimit(maxOutputBytes, context.getMaxOutputBytes()));
         return new AdapterExchange.BinaryResult(bytes, type, AdapterExchange.UsageEvidence.unknown(),
                 200, Map.of("format", format, "bytes", String.valueOf(bytes.length)));
     }
@@ -158,7 +164,7 @@ public class OpenAiMediaAdapter implements ProviderAdapter, MediaOperationAdapte
                 + "?api-version=" + settings.getString("apiVersion");
     }
 
-    private byte[] read(RestClient.RequestHeadersSpec<?> request) {
+    private byte[] read(RestClient.RequestHeadersSpec<?> request, int outputLimit) {
         try {
             return request.exchange((outbound, response) -> {
                 HttpStatusCode status = response.getStatusCode();
@@ -166,11 +172,18 @@ public class OpenAiMediaAdapter implements ProviderAdapter, MediaOperationAdapte
                     byte[] limited = response.getBody().readNBytes(1024);
                     throw UpstreamErrors.from(status.value(), new String(limited, java.nio.charset.StandardCharsets.UTF_8));
                 }
-                return UpstreamResponseBody.read(response.getBody(), maxOutputBytes);
+                return UpstreamResponseBody.read(response.getBody(), outputLimit);
             });
         } catch (ResourceAccessException e) {
             throw UpstreamErrors.transport(e);
         }
+    }
+
+    private int effectiveLimit(int globalLimit, Integer planLimit) {
+        if (planLimit == null || planLimit <= 0) {
+            return globalLimit;
+        }
+        return Math.min(globalLimit, planLimit);
     }
 
     private ClientException unsupported() {

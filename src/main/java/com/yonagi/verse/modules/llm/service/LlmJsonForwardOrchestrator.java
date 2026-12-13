@@ -30,6 +30,7 @@ public class LlmJsonForwardOrchestrator {
         String model = guard.requireModelAlias(body);
         LlmServiceDO service = modelResolver.resolve(tenant.tenantId(), model);
         modelResolver.requireBinding(service, operation);
+        guard.requirePlanAllows(tenant, operation, modelResolver.protocolFor(service, operation));
         guard.apiOutputBody(service, body, operation);
         costBudgetService.check(ctx, service.getServiceId());
     }
@@ -41,6 +42,7 @@ public class LlmJsonForwardOrchestrator {
 
         LlmServiceDO primary = modelResolver.resolve(tenant.tenantId(), model);
         modelResolver.requireBinding(primary, operation);
+        guard.requirePlanAllows(tenant, operation, modelResolver.protocolFor(primary, operation));
         guard.apiOutputBody(primary, body, operation);
         RateLimitContext primaryCtx = guard.buildRateContext(ctx, tenant, primary);
 

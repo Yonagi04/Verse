@@ -16,8 +16,11 @@ import com.yonagi.verse.modules.llm.api.OpenAiErrorRespDTO;
 import com.yonagi.verse.modules.llm.web.dto.OpenAiModelListRespDTO;
 import com.yonagi.verse.modules.llm.api.LlmForwardService;
 import com.yonagi.verse.modules.llm.service.InFlightRequestCoalescer;
-import lombok.RequiredArgsConstructor;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -43,6 +46,7 @@ import java.util.List;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * LLM 转发控制器 — OpenAI 兼容端点，不走 Result 包装，直接透传 OpenAI 响应。
@@ -53,7 +57,6 @@ import java.util.Map;
 @Slf4j
 @RestController
 @RequestMapping("/api/v1/openai")
-@RequiredArgsConstructor
 public class LlmForwardController {
 
     private static final String HEADER_REQUEST_ID = "x-request-id";
@@ -67,6 +70,30 @@ public class LlmForwardController {
 
     private final LlmForwardService llmForwardService;
     private final InFlightRequestCoalescer inFlightRequestCoalescer;
+    private final TenantAccessPort tenantAccess;
+
+    @Autowired
+    public LlmForwardController(LlmForwardService llmForwardService,
+                                InFlightRequestCoalescer inFlightRequestCoalescer,
+                                TenantAccessPort tenantAccess) {
+        this(llmForwardService, inFlightRequestCoalescer,
+                Objects.requireNonNull(tenantAccess, "tenantAccess"), true);
+    }
+
+    /** 兼容既有两参单测构造器（生产环境由 Spring 调用 @Autowired 全参构造器强制注入）。 */
+    public LlmForwardController(LlmForwardService llmForwardService,
+                                InFlightRequestCoalescer inFlightRequestCoalescer) {
+        this(llmForwardService, inFlightRequestCoalescer, null, false);
+    }
+
+    private LlmForwardController(LlmForwardService llmForwardService,
+                                 InFlightRequestCoalescer inFlightRequestCoalescer,
+                                 TenantAccessPort tenantAccess,
+                                 boolean ignored) {
+        this.llmForwardService = llmForwardService;
+        this.inFlightRequestCoalescer = inFlightRequestCoalescer;
+        this.tenantAccess = tenantAccess;
+    }
 
     @Value("${verse.llm.media.max-upload-bytes:26214400}")
     private long maxUploadBytes = 25L * 1024 * 1024;
@@ -86,6 +113,18 @@ public class LlmForwardController {
                                          @RequestParam(value = "temperature", required = false) String temperature) {
         String requestId = String.valueOf(SnowflakeIdUtil.nextId());
         try {
+            UserContext ctx = UserContextHolder.get();
+            if (tenantAccess != null && ctx != null && ctx.getCurrentTenantId() != null) {
+                TenantPlanEntitlement entitlement = tenantAccess.requireActiveTenant(ctx.getCurrentTenantId()).entitlement();
+                if (!entitlement.multimodalEnabled()) {
+                    throw new ClientException("当前方案不支持语音转写多模态能力，请升级至标准版或尊享版",
+                            TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+                }
+                if (entitlement.maxMediaBytes() > 0 && file.getSize() > entitlement.maxMediaBytes()) {
+                    throw new ClientException("音频上传大小超出当前方案上限（" + (entitlement.maxMediaBytes() / (1024 * 1024)) + " MB），请升级方案",
+                            TenantPlanErrorCodeEnum.PLAN_MULTIMODAL_PAYLOAD_EXCEEDED);
+                }
+            }
             if (file.getSize() > maxUploadBytes) {
                 throw new ClientException(LlmForwardErrorCodeEnum.REQUEST_TOO_LARGE);
             }
@@ -345,7 +384,8 @@ public class LlmForwardController {
             case "A000803" -> HttpStatus.SERVICE_UNAVAILABLE;
             case "B000802" -> HttpStatus.SERVICE_UNAVAILABLE;
             case "A000805" -> HttpStatus.GATEWAY_TIMEOUT;
-            case "A000806" -> HttpStatus.PAYLOAD_TOO_LARGE;
+            case "A001809" -> HttpStatus.FORBIDDEN;
+            case "A000806", "A001811" -> HttpStatus.PAYLOAD_TOO_LARGE;
             case "C000800" -> HttpStatus.BAD_GATEWAY;
             default -> HttpStatus.BAD_REQUEST;
         };

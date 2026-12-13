@@ -5,8 +5,15 @@ import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
 import com.yonagi.verse.modules.tenant.api.TenantActivityPort;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.tenant.api.TenantQueryAccess;
+import com.yonagi.verse.modules.llm.api.ModelOperation;
+import com.yonagi.verse.modules.llm.api.PricingConfigReqDTO;
+import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import com.yonagi.verse.modules.llm.domain.LlmPlanPolicy;
 
 import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.util.StrUtil;
@@ -198,13 +205,23 @@ public class LlmManageService {
                                                LlmServiceAddReqDTO requestParam,
                                                List<CapabilityBindingReqDTO> bindings,
                                                String credentialModeName) {
-        validateTenantAndMembership(userId, tenantId);
+        // 全局锁序：首位加租户排他锁，早于 costConfiguration.requireAdmin（内部加 FOR SHARE），杜绝 S->X 锁升级死锁。
+        TenantSnapshot tenant = tenantAccess.lockActiveTenantForUpdate(tenantId);
+        tenantAccess.requireMembership(userId, tenantId);
         if (costConfiguration != null) {
             costConfiguration.requireAdmin(tenantId, userId);
         }
         if (userDirectory.lockActiveUserForShare(userId).isEmpty()) {
             throw new ClientException(UserErrorCodeEnum.USER_ACCOUNT_CLOSED);
         }
+        TenantPlanEntitlement entitlement = tenant.entitlement();
+        long currentServices = llmServiceMapper.selectCount(Wrappers.lambdaQuery(LlmServiceDO.class)
+                .eq(LlmServiceDO::getTenantId, tenantId)
+                .eq(LlmServiceDO::getDelFlag, 0));
+        if (currentServices >= entitlement.maxLlmServices()) {
+            throw new ClientException(TenantPlanErrorCodeEnum.PLAN_LLM_SERVICE_LIMIT_EXCEEDED);
+        }
+        validateAddPlanEntitlements(entitlement, requestParam, bindings);
         if (hasActiveNameConflict(tenantId, normalizedName, null)) {
             throw new ClientException(LlmManageErrorCodeEnum.LLM_NAME_DUPLICATED);
         }
@@ -366,7 +383,8 @@ public class LlmManageService {
                                                   Long serviceId,
                                                   LlmServiceUpdateReqDTO requestParam,
                                                   String requestedName) {
-        validateTenantAndMembership(userId, tenantId);
+        TenantSnapshot tenant = tenantAccess.lockActiveTenantForShare(tenantId);
+        tenantAccess.requireMembership(userId, tenantId);
         if (costConfiguration != null) {
             costConfiguration.requireAdmin(tenantId, userId);
             costConfiguration.lockService(tenantId, serviceId);
@@ -381,6 +399,12 @@ public class LlmManageService {
         } else if (llmServiceDO.getStatus() == 0) {
             throw new ClientException(LlmManageErrorCodeEnum.LLM_CAN_NOT_UPDATE);
         }
+        List<CapabilityBindingReqDTO> oldBindings = getCapabilities(serviceId);
+        List<CapabilityBindingReqDTO> bindings = requestParam.getCapabilities() == null
+                ? oldBindings : CapabilityConfiguration.normalize(requestParam.getCapabilities());
+        Long fallbackId = requestParam.getFallbackServiceId() == null ? llmServiceDO.getFallbackServiceId()
+                : requestParam.getFallbackServiceId() > 0 ? requestParam.getFallbackServiceId() : null;
+        validateUpdatePlanDelta(tenant.entitlement(), llmServiceDO, oldBindings, bindings, fallbackId, requestParam);
         if (costConfiguration != null
                 && (requestParam.getPricing() != null
                 || requestParam.getCostLimit() != null
@@ -388,10 +412,6 @@ public class LlmManageService {
             costConfiguration.mergeForEdit(userId, tenantId, serviceId,
                     requestParam.getCostLimit(), requestParam.getCostWarning(), requestParam.getPricing());
         }
-        List<CapabilityBindingReqDTO> bindings = requestParam.getCapabilities() == null
-                ? getCapabilities(serviceId) : CapabilityConfiguration.normalize(requestParam.getCapabilities());
-        Long fallbackId = requestParam.getFallbackServiceId() == null ? llmServiceDO.getFallbackServiceId()
-                : requestParam.getFallbackServiceId() > 0 ? requestParam.getFallbackServiceId() : null;
         if (fallbackId != null) {
             validateFallback(tenantId, serviceId, fallbackId, bindings);
         }
@@ -936,6 +956,113 @@ public class LlmManageService {
         if (request.getProviderSettings() != null) fields.add("providerSettings");
         if (request.getCapabilities() != null) fields.add("capabilities");
         return fields;
+    }
+
+    private void validateAddPlanEntitlements(TenantPlanEntitlement entitlement,
+                                             LlmServiceAddReqDTO requestParam,
+                                             List<CapabilityBindingReqDTO> bindings) {
+        for (CapabilityBindingReqDTO binding : bindings) {
+            if (Boolean.FALSE.equals(binding.getEnabled())) {
+                continue;
+            }
+            ModelOperation operation = parseOperation(binding.getOperation());
+            UpstreamProtocol protocol = parseProtocol(binding.getUpstreamProtocol());
+            LlmPlanPolicy.requireAllowed(entitlement, operation, protocol);
+        }
+        validateModelRateLimitDelta(entitlement, requestParam.getRpm(), requestParam.getTpm(), null, null);
+        validatePeakPricing(entitlement, requestParam.getPricing());
+    }
+
+    /** 差量软超限校验：允许保留降级前已存能力/协议/Fallback/限流以完成无关编辑，仅拒绝新增或调高受限项。 */
+    private void validateUpdatePlanDelta(TenantPlanEntitlement entitlement,
+                                         LlmServiceDO old,
+                                         List<CapabilityBindingReqDTO> oldBindings,
+                                         List<CapabilityBindingReqDTO> newBindings,
+                                         Long nextFallbackId,
+                                         LlmServiceUpdateReqDTO requestParam) {
+        if (requestParam.getCapabilities() != null) {
+            java.util.Set<String> oldEnabledKeys = new java.util.HashSet<>();
+            for (CapabilityBindingReqDTO binding : oldBindings) {
+                if (!Boolean.FALSE.equals(binding.getEnabled())) {
+                    oldEnabledKeys.add(bindingKey(binding));
+                }
+            }
+            for (CapabilityBindingReqDTO binding : newBindings) {
+                if (Boolean.FALSE.equals(binding.getEnabled()) || oldEnabledKeys.contains(bindingKey(binding))) {
+                    continue;
+                }
+                LlmPlanPolicy.requireAllowed(entitlement,
+                        parseOperation(binding.getOperation()), parseProtocol(binding.getUpstreamProtocol()));
+            }
+        }
+        if (nextFallbackId != null
+                && !Objects.equals(nextFallbackId, old.getFallbackServiceId())
+                && !entitlement.fallbackEnabled()) {
+            throw new ClientException("当前方案不支持配置备用模型降级（Fallback），请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+        Integer requestedRpm = requestParam.getRpm() == null ? old.getRateLimitRpm()
+                : (requestParam.getRpm() > 0 ? requestParam.getRpm() : null);
+        Integer requestedTpm = requestParam.getTpm() == null ? old.getRateLimitTpm()
+                : (requestParam.getTpm() > 0 ? requestParam.getTpm() : null);
+        validateModelRateLimitDelta(entitlement, requestedRpm, requestedTpm,
+                old.getRateLimitRpm(), old.getRateLimitTpm());
+        validatePeakPricingDelta(entitlement, old.getTenantId(), old.getServiceId(), requestParam.getPricing());
+    }
+
+    private void validateModelRateLimitDelta(TenantPlanEntitlement entitlement,
+                                             Integer rpm, Integer tpm,
+                                             Integer oldRpm, Integer oldTpm) {
+        boolean rpmChanged = !Objects.equals(oldRpm, rpm);
+        boolean tpmChanged = !Objects.equals(oldTpm, tpm);
+        if ((rpm != null && rpm > 0 && rpmChanged || tpm != null && tpm > 0 && tpmChanged)
+                && !entitlement.modelRateLimitEnabled()) {
+            throw new ClientException("当前方案不支持配置模型级独立限流，请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+        if (rpm != null && rpm > entitlement.maxRpm() && rpmChanged) {
+            throw new ClientException("模型 RPM 限流不能超过当前方案上限（" + entitlement.maxRpm() + "）",
+                    TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP);
+        }
+        if (tpm != null && tpm > entitlement.maxTpm() && tpmChanged) {
+            throw new ClientException("模型 TPM 限流不能超过当前方案上限（" + entitlement.maxTpm() + "）",
+                    TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP);
+        }
+    }
+
+    private void validatePeakPricing(TenantPlanEntitlement entitlement, PricingConfigReqDTO pricing) {
+        if (pricing != null && Boolean.TRUE.equals(pricing.getEnabled())
+                && pricing.getPeakPeriods() != null && !pricing.getPeakPeriods().isEmpty()
+                && !entitlement.peakPricingEnabled()) {
+            throw new ClientException("当前方案不支持高峰/低谷分时段定价，请升级至尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+    }
+
+    private void validatePeakPricingDelta(TenantPlanEntitlement entitlement, Long tenantId,
+                                          Long serviceId, PricingConfigReqDTO pricing) {
+        if (pricing == null || !Boolean.TRUE.equals(pricing.getEnabled())
+                || pricing.getPeakPeriods() == null || pricing.getPeakPeriods().isEmpty()
+                || entitlement.peakPricingEnabled()) {
+            return;
+        }
+        if (!pricingConfigurationService.preservesExistingPeakPeriods(tenantId, serviceId, pricing)) {
+            throw new ClientException("当前方案不支持高峰/低谷分时段定价，请升级至尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+    }
+
+    private String bindingKey(CapabilityBindingReqDTO binding) {
+        return String.valueOf(binding.getOperation()).toUpperCase(Locale.ROOT)
+                + ":" + String.valueOf(binding.getUpstreamProtocol()).toUpperCase(Locale.ROOT);
+    }
+
+    private ModelOperation parseOperation(String value) {
+        return value == null ? null : ModelOperation.valueOf(value.trim().toUpperCase(Locale.ROOT));
+    }
+
+    private UpstreamProtocol parseProtocol(String value) {
+        return value == null ? null : UpstreamProtocol.valueOf(value.trim().toUpperCase(Locale.ROOT));
     }
 
     private void record(Long tenantId, TenantActivityDraft draft) {
