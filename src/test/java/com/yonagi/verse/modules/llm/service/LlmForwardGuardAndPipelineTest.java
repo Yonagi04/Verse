@@ -92,7 +92,8 @@ class LlmForwardGuardAndPipelineTest {
         when(providerAdapter.forward(any())).thenReturn("{\"choices\":[{\"message\":{\"content\":\"fb\"}}]}");
 
         UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(2L).setApiKeyId(3L);
-        TenantSnapshot tenant = new TenantSnapshot(2L, "team", "TEAM", 1L, 1, null, null, 0, 1, 0);
+        TenantSnapshot tenant = new TenantSnapshot(2L, "team", "TEAM",
+                com.yonagi.verse.modules.tenant.api.TenantPlanTier.STANDARD, 0L, 1L, 1, null, null, 0, 1, 0);
         RateLimitContext primaryCtx = guard.buildRateContext(ctx, tenant, primary);
 
         LlmBlockingExecutionPipeline.BlockingExecutionResult result = pipeline.executeWithFallback(

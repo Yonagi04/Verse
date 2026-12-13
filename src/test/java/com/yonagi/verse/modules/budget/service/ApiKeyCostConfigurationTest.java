@@ -58,7 +58,11 @@ class ApiKeyCostConfigurationTest {
                 mock(PlatformTransactionManager.class), mock(LlmCostBudgetLedger.class), com.yonagi.verse.support.BudgetTestSupport.disabledTenantLedger(), org.mockito.Mockito.mock(com.yonagi.verse.modules.identity.api.UserDirectoryPort.class));
         ReflectionTestUtils.setField(budget, "costingEnabled", true);
         when(invocations.unfinished(anyLong(), anyLong(), any())).thenReturn(List.of());
-        when(tenants.selectOne(any())).thenReturn(new TenantDO());
+        TenantDO tenantDO = new TenantDO();
+        tenantDO.setTenantId(2L);
+        tenantDO.setPlanTier("STANDARD");
+        when(tenants.selectOne(any())).thenReturn(tenantDO);
+        when(tenants.selectActiveTenantForUpdate(2L)).thenReturn(tenantDO);
         var members = mock(UserTenantService.class);
         when(members.isUserJoinedTenant(1L, 2L)).thenReturn(true);
         when(keys.insert(any(ApiKeyDO.class))).thenReturn(1);

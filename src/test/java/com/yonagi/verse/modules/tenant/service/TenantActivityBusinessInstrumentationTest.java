@@ -80,6 +80,7 @@ class TenantActivityBusinessInstrumentationTest {
         when(invites.validateAndGetInviteCode("invite-code")).thenReturn(invite);
         when(memberships.isUserJoinedTenant(30L, 20L)).thenReturn(false);
         when(tenants.selectOne(any())).thenReturn(tenant);
+        when(tenants.selectActiveTenantForUpdate(20L)).thenReturn(tenant);
         when(memberships.createUserTenant(30L, 20L, "MEMBER")).thenReturn(true);
         when(users.selectOne(any())).thenReturn(member);
 
@@ -128,7 +129,9 @@ class TenantActivityBusinessInstrumentationTest {
         when(requests.update(any())).thenReturn(1);
         when(memberships.createUserTenant(30L, 20L, "MEMBER")).thenReturn(true);
         when(users.selectOne(any())).thenReturn(user(30L, "applicant", "申请人"));
-        TenantApprovalService service = new TenantApprovalService(mock(TenantAccessPolicy.class),
+        TenantAccessPolicy tenantAccess = mock(TenantAccessPolicy.class);
+        when(tenantAccess.lockActiveTenantForUpdateEntity(20L)).thenReturn(tenant);
+        TenantApprovalService service = new TenantApprovalService(tenantAccess,
                 requests,
                 validation,
                 memberships,
@@ -173,11 +176,13 @@ class TenantActivityBusinessInstrumentationTest {
             return 1;
         });
         when(mapper.update(any())).thenReturn(1);
+        TenantValidationHelper validation = mock(TenantValidationHelper.class);
+        when(validation.validateTenantTeamActive(eq(20L), any())).thenReturn(teamTenant());
         TenantInviteService service = new TenantInviteService(mock(TenantAccessPolicy.class),
                 mock(TenantInviteAccessPolicy.class),
                 mapper,
                 mock(TenantMapper.class),
-                mock(TenantValidationHelper.class),
+                validation,
                 memberships,
                 redis,
                 bloom,

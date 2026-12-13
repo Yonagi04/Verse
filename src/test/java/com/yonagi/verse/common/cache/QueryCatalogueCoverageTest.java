@@ -126,6 +126,8 @@ class QueryCatalogueCoverageTest {
                     "/api/v1/notifications/{notificationId}",
                     // 邀请自然过期需要实时筛选；只查当前页，不缓存整个租户候选集合。
                     "/api/v1/tenants/{tenantId}/invites",
+                    // 租户套餐、跨模块实时配额及软锁定状态按当前权益实时聚合，不走查询缓存。
+                    "/api/v1/tenants/{tenantId}/plan",
                     // 实时成本快照参与熔断判断，不允许通过查询缓存返回旧状态。
                     "/api/v1/api-keys/{tenantId}/{apiKeyId}/cost-status",
                     "/api/v1/llm-services/{serviceId}/cost-status",

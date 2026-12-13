@@ -96,8 +96,9 @@ class PlaygroundWorkbenchServiceTest {
     void setup() {
         var assistant = new MapperBuilderAssistant(new MybatisConfiguration(), "test");
         for (Class<?> type : List.of(PlaygroundWorkspaceDO.class, PlaygroundAttemptDO.class, LlmServiceDO.class, TokenUsageDO.class, com.yonagi.verse.modules.tenant.infra.entity.TenantDO.class, com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO.class)) TableInfoHelper.initTableInfo(assistant, type);
-        com.yonagi.verse.modules.tenant.infra.entity.TenantDO tenant = new com.yonagi.verse.modules.tenant.infra.entity.TenantDO(); tenant.setPlaygroundEnabled(1);
+        com.yonagi.verse.modules.tenant.infra.entity.TenantDO tenant = new com.yonagi.verse.modules.tenant.infra.entity.TenantDO(); tenant.setTenantId(2L); tenant.setPlaygroundEnabled(1); tenant.setPlanTier("PREMIUM");
         when(tenants.selectOne(any())).thenReturn(tenant);
+        when(tenants.selectActiveTenantForUpdate(2L)).thenReturn(tenant);
         when(memberships.selectOne(any())).thenReturn(new com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO());
         when(workspaces.insert(any())).thenAnswer(i -> { PlaygroundWorkspaceDO w = i.getArgument(0); store.put(w.getWorkspaceId(), w); return 1; });
         when(workspaces.lock(anyLong(), anyLong(), anyLong())).thenAnswer(i -> {

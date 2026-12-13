@@ -88,7 +88,12 @@ class LlmManageServiceDescriptionTest {
                 activityRecorder,
                 capabilityMapper,
                 transactionManager);
-        when(tenantMapper.selectOne(any())).thenReturn(new TenantDO());
+        TenantDO tenantDO = new TenantDO();
+        tenantDO.setTenantId(2L);
+        tenantDO.setPlanTier("STANDARD");
+        when(tenantMapper.selectOne(any())).thenReturn(tenantDO);
+        when(tenantMapper.selectActiveTenantForUpdate(2L)).thenReturn(tenantDO);
+        when(tenantMapper.selectActiveTenantForShare(2L)).thenReturn(tenantDO);
         when(userTenantService.isUserJoinedTenant(1L, 2L)).thenReturn(true);
         when(users.selectActiveUserForShare(1L)).thenReturn(new com.yonagi.verse.modules.identity.infra.entity.UserDO());
     }

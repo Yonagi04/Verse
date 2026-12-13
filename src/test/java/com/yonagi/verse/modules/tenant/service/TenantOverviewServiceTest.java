@@ -10,15 +10,19 @@ import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantOverviewMapper;
 import com.yonagi.verse.modules.tenant.infra.mapper.UserTenantMapper;
+import com.yonagi.verse.modules.tenant.infra.projection.TenantOverviewActivityRow;
 import com.yonagi.verse.modules.tenant.infra.projection.TenantOverviewCountRow;
 import com.yonagi.verse.modules.tenant.infra.projection.TenantOverviewUsageRow;
 import com.yonagi.verse.modules.tenant.web.dto.TenantOverviewRespDTO;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -82,7 +86,49 @@ class TenantOverviewServiceTest {
         assertEquals(0L, result.getAvailableServiceCount());
         assertEquals("0", result.getUsage().getTotalTokens());
         assertNull(result.getRecentActivities());
-        verify(fixture.overview, never()).recentActivities(any(), anyList());
+        verify(fixture.overview, never()).recentActivities(any(), anyList(), any());
+    }
+
+    @Test
+    void detailAppliesPlanRetentionCutoffForRecentActivitiesAndSkipsFree() {
+        Fixture fixture = fixture();
+        when(fixture.userTenants.selectOne(any())).thenReturn(member(21L, "ADMIN"));
+        when(fixture.overview.memberCounts(anyList())).thenReturn(List.of(count(21L, 3L)));
+        when(fixture.overview.availableServiceCounts(anyList())).thenReturn(List.of(count(21L, 1L)));
+        when(fixture.overview.pendingJoinCounts(anyList())).thenReturn(List.of());
+        when(fixture.overview.usage(anyList(), isNull(), any(), any())).thenReturn(List.of());
+
+        // 免费版即使 DB 开关残留为 1 也不查询动态
+        TenantDO freeTenant = tenant(21L, "TEAM", 1);
+        freeTenant.setPlanTier("FREE");
+        when(fixture.tenants.selectOne(any())).thenReturn(freeTenant);
+        assertNull(fixture.service.detail(10L, 21L).getRecentActivities());
+        verify(fixture.overview, never()).recentActivities(any(), anyList(), any());
+
+        // 标准版按 30 天留存窗口传入 earliestOccurredAt
+        TenantDO standardTenant = tenant(21L, "TEAM", 1);
+        standardTenant.setPlanTier("STANDARD");
+        when(fixture.tenants.selectOne(any())).thenReturn(standardTenant);
+        TenantOverviewActivityRow row = new TenantOverviewActivityRow();
+        row.setType("TENANT_PLAN_UPGRADED");
+        row.setOccurredAt(LocalDateTime.now(ZoneId.of("Asia/Shanghai")).minusDays(1));
+        when(fixture.overview.recentActivities(eq(21L), anyList(), any())).thenReturn(List.of(row));
+
+        TenantOverviewRespDTO.Detail standardDetail = fixture.service.detail(10L, 21L);
+        assertEquals(1, standardDetail.getRecentActivities().size());
+        ArgumentCaptor<LocalDateTime> cutoffCaptor = ArgumentCaptor.forClass(LocalDateTime.class);
+        verify(fixture.overview).recentActivities(eq(21L), anyList(), cutoffCaptor.capture());
+        long standardDays = Duration.between(cutoffCaptor.getValue(), LocalDateTime.now(ZoneId.of("Asia/Shanghai"))).toDays();
+        assertTrue(standardDays >= 29 && standardDays <= 31);
+
+        // 尊享版按 365 天留存窗口传入 earliestOccurredAt
+        TenantDO premiumTenant = tenant(21L, "TEAM", 1);
+        premiumTenant.setPlanTier("PREMIUM");
+        when(fixture.tenants.selectOne(any())).thenReturn(premiumTenant);
+        fixture.service.detail(10L, 21L);
+        verify(fixture.overview, times(2)).recentActivities(eq(21L), anyList(), cutoffCaptor.capture());
+        long premiumDays = Duration.between(cutoffCaptor.getValue(), LocalDateTime.now(ZoneId.of("Asia/Shanghai"))).toDays();
+        assertTrue(premiumDays >= 364 && premiumDays <= 366);
     }
 
     @Test

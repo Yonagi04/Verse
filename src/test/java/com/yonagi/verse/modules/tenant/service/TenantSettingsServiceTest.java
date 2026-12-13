@@ -183,6 +183,7 @@ class TenantSettingsServiceTest {
         TenantDO tenant = new TenantDO();
         tenant.setTenantId(20L); tenant.setSettingsVersion(0L);
         tenant.setType("TEAM");
+        tenant.setPlanTier("PREMIUM");
         tenant.setName("旧名称");
         tenant.setJoinApprovalMode(0);
         tenant.setAuditEnabled(0);
@@ -193,6 +194,7 @@ class TenantSettingsServiceTest {
     private static TenantDO personalTenant() {
         TenantDO tenant = teamTenant();
         tenant.setType("PERSONAL");
+        tenant.setPlanTier("FREE");
         return tenant;
     }
 

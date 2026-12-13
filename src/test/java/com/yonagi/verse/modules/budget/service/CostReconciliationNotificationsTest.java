@@ -197,6 +197,7 @@ class CostReconciliationNotificationsTest {
     void firstSnapshotPagesAdministratorsAndDeduplicatesTheSharedContact() {
         var tenant = new TenantDO();
         tenant.setName("team\r\nname");
+        tenant.setPlanTier("STANDARD");
         when(tenants.activeTenant(TENANT_ID)).thenReturn(tenant);
         when(recipients.reconciliationAdmins(TENANT_ID, 0L)).thenReturn(
                 LongStream.rangeClosed(1, 200).mapToObj(id -> recipient(id, "encrypted-email", null)).toList());
@@ -225,6 +226,7 @@ class CostReconciliationNotificationsTest {
     void invalidAndMissingContactsCreateAnEmptyStablePlanWithoutSending() {
         var tenant = new TenantDO();
         tenant.setName("test tenant");
+        tenant.setPlanTier("STANDARD");
         when(tenants.activeTenant(TENANT_ID)).thenReturn(tenant);
         when(recipients.reconciliationAdmins(TENANT_ID, 0L)).thenReturn(List.of(
                 recipient(1L, null, " "), recipient(2L, "invalid-email", "invalid-phone")));
@@ -277,6 +279,7 @@ class CostReconciliationNotificationsTest {
     void smsUsesOriginalTenantAndBatchAndDisabledChannelDoesNotSend() {
         var tenant = new TenantDO();
         tenant.setName("test tenant");
+        tenant.setPlanTier("PREMIUM");
         when(tenants.activeTenant(TENANT_ID)).thenReturn(tenant);
         when(recipients.reconciliationAdmins(TENANT_ID, 0L))
                 .thenReturn(List.of(recipient(USER_ID, null, "encrypted-contact")));

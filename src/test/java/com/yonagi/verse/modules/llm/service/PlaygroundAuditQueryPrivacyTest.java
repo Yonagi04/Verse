@@ -30,7 +30,12 @@ class PlaygroundAuditQueryPrivacyTest {
         row.setPromptObjectKey("old-prompt-object");
         row.setResponseObjectKey("old-response-object");
         when(mapper.selectOne(any())).thenReturn(row);
-        LlmAuditService service = new LlmAuditService(mock(TenantAccessPolicy.class),
+        TenantAccessPolicy tenantAccess = mock(TenantAccessPolicy.class);
+        when(tenantAccess.requireContext(any(), eq(2L))).thenReturn(
+                new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                        2L, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.STANDARD, 0L,
+                        1L, 1, null, null, 0, 1, 1));
+        LlmAuditService service = new LlmAuditService(tenantAccess,
                 mapper,
                 mock(com.yonagi.verse.modules.identity.api.UserDirectoryPort.class),
                 s3);

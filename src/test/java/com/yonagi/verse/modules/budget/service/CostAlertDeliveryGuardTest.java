@@ -11,7 +11,9 @@ import com.yonagi.verse.common.messaging.EmailSendRecordDO;
 import com.yonagi.verse.modules.identity.infra.adapter.UserDirectoryAdapter;
 import com.yonagi.verse.modules.identity.infra.entity.UserDO;
 import com.yonagi.verse.modules.identity.infra.mapper.UserMapper;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import com.yonagi.verse.modules.tenant.api.TenantMembershipPort;
+import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import com.yonagi.verse.common.util.BudgetPeriodResolver;
 
 import org.junit.jupiter.api.*;
@@ -254,6 +256,21 @@ class CostAlertDeliveryGuardTest {
         task.setChannel("IN_APP");
         when(tenants.recipientRole(2L, 1L)).thenReturn("MEMBER");
         assertNull(guard.recipientReason(event, task, guard.lockState(event)));
+    }
+
+    @Test
+    void downgradedFreePlanCancelsInFlightModelWarningEvenForInApp() {
+        TenantAccessPort access = mock(TenantAccessPort.class);
+        when(access.requireActiveTenant(2L)).thenReturn(new TenantAccessPort.TenantSnapshot(
+                2L, "team", "TEAM", TenantPlanTier.FREE, 0L, 1L, 1, null, null, 0, 1, 0));
+        CostAlertDeliveryGuard planGuard = new CostAlertDeliveryGuard(
+                llm, tenant, tenants, events, tasks, new UserDirectoryAdapter(users), records, time,
+                new TenantPlanBudgetPolicy(access));
+        configureAlert("LLM", "WARNING", "IN_APP");
+
+        CostAlertDeliveryGuard.State locked = planGuard.lockState(event);
+        assertFalse(locked.warning());
+        assertEquals("STATE_CHANGED", planGuard.stateReason(event, locked));
     }
 
     private void assertCancelled(String reason, MessageSubmissionRespDTO result) {

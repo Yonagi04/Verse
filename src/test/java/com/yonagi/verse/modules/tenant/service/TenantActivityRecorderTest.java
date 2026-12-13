@@ -60,7 +60,7 @@ class TenantActivityRecorderTest {
 
     @Test void rejectsNonWhitelistedAndOversizedDetails() {
         assertThrows(IllegalArgumentException.class,()->TenantActivityDraft.of(TenantActivityType.LLM_SERVICE_CREATED).detail("apiKey","secret"));
-        TenantMapper mapper=mock(TenantMapper.class); TenantDO tenant=new TenantDO(); tenant.setActivityRecordingEnabled(1); when(mapper.selectOne(any())).thenReturn(tenant);
+        TenantMapper mapper=mock(TenantMapper.class); TenantDO tenant=new TenantDO(); tenant.setPlanTier("STANDARD"); tenant.setActivityRecordingEnabled(1); when(mapper.selectOne(any())).thenReturn(tenant);
         ActorSnapshotResolver resolver=mock(ActorSnapshotResolver.class); when(resolver.resolve(1L)).thenReturn(new ActorSnapshot(1L,"u","n"));
         DomainOutboxProperties properties=new DomainOutboxProperties(); properties.setDetailsMaxBytes(256);
         TenantActivityRecorder recorder=new TenantActivityRecorder(mapper,resolver,mock(ReliableDomainEventPublisher.class),properties);

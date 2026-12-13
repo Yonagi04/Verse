@@ -11,6 +11,7 @@ import com.yonagi.verse.common.util.AesUtil;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.llm.api.LlmManageErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelBudgetConfigPort;
+import com.yonagi.verse.modules.llm.api.PricingConfigReqDTO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
@@ -19,6 +20,7 @@ import com.yonagi.verse.modules.llm.web.dto.LlmServiceUpdateReqDTO;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import com.yonagi.verse.modules.tenant.api.TenantActivityPort;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -112,6 +114,10 @@ class LlmManageServiceLockTransactionTest {
         when(userDirectory.lockActiveUserForShare(1L))
                 .thenReturn(Optional.of(new UserDirectoryPort.UserProfileView(
                         1L, "admin", "管理员", null, 1, 0, 2L)));
+        TenantAccessPort.TenantSnapshot snapshot = new TenantAccessPort.TenantSnapshot(2L, "team", "TEAM",
+                com.yonagi.verse.modules.tenant.api.TenantPlanTier.STANDARD, 0L, 1L, 1, null, null, 0, 1, 0);
+        when(tenantAccess.lockActiveTenantForUpdate(2L)).thenReturn(snapshot);
+        when(tenantAccess.lockActiveTenantForShare(2L)).thenReturn(snapshot);
         when(aesUtil.encrypt("sk-plain")).thenReturn("encrypted-key");
     }
 
@@ -144,7 +150,7 @@ class LlmManageServiceLockTransactionTest {
                 def -> def.getIsolationLevel() == TransactionDefinition.ISOLATION_READ_COMMITTED));
         order.verify(costConfiguration).requireAdmin(2L, 1L);
         order.verify(userDirectory).lockActiveUserForShare(1L);
-        order.verify(llmServiceMapper).selectCount(any());
+        order.verify(llmServiceMapper, org.mockito.Mockito.times(2)).selectCount(any());
         order.verify(llmServiceMapper).insert(any(LlmServiceDO.class));
         order.verify(txManager).commit(any());
         order.verify(lock).isHeldByCurrentThread();
@@ -325,6 +331,36 @@ class LlmManageServiceLockTransactionTest {
             logger.detachAppender(appender);
             appender.stop();
         }
+    }
+
+    @Test
+    void downgradedTenantUpdateAllowsPreservedPeakPricingAndRejectsModifiedPeakPricing() {
+        when(llmServiceMapper.selectOne(any())).thenReturn(existingService("GPT-4o"));
+        when(llmServiceMapper.update(any())).thenReturn(1);
+        when(capabilityMapper.selectList(any())).thenReturn(java.util.List.of());
+
+        PricingConfigReqDTO pricing = new PricingConfigReqDTO();
+        pricing.setEnabled(true);
+        pricing.setBillingMode("TOKEN");
+        PricingConfigReqDTO.PeakPeriodReqDTO peak = new PricingConfigReqDTO.PeakPeriodReqDTO();
+        peak.setWeekdays(java.util.List.of(1, 5));
+        peak.setStartTime("09:00");
+        peak.setEndTime("18:00");
+        pricing.setPeakPeriods(java.util.List.of(peak));
+
+        LlmServiceUpdateReqDTO update = new LlmServiceUpdateReqDTO();
+        update.setDescription("仅更新描述");
+        update.setPricing(pricing);
+
+        // 标准版（peakPricingEnabled=false）携带未改动存量分时段定价 -> 差量放行
+        when(pricingService.preservesExistingPeakPeriods(2L, 3L, pricing)).thenReturn(true);
+        assertTrue(service.updateLlmService(1L, 2L, 3L, update));
+
+        // 改动/新增分时段定价 -> 拒绝并抛 PLAN_FEATURE_NOT_AVAILABLE
+        when(pricingService.preservesExistingPeakPeriods(2L, 3L, pricing)).thenReturn(false);
+        ClientException ex = assertThrows(ClientException.class,
+                () -> service.updateLlmService(1L, 2L, 3L, update));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(), ex.getErrorCode());
     }
 
     private LlmServiceAddReqDTO validAddRequest(String name) {

@@ -7,10 +7,13 @@ import com.yonagi.verse.common.constant.RedisKeyConstant;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.tenant.api.TenantActivityType;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
+import com.yonagi.verse.modules.tenant.infra.entity.TenantInviteDO;
 import com.yonagi.verse.modules.identity.infra.entity.UserDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
 import com.yonagi.verse.modules.identity.infra.mapper.UserMapper;
+import com.yonagi.verse.modules.tenant.web.dto.TenantJoinReqDTO;
 import com.yonagi.verse.modules.tenant.web.dto.TenantMemberRoleUpdateReqDTO;
 import com.yonagi.verse.modules.notification.service.NotificationService;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
@@ -22,7 +25,10 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -54,9 +60,11 @@ class TenantMembershipServiceTest {
     private final CurrentTenantStateService currentTenant = mock(CurrentTenantStateService.class);
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
     private final TenantActivityRecorder activity = mock(TenantActivityRecorder.class);
+    private final TenantMapper tenantMapper = mock(TenantMapper.class);
+    private final TenantInviteService inviteService = mock(TenantInviteService.class);
     private final TenantMembershipService service = new TenantMembershipService(
-            mock(TenantAccessPolicy.class), memberships, new com.yonagi.verse.modules.identity.infra.adapter.UserDirectoryAdapter(users), mock(TenantMapper.class), validation,
-            notifications, mock(TenantInviteService.class), mock(TenantApprovalService.class),
+            mock(TenantAccessPolicy.class), memberships, new com.yonagi.verse.modules.identity.infra.adapter.UserDirectoryAdapter(users), tenantMapper, validation,
+            notifications, inviteService, mock(TenantApprovalService.class),
             currentTenant, redis, activity);
 
     @BeforeAll
@@ -73,6 +81,8 @@ class TenantMembershipServiceTest {
         tenant.setType("TEAM");
         tenant.setStatus(1);
         tenant.setDelFlag(0);
+        tenant.setPlanTier("STANDARD");
+        when(tenantMapper.selectActiveTenantForUpdate(20L)).thenReturn(tenant);
         when(validation.validateTenantTeamActive(eq(20L), any())).thenReturn(tenant);
         when(memberships.isUserJoinedTenant(10L, 20L)).thenReturn(true);
         when(memberships.isUserJoinedTenant(30L, 20L)).thenReturn(true);
@@ -195,6 +205,40 @@ class TenantMembershipServiceTest {
         assertEquals(TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_UPDATE.code(), assertThrows(ClientException.class,
                 () -> service.updateMemberRole(10L, 20L, 10L, roleRequest("ADMIN"))).getErrorCode());
         noMutation();
+    }
+
+    @Test
+    void joinTenantUsesReadCommittedIsolationAndEnforcesMemberQuotaAfterLockingTenant() throws NoSuchMethodException {
+        Transactional tx = TenantMembershipService.class
+                .getMethod("joinTenant", Long.class, TenantJoinReqDTO.class)
+                .getAnnotation(Transactional.class);
+        assertEquals(Isolation.READ_COMMITTED, tx.isolation());
+
+        TenantDO freeTeam = new TenantDO();
+        freeTeam.setTenantId(20L);
+        freeTeam.setName("free-team");
+        freeTeam.setType("TEAM");
+        freeTeam.setPlanTier("FREE");
+        freeTeam.setJoinApprovalMode(0);
+        TenantInviteDO invite = new TenantInviteDO();
+        invite.setId(99L);
+        invite.setTenantId(20L);
+
+        when(memberships.getUserJoinedTenantCount(40L)).thenReturn(1L);
+        when(inviteService.validateAndGetInviteCode("INV-CODE")).thenReturn(invite);
+        when(memberships.isUserJoinedTenant(40L, 20L)).thenReturn(false);
+        when(tenantMapper.selectActiveTenantForUpdate(20L)).thenReturn(freeTeam);
+        when(memberships.countActiveMembers(20L)).thenReturn(3L);
+
+        TenantJoinReqDTO req = new TenantJoinReqDTO();
+        req.setInviteCode("INV-CODE");
+
+        ClientException ex = assertThrows(ClientException.class, () -> service.joinTenant(40L, req));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_MEMBER_LIMIT_EXCEEDED.code(), ex.getErrorCode());
+        InOrder order = org.mockito.Mockito.inOrder(tenantMapper, memberships);
+        order.verify(tenantMapper).selectActiveTenantForUpdate(20L);
+        order.verify(memberships).countActiveMembers(20L);
+        verify(memberships, never()).createUserTenant(any(), any(), any());
     }
 
     private void roles(String operator, String member) {

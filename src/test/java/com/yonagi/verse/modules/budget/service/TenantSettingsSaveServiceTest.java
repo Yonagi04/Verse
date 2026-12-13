@@ -38,7 +38,7 @@ class TenantSettingsSaveServiceTest {
     @BeforeEach void setup() {
         var configuration = new com.baomidou.mybatisplus.core.MybatisConfiguration();
         for (var type : List.of(TenantDO.class,TenantCostBudgetDO.class)) com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(new org.apache.ibatis.builder.MapperBuilderAssistant(configuration,"tenant-save"),type);
-        tenant = new TenantDO(); tenant.setTenantId(2L); tenant.setSettingsVersion(3L); tenant.setType("TEAM"); tenant.setPlaygroundEnabled(1);
+        tenant = new TenantDO(); tenant.setTenantId(2L); tenant.setSettingsVersion(3L); tenant.setType("TEAM"); tenant.setPlanTier("PREMIUM"); tenant.setPlaygroundEnabled(1);
         member = new UserTenantDO(); member.setRole("ADMIN");
         cost = new TenantCostBudgetDO(); cost.setId(2L); cost.setTenantId(2L); cost.setConfigVersion(4L); cost.setCostLimitEnabled(false);
         cost.setWarningEnabled(false); cost.setWarningThresholdPercent(80); cost.setWarningChannels("[]");
