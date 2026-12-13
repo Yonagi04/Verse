@@ -7,6 +7,7 @@ import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 import org.apache.ibatis.annotations.Options;
+import java.time.LocalDateTime;
 import java.util.List;
 
 /**
@@ -81,4 +82,20 @@ public interface TenantMapper extends BaseMapper<TenantDO> {
     /** 在持有租户行锁时停用租户。 */
     @Update("UPDATE t_tenant SET status = 0 WHERE tenant_id = #{tenantId} AND status = 1 AND del_flag = 0")
     int disableTenant(@Param("tenantId") Long tenantId);
+
+    /** 统计指定用户当前作为所有者持有的活跃免费版团队租户数（走覆盖索引 idx_owner_type_plan_status）。 */
+    @Select("SELECT COUNT(*) FROM t_tenant WHERE owner_id = #{ownerId} AND type = 'TEAM' "
+            + "AND plan_tier = 'FREE' AND status = 1 AND del_flag = 0")
+    long countOwnedFreeTeamTenants(@Param("ownerId") Long ownerId);
+
+    /** 按乐观版本号原子升级团队租户套餐等级。 */
+    @Update("UPDATE t_tenant SET plan_tier = #{targetPlan}, plan_version = #{nextVersion}, "
+            + "plan_updated_at = #{updatedAt} "
+            + "WHERE tenant_id = #{tenantId} AND plan_version = #{expectedVersion} "
+            + "AND type = 'TEAM' AND status = 1 AND del_flag = 0")
+    int upgradePlan(@Param("tenantId") Long tenantId,
+                    @Param("expectedVersion") Long expectedVersion,
+                    @Param("nextVersion") Long nextVersion,
+                    @Param("targetPlan") String targetPlan,
+                    @Param("updatedAt") LocalDateTime updatedAt);
 }

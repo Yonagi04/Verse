@@ -4,7 +4,7 @@ import com.baomidou.mybatisplus.annotation.TableName;
 import com.yonagi.verse.common.persistence.BaseDO;
 import lombok.Data;
 
-import java.util.Date;
+import java.time.LocalDateTime;
 
 /**
  * 租户实体
@@ -38,6 +38,26 @@ public class TenantDO extends BaseDO {
      * 类型：PERSONAL / TEAM
      */
     private String type;
+
+    /**
+     * 租户套餐等级：FREE / STANDARD / PREMIUM
+     */
+    private String planTier;
+
+    /**
+     * 租户套餐并发版本号
+     */
+    private Long planVersion;
+
+    /**
+     * 租户套餐最近变更时间
+     */
+    private LocalDateTime planUpdatedAt;
+
+    /**
+     * 租户套餐到期时间（预留付费订阅）
+     */
+    private LocalDateTime planExpireAt;
 
     /**
      * 租户所有者用户ID，团队租户随超级管理员交接更新

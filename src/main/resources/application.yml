@@ -178,10 +178,13 @@ verse:
     # JWT 认证白名单（不走 JWT 鉴权，如 LLM 调用接口使用 API Key 独立认证）
     ignore-paths: /api/v1/users/hasUsername,/api/v1/users/register,/api/v1/users/login,/api/v1/users/password/**,/api/v1/tenants/invites/**/info,/api/v1/openai/**,/api/v1/rerank,/ws/**
   tenant:
-    max-invite-code-per-day: 10
-    max-notification-send-per-day: 5
+    max-invite-code-per-day: 50
+    max-notification-send-per-day: 20
     # 路径中存在 tenantId 时强制与 JWT 当前租户一致；紧急回滚时可临时关闭。
     context-isolation-enabled: true
+    plan:
+      # Phase 1 无支付直连升级保护开关：prod 默认关闭，dev/test 显式开启。
+      direct-upgrade-enabled: ${VERSE_TENANT_DIRECT_UPGRADE_ENABLED:false}
   async:
     # 每类副作用可独立降级为同步执行（不走 MQ，直接调用 handler），用于 MQ 故障时的回滚开关
     login-log:

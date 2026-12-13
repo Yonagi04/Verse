@@ -5,6 +5,8 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
+import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
 import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
@@ -31,6 +33,14 @@ public class TenantAccessPolicy implements TenantAccessPort {
     public TenantDO lockActiveTenantForShareEntity(Long tenantId) {
         if (tenantId == null) throw new ClientException(TenantErrorCodeEnum.TENANT_ID_IS_NULL);
         TenantDO tenant = tenants.selectActiveTenantForShare(tenantId);
+        if (tenant == null) throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_EXIST);
+        return tenant;
+    }
+
+    /** 仅用于事务内配额/状态写锁，必须作为事务的第一把锁获取。 */
+    public TenantDO lockActiveTenantForUpdateEntity(Long tenantId) {
+        if (tenantId == null) throw new ClientException(TenantErrorCodeEnum.TENANT_ID_IS_NULL);
+        TenantDO tenant = tenants.selectActiveTenantForUpdate(tenantId);
         if (tenant == null) throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_EXIST);
         return tenant;
     }
@@ -90,6 +100,11 @@ public class TenantAccessPolicy implements TenantAccessPort {
     }
 
     @Override
+    public TenantSnapshot lockActiveTenantForUpdate(Long tenantId) {
+        return toSnapshot(lockActiveTenantForUpdateEntity(tenantId));
+    }
+
+    @Override
     public TenantMembershipSnapshot requireMembership(Long userId, Long tenantId) {
         return toMembershipSnapshot(membership(userId, tenantId));
     }
@@ -115,10 +130,14 @@ public class TenantAccessPolicy implements TenantAccessPort {
     }
 
     public static TenantSnapshot toSnapshot(TenantDO tenant) {
+        TenantPlanTier effectiveTier = TenantPlanPolicy.effectiveTier(tenant.getType(), tenant.getPlanTier());
+        Long planVersion = tenant.getPlanVersion() == null ? 0L : tenant.getPlanVersion();
         return new TenantSnapshot(
                 tenant.getTenantId(),
                 tenant.getName(),
                 tenant.getType(),
+                effectiveTier,
+                planVersion,
                 tenant.getOwnerId(),
                 tenant.getStatus(),
                 tenant.getRateLimitRpm(),

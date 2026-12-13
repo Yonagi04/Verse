@@ -58,8 +58,10 @@ public interface TenantOverviewMapper {
             <script>SELECT activity_type AS type, occurred_at AS occurredAt
             FROM t_tenant_activity_log WHERE tenant_id = #{tenantId} AND activity_type IN
             <foreach collection='types' item='type' open='(' separator=',' close=')'>#{type}</foreach>
+            <if test='earliestOccurredAt != null'>AND occurred_at &gt;= #{earliestOccurredAt}</if>
             ORDER BY occurred_at DESC, id DESC LIMIT 3</script>
             """)
     List<TenantOverviewActivityRow> recentActivities(@Param("tenantId") Long tenantId,
-            @Param("types") List<String> types);
+            @Param("types") List<String> types,
+            @Param("earliestOccurredAt") LocalDateTime earliestOccurredAt);
 }

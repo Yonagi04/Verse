@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS `t_tenant` (
     `settings_version` BIGINT NOT NULL DEFAULT 0 COMMENT '整份租户设置并发版本',
     `name`        VARCHAR(100) NOT NULL COMMENT '租户名称',
     `type`        VARCHAR(20)  NOT NULL COMMENT '类型：PERSONAL / TEAM',
+    `plan_tier`   VARCHAR(20)  NOT NULL DEFAULT 'FREE' COMMENT '租户套餐等级：FREE / STANDARD / PREMIUM',
+    `plan_version` BIGINT      NOT NULL DEFAULT 0 COMMENT '租户套餐并发版本号',
+    `plan_updated_at` DATETIME DEFAULT NULL COMMENT '租户套餐最近变更时间',
+    `plan_expire_at`  DATETIME DEFAULT NULL COMMENT '租户套餐到期时间（预留付费订阅）',
     `owner_id`    BIGINT       NOT NULL COMMENT '租户所有者用户ID，团队租户随超管交接更新',
     `description` VARCHAR(255) DEFAULT NULL COMMENT '租户描述',
     `logo`        VARCHAR(512) DEFAULT NULL COMMENT '租户Logo在S3中的objectKey',
@@ -60,7 +64,8 @@ CREATE TABLE IF NOT EXISTS `t_tenant` (
     `del_flag`    TINYINT      NOT NULL DEFAULT 0 COMMENT '逻辑删除',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_tenant_id` (`tenant_id`),
-    KEY `idx_owner_id` (`owner_id`)
+    KEY `idx_owner_id` (`owner_id`),
+    KEY `idx_owner_type_plan_status` (`owner_id`, `type`, `plan_tier`, `status`, `del_flag`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='租户表';
 
 -- ============================================
@@ -124,7 +129,8 @@ CREATE TABLE IF NOT EXISTS `t_api_key` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_api_key` (`api_key`),
     UNIQUE KEY `uk_api_key_id` (`api_key_id`),
-    KEY `idx_user_tenant` (`user_id`, `tenant_id`)
+    KEY `idx_user_tenant` (`user_id`, `tenant_id`),
+    KEY `idx_apikey_tenant_status_expires` (`tenant_id`, `status`, `expires_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='API Key表';
 
 -- ============================================

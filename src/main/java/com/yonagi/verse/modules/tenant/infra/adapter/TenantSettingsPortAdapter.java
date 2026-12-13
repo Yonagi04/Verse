@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.enums.RoleEnum;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.api.TenantSettingsPort;
 import com.yonagi.verse.modules.tenant.api.TenantSettingsRespDTO;
 import com.yonagi.verse.modules.tenant.api.TenantSettingsUpdateReqDTO;
@@ -39,6 +40,7 @@ public class TenantSettingsPortAdapter implements TenantSettingsPort {
         return new LockedTenantSettings(
                 tenant.getTenantId(),
                 tenant.getType(),
+                TenantPlanPolicy.effectiveTier(tenant.getType(), tenant.getPlanTier()),
                 tenant.getSettingsVersion(),
                 tenant.getPlaygroundEnabled(),
                 member.getRole());

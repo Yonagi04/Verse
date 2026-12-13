@@ -8,6 +8,7 @@ public enum TenantActivityType {
     ACTIVITY_RECORDING_DISABLED(TenantActivityCategory.TENANT, Set.of("changedFields")),
     TENANT_SETTINGS_UPDATED(TenantActivityCategory.TENANT, Set.of("changedFields")),
     TENANT_PROFILE_UPDATED(TenantActivityCategory.TENANT, Set.of("changedFields")),
+    TENANT_PLAN_UPGRADED(TenantActivityCategory.TENANT, Set.of("oldPlan", "newPlan", "billingCycle")),
     TENANT_DISABLED(TenantActivityCategory.TENANT, Set.of()),
     MEMBER_JOINED(TenantActivityCategory.MEMBER, Set.of("joinSource")),
     MEMBER_LEFT(TenantActivityCategory.MEMBER, Set.of()),

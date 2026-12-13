@@ -40,6 +40,9 @@ public interface TenantActivityLogMapper extends BaseMapper<TenantActivityLogDO>
              AND current_membership.tenant_id = activity.tenant_id
              AND current_membership.left_at IS NULL
             WHERE activity.tenant_id = #{tenantId}
+            <if test="earliestOccurredAt != null">
+              AND activity.occurred_at &gt;= #{earliestOccurredAt}
+            </if>
             <if test="cursorOccurredAt != null and cursorId != null">
               AND (activity.occurred_at &lt; #{cursorOccurredAt}
                    OR (activity.occurred_at = #{cursorOccurredAt}
@@ -50,6 +53,7 @@ public interface TenantActivityLogMapper extends BaseMapper<TenantActivityLogDO>
             </script>
             """)
     List<TenantActivityLogDO> selectTimeline(@Param("tenantId") Long tenantId,
+                                              @Param("earliestOccurredAt") LocalDateTime earliestOccurredAt,
                                               @Param("cursorOccurredAt") LocalDateTime cursorOccurredAt,
                                               @Param("cursorId") Long cursorId,
                                               @Param("limitPlusOne") int limitPlusOne);

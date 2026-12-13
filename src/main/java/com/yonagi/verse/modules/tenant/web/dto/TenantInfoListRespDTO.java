@@ -26,6 +26,9 @@ public class TenantInfoListRespDTO {
     /** 团队或个人租户。 */
     private String type;
 
+    /** 租户生效套餐等级：FREE / STANDARD / PREMIUM。 */
+    private String planTier;
+
     /** 当前用户在目标租户中的角色。 */
     private String role;
 
