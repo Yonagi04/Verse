@@ -1,6 +1,7 @@
 package com.yonagi.verse.modules.tenant.service;
 
 import com.yonagi.verse.common.enums.RoleEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanCheckoutCapabilityPort;
 import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
 import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
@@ -10,7 +11,7 @@ import com.yonagi.verse.modules.tenant.infra.config.TenantPlanProperties;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
 import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
 import com.yonagi.verse.modules.tenant.web.dto.TenantPlanRespDTO;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -25,7 +26,6 @@ import java.util.Map;
  * 保证在线升级与测试环境直接改库降级均 0 延迟可见。</p>
  */
 @Service
-@RequiredArgsConstructor
 public class TenantPlanQueryService {
 
     private static final List<String> PERIOD_ORDER = List.of("DAY", "WEEK", "MONTH");
@@ -35,6 +35,29 @@ public class TenantPlanQueryService {
     private final UserTenantService userTenantService;
     private final List<TenantQuotaUsageContributor> usageContributors;
     private final TenantPlanProperties planProperties;
+    private final List<TenantPlanCheckoutCapabilityPort> checkoutCapabilities;
+
+    /** 兼容既有单测与无支付模块装配的 4 参构造器。 */
+    public TenantPlanQueryService(TenantAccessPolicy tenantAccess,
+                                  UserTenantService userTenantService,
+                                  List<TenantQuotaUsageContributor> usageContributors,
+                                  TenantPlanProperties planProperties) {
+        this(tenantAccess, userTenantService, usageContributors, planProperties, List.of());
+    }
+
+    /** Spring 主构造器，自动发现支付收银可用性 SPI 实现。 */
+    @Autowired
+    public TenantPlanQueryService(TenantAccessPolicy tenantAccess,
+                                  UserTenantService userTenantService,
+                                  List<TenantQuotaUsageContributor> usageContributors,
+                                  TenantPlanProperties planProperties,
+                                  List<TenantPlanCheckoutCapabilityPort> checkoutCapabilities) {
+        this.tenantAccess = tenantAccess;
+        this.userTenantService = userTenantService;
+        this.usageContributors = usageContributors == null ? List.of() : usageContributors;
+        this.planProperties = planProperties;
+        this.checkoutCapabilities = checkoutCapabilities == null ? List.of() : checkoutCapabilities;
+    }
 
     /** 查询指定租户当前方案、实时配额水位、软超限诊断与三档目录。 */
     public TenantPlanRespDTO getTenantPlan(Long userId, Long tenantId) {
@@ -47,6 +70,9 @@ public class TenantPlanQueryService {
     public TenantPlanRespDTO assemble(TenantDO tenant, String role, Long userId) {
         TenantPlanTier tier = TenantPlanPolicy.effectiveTier(tenant.getType(), tenant.getPlanTier());
         TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenant.getType(), tier);
+        boolean paymentCheckoutEnabled = isPaymentCheckoutEnabled();
+        boolean directUpgradeEnabled = planProperties.isDirectUpgradeEnabled();
+        boolean isTeamAdmin = !"PERSONAL".equals(tenant.getType()) && RoleEnum.valueOf(role).isAdmin();
 
         TenantPlanRespDTO resp = new TenantPlanRespDTO();
         resp.setTenantId(String.valueOf(tenant.getTenantId()));
@@ -57,9 +83,14 @@ public class TenantPlanQueryService {
         resp.setPlanDisplayName(tier.displayName());
         resp.setPlanVersion(String.valueOf(tenant.getPlanVersion() == null ? 0L : tenant.getPlanVersion()));
         resp.setPlanUpdatedAt(tenant.getPlanUpdatedAt() == null ? null : tenant.getPlanUpdatedAt().toString());
+        resp.setPlanExpireAt(tenant.getPlanExpireAt() == null ? null : tenant.getPlanExpireAt().toString());
+        resp.setPaymentCheckoutEnabled(paymentCheckoutEnabled);
+        resp.setDirectUpgradeEnabled(directUpgradeEnabled);
 
-        String disabledReason = resolveUpgradeDisabledReason(tenant.getType(), role, tier);
+        String disabledReason = resolveUpgradeDisabledReason(
+                tenant.getType(), role, tier, directUpgradeEnabled, paymentCheckoutEnabled);
         resp.setCanUpgrade(disabledReason == null);
+        resp.setCanRenew(isTeamAdmin && tier != TenantPlanTier.FREE && paymentCheckoutEnabled);
         resp.setUpgradeDisabledReason(disabledReason);
         resp.setEntitlement(toEntitlementDto(entitlement));
 
@@ -70,7 +101,20 @@ public class TenantPlanQueryService {
         return resp;
     }
 
-    private String resolveUpgradeDisabledReason(String tenantType, String role, TenantPlanTier tier) {
+    private boolean isPaymentCheckoutEnabled() {
+        for (TenantPlanCheckoutCapabilityPort port : checkoutCapabilities) {
+            if (port != null && port.isPaymentCheckoutEnabled()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String resolveUpgradeDisabledReason(String tenantType,
+                                                String role,
+                                                TenantPlanTier tier,
+                                                boolean directUpgradeEnabled,
+                                                boolean paymentCheckoutEnabled) {
         if ("PERSONAL".equals(tenantType)) {
             return "PERSONAL_TENANT";
         }
@@ -80,7 +124,7 @@ public class TenantPlanQueryService {
         if (!RoleEnum.valueOf(role).isAdmin()) {
             return "ROLE_NOT_ADMIN";
         }
-        if (!planProperties.isDirectUpgradeEnabled()) {
+        if (!directUpgradeEnabled && !paymentCheckoutEnabled) {
             return "DIRECT_UPGRADE_DISABLED";
         }
         return null;

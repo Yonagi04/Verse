@@ -34,8 +34,20 @@ public class TenantPlanRespDTO {
     /** 套餐最近变更时间（ISO-8601 字符串，可空）。 */
     private String planUpdatedAt;
 
+    /** 套餐到期时间（ISO-8601 字符串，可空；存量直连升级租户可为 null）。 */
+    private String planExpireAt;
+
     /** 当前操作者是否可执行方案升级。 */
     private Boolean canUpgrade;
+
+    /** 当前操作者是否可执行当前付费方案续费。 */
+    private Boolean canRenew;
+
+    /** 当前环境是否已开放真实支付下单收银能力。 */
+    private Boolean paymentCheckoutEnabled;
+
+    /** 当前环境是否已开放 Phase 1 免支付直连升级开关。 */
+    private Boolean directUpgradeEnabled;
 
     /** 不可升级原因码：PERSONAL_TENANT / ROLE_NOT_ADMIN / ALREADY_HIGHEST / DIRECT_UPGRADE_DISABLED。 */
     private String upgradeDisabledReason;
