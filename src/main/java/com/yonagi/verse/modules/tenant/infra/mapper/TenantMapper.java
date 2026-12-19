@@ -98,4 +98,24 @@ public interface TenantMapper extends BaseMapper<TenantDO> {
                     @Param("nextVersion") Long nextVersion,
                     @Param("targetPlan") String targetPlan,
                     @Param("updatedAt") LocalDateTime updatedAt);
+
+    /**
+     * 锁定指定租户行用于付费履约（不过滤 status/del_flag，保证先查幂等账本避免误判已履约单）。
+     */
+    @Select("SELECT id, tenant_id, settings_version, name, type, plan_tier, plan_version, plan_updated_at, "
+            + "plan_expire_at, owner_id, status, del_flag "
+            + "FROM t_tenant WHERE tenant_id = #{tenantId} FOR UPDATE")
+    TenantDO selectTenantForFulfillmentUpdate(@Param("tenantId") Long tenantId);
+
+    /** 按乐观版本号原子更新团队租户套餐等级与到期时间。 */
+    @Update("UPDATE t_tenant SET plan_tier = #{targetPlan}, plan_version = #{nextVersion}, "
+            + "plan_updated_at = #{updatedAt}, plan_expire_at = #{expireAt} "
+            + "WHERE tenant_id = #{tenantId} AND plan_version = #{expectedVersion} "
+            + "AND type = 'TEAM' AND status = 1 AND del_flag = 0")
+    int upgradePlanWithExpireAt(@Param("tenantId") Long tenantId,
+                                @Param("expectedVersion") Long expectedVersion,
+                                @Param("nextVersion") Long nextVersion,
+                                @Param("targetPlan") String targetPlan,
+                                @Param("updatedAt") LocalDateTime updatedAt,
+                                @Param("expireAt") LocalDateTime expireAt);
 }

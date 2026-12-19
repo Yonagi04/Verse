@@ -37,4 +37,16 @@ public class TenantActivityDetailRespDTO {
     private String modelName;
     /** 模型访问凭据是否发生变更。 */
     private Boolean credentialChanged;
+    /** 变更前的租户套餐等级。 */
+    private String oldPlan;
+    /** 变更后的租户套餐等级。 */
+    private String newPlan;
+    /** 续费的租户套餐等级。 */
+    private String plan;
+    /** 计费周期（MONTHLY / YEARLY）。 */
+    private String billingCycle;
+    /** 关联的支付订单号。 */
+    private String orderNo;
+    /** 生效后的租户套餐到期时间。 */
+    private String planExpireAt;
 }

@@ -44,6 +44,7 @@ public class TenantOverviewService {
             Map.entry("TENANT_SETTINGS_UPDATED", "租户设置已更新"),
             Map.entry("TENANT_PROFILE_UPDATED", "租户资料已更新"),
             Map.entry("TENANT_PLAN_UPGRADED", "租户方案已升级"),
+            Map.entry("TENANT_PLAN_RENEWED", "租户方案已续费"),
             Map.entry("MEMBER_JOINED", "有成员加入租户"),
             Map.entry("MEMBER_LEFT", "有成员退出租户"),
             Map.entry("MEMBER_REMOVED", "有成员被移除"),
