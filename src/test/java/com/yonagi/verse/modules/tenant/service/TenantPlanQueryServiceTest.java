@@ -81,6 +81,37 @@ class TenantPlanQueryServiceTest {
         assertEquals("ALREADY_HIGHEST", service.assemble(team, "SUPER_ADMIN", 1L).getUpgradeDisabledReason());
     }
 
+    @Test
+    void exposesPaymentCheckoutAndRenewCapabilitiesWhenCheckoutPortEnabled() {
+        TenantAccessPolicy access = mock(TenantAccessPolicy.class);
+        UserTenantService userTenantService = mock(UserTenantService.class);
+        TenantPlanProperties properties = new TenantPlanProperties();
+        properties.setDirectUpgradeEnabled(false);
+
+        TenantPlanQueryService service = new TenantPlanQueryService(
+                access, userTenantService, List.of(), properties, List.of(() -> true));
+
+        TenantDO team = new TenantDO();
+        team.setTenantId(20L);
+        team.setName("Pro Team");
+        team.setType("TEAM");
+        team.setPlanTier("FREE");
+        team.setPlanVersion(0L);
+        TenantPlanRespDTO freeResp = service.assemble(team, "ADMIN", 1L);
+        assertTrue(freeResp.getCanUpgrade());
+        assertFalse(freeResp.getCanRenew());
+        assertTrue(freeResp.getPaymentCheckoutEnabled());
+        assertFalse(freeResp.getDirectUpgradeEnabled());
+        assertNull(freeResp.getUpgradeDisabledReason());
+
+        team.setPlanTier("PREMIUM");
+        team.setPlanExpireAt(java.time.LocalDateTime.of(2027, 12, 19, 10, 0));
+        TenantPlanRespDTO premiumResp = service.assemble(team, "SUPER_ADMIN", 1L);
+        assertFalse(premiumResp.getCanUpgrade());
+        assertTrue(premiumResp.getCanRenew());
+        assertEquals("2027-12-19T10:00", premiumResp.getPlanExpireAt());
+    }
+
     private TenantQuotaUsageContributor contributor(TenantQuotaResource resource, long count) {
         return new TenantQuotaUsageContributor() {
             @Override
