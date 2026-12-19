@@ -302,4 +302,22 @@ public class RedisKeyConstant {
 
     /** 查询缓存测试数据前缀，生产业务不使用。 */
     public static final String CORE_QUERY_CACHE_TEST_KEY = "verse:test:query-cache:";
+
+    /** 支付创单租户级短锁前缀（削峰辅助，强互斥仍由 DB uk_active_tenant 保障）。 */
+    public static final String BILLING_CREATE_LOCK_KEY = "verse:billing:lock:create:";
+
+    /** 支付创单租户级分钟限频前缀。 */
+    public static final String BILLING_CREATE_RATE_LIMIT_KEY = "verse:billing:rate:create:";
+
+    /** 单笔支付订单手动主动查单限频前缀（5 秒防抖）。 */
+    public static final String BILLING_SYNC_RATE_LIMIT_KEY = "verse:billing:rate:sync:";
+
+    /** 支付订单滞留补偿定时任务看门狗锁。 */
+    public static final String BILLING_COMPENSATION_LOCK_KEY = "verse:billing:lock:compensation";
+
+    /** 支付回调事件历史清理定时任务看门狗锁。 */
+    public static final String BILLING_WEBHOOK_CLEANUP_LOCK_KEY = "verse:billing:lock:webhook-cleanup";
+
+    /** 单笔自动退款执行单单互斥短锁前缀（削峰防并发重复外呼，强互斥由 DB 乐观锁与唯一键保障）。 */
+    public static final String BILLING_REFUND_LOCK_KEY = "verse:billing:lock:refund:";
 }
