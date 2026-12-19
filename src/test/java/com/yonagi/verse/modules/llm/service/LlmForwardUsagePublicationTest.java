@@ -624,6 +624,7 @@ class LlmForwardUsagePublicationTest {
         tenant = new TenantDO();
         tenant.setTenantId(2L);
         tenant.setStatus(1);
+        tenant.setPlanTier("PREMIUM");
         tenant.setAuditEnabled(0);
         when(tenantMapper.selectOne(any())).thenReturn(tenant);
         primary = llm(10L, "primary", "openai");

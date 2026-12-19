@@ -3,7 +3,7 @@ package com.yonagi.verse.modules.llm.service;
 import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
-import com.yonagi.verse.modules.tenant.api.TenantQueryAccess;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
 
 import com.yonagi.verse.common.cache.QueryCached;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
@@ -18,14 +18,18 @@ import com.yonagi.verse.modules.llm.infra.entity.LlmAuditLogDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmAuditLogMapper;
 import com.yonagi.verse.modules.llm.web.dto.LlmAuditDetailRespDTO;
 import com.yonagi.verse.modules.llm.web.dto.LlmAuditListRespDTO;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -42,26 +46,47 @@ import static com.yonagi.verse.common.constant.RedisKeyConstant.*;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class LlmAuditService {
 
+    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
+
     private final TenantAccessPort tenantAccess;
+    private final LlmAuditAccessPolicy auditAccess;
     private final LlmAuditLogMapper llmAuditLogMapper;
     private final UserDirectoryPort userDirectory;
     private final S3Client s3Client;
 
+    @Autowired
+    public LlmAuditService(TenantAccessPort tenantAccess, LlmAuditAccessPolicy auditAccess,
+                           LlmAuditLogMapper llmAuditLogMapper, UserDirectoryPort userDirectory,
+                           S3Client s3Client) {
+        this.tenantAccess = tenantAccess;
+        this.auditAccess = auditAccess;
+        this.llmAuditLogMapper = llmAuditLogMapper;
+        this.userDirectory = userDirectory;
+        this.s3Client = s3Client;
+    }
+
+    /** 兼容既有四参单测构造器。 */
+    public LlmAuditService(TenantAccessPort tenantAccess, LlmAuditLogMapper llmAuditLogMapper,
+                           UserDirectoryPort userDirectory, S3Client s3Client) {
+        this(tenantAccess, new LlmAuditAccessPolicy(tenantAccess), llmAuditLogMapper, userDirectory, s3Client);
+    }
+
     @Value("${verse.s3.bucket}")
     private String bucket;
 
-    @QueryCached(name = "LlmAuditServiceImpl.listAudit", keyPrefix = LLM_AUDIT_LIST_KEY, seconds = MINUTES_30, access = TenantQueryAccess.class,
+    @QueryCached(name = "LlmAuditServiceImpl.listAudit", keyPrefix = LLM_AUDIT_LIST_KEY, seconds = MINUTES_30, access = LlmAuditAccessPolicy.class,
             tables = {"t_tenant", "t_user_tenant", "t_user", "t_llm_audit_log"})
     public LlmAuditListRespDTO listAudit(UserContext ctx, Long tenantId, Integer pageNum, Integer pageSize, Long userId) {
         PaginationPolicy.validate(pageNum, pageSize);
-        validateMembership(ctx, tenantId);
+        TenantSnapshot tenant = auditAccess.requireAuditReadable(ctx, tenantId);
         boolean isAdmin = isAdmin(ctx);
+        Date cutoff = cutoffDate(tenant.entitlement().auditRetentionDays());
 
         LambdaQueryWrapper<LlmAuditLogDO> wrapper = Wrappers.lambdaQuery(LlmAuditLogDO.class)
-                .eq(LlmAuditLogDO::getTenantId, tenantId);
+                .eq(LlmAuditLogDO::getTenantId, tenantId)
+                .ge(LlmAuditLogDO::getCreateTime, cutoff);
         if (!isAdmin) {
             // MEMBER 强制只能查自己，忽略 userId 入参
             wrapper.eq(LlmAuditLogDO::getUserId, ctx.getUserId());
@@ -100,15 +125,17 @@ public class LlmAuditService {
                 .setPageSize(pageSize);
     }
 
-    @QueryCached(name = "LlmAuditServiceImpl.getAuditDetail", keyPrefix = LLM_AUDIT_INFO_KEY, seconds = HOURS_24, access = TenantQueryAccess.class,
+    @QueryCached(name = "LlmAuditServiceImpl.getAuditDetail", keyPrefix = LLM_AUDIT_INFO_KEY, seconds = HOURS_24, access = LlmAuditAccessPolicy.class,
             tables = {"t_tenant", "t_user_tenant", "t_user", "t_llm_audit_log"})
     public LlmAuditDetailRespDTO getAuditDetail(UserContext ctx, Long tenantId, Long auditId) {
-        validateMembership(ctx, tenantId);
+        TenantSnapshot tenant = auditAccess.requireAuditReadable(ctx, tenantId);
         boolean isAdmin = isAdmin(ctx);
+        Date cutoff = cutoffDate(tenant.entitlement().auditRetentionDays());
 
         LambdaQueryWrapper<LlmAuditLogDO> wrapper = Wrappers.lambdaQuery(LlmAuditLogDO.class)
                 .eq(LlmAuditLogDO::getId, auditId)
-                .eq(LlmAuditLogDO::getTenantId, tenantId);
+                .eq(LlmAuditLogDO::getTenantId, tenantId)
+                .ge(LlmAuditLogDO::getCreateTime, cutoff);
         if (!isAdmin) {
             // MEMBER 只能取自己名下的记录，取不到时统一返回「记录不存在」，不暴露存在性
             wrapper.eq(LlmAuditLogDO::getUserId, ctx.getUserId());
@@ -180,6 +207,11 @@ public class LlmAuditService {
 
     private void validateMembership(UserContext ctx, Long tenantId) {
         tenantAccess.requireContext(ctx, tenantId);
+    }
+
+    private Date cutoffDate(int retentionDays) {
+        LocalDateTime cutoff = LocalDateTime.now(SHANGHAI).minusDays(Math.max(0, retentionDays));
+        return Date.from(cutoff.atZone(SHANGHAI).toInstant());
     }
 
     private boolean isAdmin(UserContext ctx) {

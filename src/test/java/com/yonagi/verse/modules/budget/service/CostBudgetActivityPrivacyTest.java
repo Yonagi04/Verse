@@ -41,6 +41,7 @@ class CostBudgetActivityPrivacyTest {
             .withBean(io.micrometer.core.instrument.MeterRegistry.class, () -> new io.micrometer.core.instrument.simple.SimpleMeterRegistry())
             .withBean(UsageOutboxProperties.class, UsageOutboxProperties::new)
             .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
+            .withBean(TenantPlanBudgetPolicy.class, () -> mock(TenantPlanBudgetPolicy.class))
             .withBean(TenantActivityRecorder.class, () -> activities);
 
     @TestConfiguration(proxyBeanMethods = false)

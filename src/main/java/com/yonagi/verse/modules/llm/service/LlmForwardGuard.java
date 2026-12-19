@@ -12,11 +12,13 @@ import com.yonagi.verse.modules.llm.api.CostLimitExceededException;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import com.yonagi.verse.modules.llm.domain.LlmPlanPolicy;
 import com.yonagi.verse.modules.llm.domain.RateLimitContext;
 import com.yonagi.verse.modules.llm.domain.RateLimiter;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -85,16 +87,51 @@ public class LlmForwardGuard {
     }
 
     public RateLimitContext buildRateContext(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service) {
+        TenantPlanEntitlement entitlement = tenant.entitlement();
+        int effectiveTenantRpm = TenantPlanEntitlement.effectiveRateLimit(tenant.rateLimitRpm(), entitlement.maxRpm());
+        int effectiveTenantTpm = TenantPlanEntitlement.effectiveRateLimit(tenant.rateLimitTpm(), entitlement.maxTpm());
+        Integer apiKeyRpm = ctx.getApiKeyRateLimitRpm() == null ? null
+                : Math.min(ctx.getApiKeyRateLimitRpm(), entitlement.maxRpm());
+        Integer apiKeyTpm = ctx.getApiKeyRateLimitTpm() == null ? null
+                : Math.min(ctx.getApiKeyRateLimitTpm(), entitlement.maxTpm());
+        Integer modelRpm = entitlement.modelRateLimitEnabled() && service.getRateLimitRpm() != null
+                ? Math.min(service.getRateLimitRpm(), entitlement.maxRpm()) : null;
+        Integer modelTpm = entitlement.modelRateLimitEnabled() && service.getRateLimitTpm() != null
+                ? Math.min(service.getRateLimitTpm(), entitlement.maxTpm()) : null;
         return RateLimitContext.builder()
                 .tenantId(tenant.tenantId())
                 .apiKeyId(ctx.getApiKeyId())
                 .serviceId(service.getServiceId())
-                .tenantRpm(tenant.rateLimitRpm())
-                .tenantTpm(tenant.rateLimitTpm())
-                .apiKeyRpm(ctx.getApiKeyRateLimitRpm())
-                .apiKeyTpm(ctx.getApiKeyRateLimitTpm())
-                .modelRpm(service.getRateLimitRpm())
-                .modelTpm(service.getRateLimitTpm())
+                .tenantRpm(effectiveTenantRpm)
+                .tenantTpm(effectiveTenantTpm)
+                .apiKeyRpm(apiKeyRpm)
+                .apiKeyTpm(apiKeyTpm)
+                .modelRpm(modelRpm)
+                .modelTpm(modelTpm)
+                .build();
+    }
+
+    /** 校验当前租户方案是否允许执行指定模型操作与上游协议。 */
+    public void requirePlanAllows(TenantSnapshot tenant, ModelOperation operation, UpstreamProtocol protocol) {
+        LlmPlanPolicy.requireAllowed(tenant.entitlement(), operation, protocol);
+    }
+
+    public ForwardContext buildForwardContext(TenantSnapshot tenant, LlmServiceDO service, String body,
+                                              ModelOperation operation, UpstreamProtocol protocol) {
+        TenantPlanEntitlement entitlement = tenant.entitlement();
+        String realApiKey = service.getApiKey() == null ? null : aesUtil.decrypt(service.getApiKey());
+        return ForwardContext.builder()
+                .apiUrl(service.getApiUrl())
+                .apiKey(realApiKey)
+                .modelName(service.getModelName())
+                .body(body)
+                .operation(operation)
+                .protocol(protocol)
+                .provider(service.getProvider())
+                .providerSettings(service.getProviderSettings())
+                .maxUploadBytes(entitlement.maxMediaBytes() > 0 ? entitlement.maxMediaBytes() : null)
+                .maxOutputBytes(entitlement.maxMediaBytes() > 0 ? entitlement.maxMediaBytes() : null)
+                .maxImageJsonBytes(entitlement.maxImageJsonBytes() > 0 ? entitlement.maxImageJsonBytes() : null)
                 .build();
     }
 

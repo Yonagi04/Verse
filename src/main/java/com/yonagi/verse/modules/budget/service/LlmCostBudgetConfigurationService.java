@@ -10,7 +10,10 @@ import com.yonagi.verse.modules.llm.api.PricingConfigReqDTO;
 import com.yonagi.verse.modules.llm.api.LlmModelReadPort;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.apikey.api.CostLimitPatch;
 import com.yonagi.verse.common.util.BudgetPeriodResolver;
 
@@ -81,6 +84,8 @@ public class LlmCostBudgetConfigurationService implements ModelBudgetConfigPort 
         }
         String previous = JSON.toJSONString(List.of(LlmCostBudgetLedger.config(row), Boolean.TRUE.equals(row.getWarningEnabled()),
                 row.getWarningThresholdPercent(), LlmCostBudgetLedger.channels(row)));
+        boolean oldWarningEnabled = Boolean.TRUE.equals(row.getWarningEnabled());
+        List<String> oldChannels = LlmCostBudgetLedger.channels(row);
         if (patch != null) {
             if (patch.getEnabled() != null) row.setCostLimitEnabled(patch.getEnabled());
             if (patch.isDailyPresent()) row.setDailyLimitFen(decimal(patch.getDailyLimitFen()));
@@ -92,6 +97,8 @@ public class LlmCostBudgetConfigurationService implements ModelBudgetConfigPort 
             if (warning.getThresholdPercent() != null) row.setWarningThresholdPercent(warning.getThresholdPercent());
             if (warning.getChannels() != null) row.setWarningChannels(JSON.toJSONString(warning.getChannels()));
         }
+        validateWarningPlanDelta(tenantId, oldWarningEnabled, oldChannels,
+                Boolean.TRUE.equals(row.getWarningEnabled()), LlmCostBudgetLedger.channels(row));
         boolean enabled = Boolean.TRUE.equals(row.getCostLimitEnabled());
         if (enabled && price != null && Boolean.FALSE.equals(price.getEnabled()))
             throw new ClientException(CostBudgetErrorCodeEnum.LLM_PRICE_DISABLE_REQUIRES_BUDGET_OFF);
@@ -168,5 +175,29 @@ public class LlmCostBudgetConfigurationService implements ModelBudgetConfigPort 
                 full.timezone(), full.asOf(), full.limits(), "LIMITED".equals(full.budgetState())
                 ? "模型调用成本已达到限额，请联系管理员或等待相关周期重置" : "UNKNOWN".equals(full.budgetState()) ? "预算校验暂不可用" : null);
     }
+    /** 模型级成本硬拦截全档位开放，但外部多渠道预警按套餐权益差量门控。 */
+    private void validateWarningPlanDelta(Long tenantId, boolean oldWarningEnabled, List<String> oldChannels,
+                                          boolean newWarningEnabled, List<String> newChannels) {
+        if (!newWarningEnabled) {
+            return;
+        }
+        TenantSnapshot snapshot = access.requireActiveTenant(tenantId);
+        if (snapshot == null) {
+            return;
+        }
+        TenantPlanEntitlement entitlement = snapshot.entitlement();
+        if (!oldWarningEnabled && !entitlement.externalAlertEnabled()) {
+            throw new ClientException("当前方案不支持模型成本多渠道预警，请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+        for (String channel : newChannels) {
+            if (!oldChannels.contains(channel) && !entitlement.isAlertChannelAllowed(channel)) {
+                String required = "SMS".equals(channel) ? "尊享版" : "标准版或尊享版";
+                throw new ClientException("当前方案不支持 " + channel + " 预警渠道，请升级至" + required,
+                        TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+            }
+        }
+    }
+
     private BigDecimal decimal(String value) { return value == null ? null : new BigDecimal(value); }
 }

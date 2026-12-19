@@ -7,6 +7,9 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.common.enums.RoleEnum;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
 import com.yonagi.verse.modules.tenant.web.dto.TenantMediaUploadRespDTO;
@@ -100,6 +103,15 @@ public class TenantMediaService {
 
     private TenantMediaUploadRespDTO upload(Long userId, Long tenantId, MultipartFile file, MediaKind mediaKind) {
         TenantDO tenant = validatePermission(userId, tenantId);
+        TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenant.getType(), tenant.getPlanTier());
+        if (mediaKind == MediaKind.LOGO && !entitlement.customLogoEnabled()) {
+            throw new ClientException("当前方案不支持上传自定义 Logo，请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+        if (mediaKind == MediaKind.BANNER && !entitlement.customBannerEnabled()) {
+            throw new ClientException("当前方案不支持上传自定义 Banner，请升级至尊享版或使用预设头图",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
         validateFile(file);
 
         byte[] processed = processImage(file, mediaKind);

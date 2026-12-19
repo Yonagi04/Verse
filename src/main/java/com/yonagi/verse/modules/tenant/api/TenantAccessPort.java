@@ -13,6 +13,9 @@ public interface TenantAccessPort {
     /** 在事务内对启用租户加共享锁（{@code FOR SHARE}），用于权限当前读。 */
     TenantSnapshot lockActiveTenantForShare(Long tenantId);
 
+    /** 在事务内对启用租户加排他锁（{@code FOR UPDATE}），作为控制面配额写入的第一把锁。 */
+    TenantSnapshot lockActiveTenantForUpdate(Long tenantId);
+
     /** 校验并返回用户的有效成员关系快照。 */
     TenantMembershipSnapshot requireMembership(Long userId, Long tenantId);
 
@@ -36,6 +39,8 @@ public interface TenantAccessPort {
             /** 租户 ID。 */ Long tenantId,
             /** 租户名称。 */ String name,
             /** 租户类型（PERSONAL / TEAM）。 */ String type,
+            /** 生效套餐等级（PERSONAL 强制为 FREE）。 */ TenantPlanTier planTier,
+            /** 套餐并发版本号。 */ Long planVersion,
             /** 所有者用户 ID。 */ Long ownerId,
             /** 租户状态。 */ Integer status,
             /** 租户 RPM 限流。 */ Integer rateLimitRpm,
@@ -43,6 +48,20 @@ public interface TenantAccessPort {
             /** 是否开启租户动态记录（1=开启）。 */ Integer activityRecordingEnabled,
             /** 是否开启 Playground（1=开启）。 */ Integer playgroundEnabled,
             /** 是否开启 LLM 审计日志（1=开启）。 */ Integer auditEnabled) {
+
+        /** 兼容旧构造签名（默认 FREE / 版本 0），供历史调用或测试使用。 */
+        public TenantSnapshot(Long tenantId, String name, String type, Long ownerId, Integer status,
+                              Integer rateLimitRpm, Integer rateLimitTpm, Integer activityRecordingEnabled,
+                              Integer playgroundEnabled, Integer auditEnabled) {
+            this(tenantId, name, type, TenantPlanPolicy.effectiveTier(type, TenantPlanTier.FREE), 0L,
+                    ownerId, status, rateLimitRpm, rateLimitTpm, activityRecordingEnabled,
+                    playgroundEnabled, auditEnabled);
+        }
+
+        /** 解析当前租户生效的不可变权益快照。 */
+        public TenantPlanEntitlement entitlement() {
+            return TenantPlanPolicy.resolve(type, planTier);
+        }
     }
 
     /** 租户成员关系对外只读快照。 */

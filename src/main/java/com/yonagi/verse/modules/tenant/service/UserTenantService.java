@@ -239,6 +239,14 @@ public class UserTenantService {
                 .isNull(UserTenantDO::getLeftAt));
     }
 
+    /** 统计租户内当前活跃的额外管理员（ADMIN，不含 SUPER_ADMIN）数量。 */
+    public long countActiveAdmins(Long tenantId) {
+        return userTenantMapper.selectCount(Wrappers.lambdaQuery(UserTenantDO.class)
+                .eq(UserTenantDO::getTenantId, tenantId)
+                .eq(UserTenantDO::getRole, RoleEnum.ADMIN.name())
+                .isNull(UserTenantDO::getLeftAt));
+    }
+
     public List<UserTenantDO> listActiveMembers(Long tenantId) {
         return userTenantMapper.selectList(Wrappers.lambdaQuery(UserTenantDO.class)
                 .eq(UserTenantDO::getTenantId, tenantId)

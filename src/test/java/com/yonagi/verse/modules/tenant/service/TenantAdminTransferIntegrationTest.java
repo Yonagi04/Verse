@@ -40,10 +40,10 @@ class TenantAdminTransferIntegrationTest {
     void setUp() throws Exception {
         database = MySqlTestDatabase.create();
         jdbc = new JdbcTemplate(database);
-        jdbc.execute("CREATE TABLE t_tenant (tenant_id BIGINT PRIMARY KEY, owner_id BIGINT, type VARCHAR(20), status INT, del_flag INT)");
+        jdbc.execute("CREATE TABLE t_tenant (tenant_id BIGINT PRIMARY KEY, owner_id BIGINT, type VARCHAR(20), plan_tier VARCHAR(20) NOT NULL DEFAULT 'FREE', status INT, del_flag INT)");
         jdbc.execute("CREATE TABLE t_user_tenant (user_id BIGINT, tenant_id BIGINT, role VARCHAR(20), left_at DATETIME(3), PRIMARY KEY(user_id, tenant_id))");
         jdbc.execute("CREATE TABLE t_user (user_id BIGINT PRIMARY KEY, username VARCHAR(50), nickname VARCHAR(50), status INT, del_flag INT)");
-        jdbc.update("INSERT INTO t_tenant VALUES (20, 10, 'TEAM', 1, 0), (21, 40, 'TEAM', 1, 0)");
+        jdbc.update("INSERT INTO t_tenant VALUES (20, 10, 'TEAM', 'FREE', 1, 0), (21, 40, 'TEAM', 'FREE', 1, 0)");
         jdbc.update("INSERT INTO t_user_tenant VALUES (10,20,'SUPER_ADMIN',NULL),(30,20,'ADMIN',NULL),(31,20,'ADMIN',NULL),(32,20,'MEMBER',NULL),(40,21,'SUPER_ADMIN',NULL)");
         jdbc.update("INSERT INTO t_user VALUES (10,'owner','原超管',1,0),(30,'admin','新超管',1,0),(31,'other','另一管理员',1,0),(32,'member','成员',1,0),(40,'outsider','外部超管',1,0)");
         Configuration config = new Configuration();

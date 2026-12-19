@@ -70,6 +70,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/external/flows", "/api/v1/auth/external/flows/*/complete",
                                 "/api/v1/auth/external/flows/*/register", "/api/v1/auth/external/flows/*/continue-binding",
                                 "/api/v1/auth/external/flows/*/cancel", "/api/v1/auth/external/flows/*/acknowledge").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/v1/billing/webhooks/*").permitAll()
                         .requestMatchers("/api/v1/openai/**", "/api/v1/rerank").permitAll()
                         .requestMatchers(ignoreMatchers).permitAll()
                         .anyRequest().authenticated()

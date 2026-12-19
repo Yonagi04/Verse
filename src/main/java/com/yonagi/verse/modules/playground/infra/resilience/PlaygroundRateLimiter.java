@@ -32,6 +32,11 @@ public class PlaygroundRateLimiter {
     private final StringRedisTemplate redis;
 
     public void check(Long tenantId, Long serviceId) {
+        check(tenantId, serviceId, RPM, RPH);
+    }
+
+    /** 按租户套餐动态 RPM / RPH 原子检查分钟与小时窗口。 */
+    public void check(Long tenantId, Long serviceId, int rpm, int rph) {
         long second = System.currentTimeMillis() / 1000;
         long minute = second / 60;
         long hour = second / 3600;
@@ -40,7 +45,7 @@ public class PlaygroundRateLimiter {
         String prefix = "verse:playground:limit:" + tenantId + ":" + serviceId + ":";
         Long result = redis.execute(SCRIPT,
                 List.of(prefix + "m:" + minute, prefix + "h:" + hour),
-                String.valueOf(RPM), String.valueOf(RPH),
+                String.valueOf(rpm), String.valueOf(rph),
                 String.valueOf(minuteRetry + 1), String.valueOf(hourRetry + 1));
         if (Long.valueOf(1).equals(result)) throw new LimitException(PlaygroundErrorCodeEnum.RPM_LIMIT,
                 "PLAYGROUND_RPM", minuteRetry);

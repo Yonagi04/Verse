@@ -100,13 +100,13 @@ class TenantActivityLogMapperIntegrationTest {
         insert("other-tenant", 21L, sameTime.plusHours(1));
         insert("tenant-20-same-second", 20L, sameTime);
 
-        List<TenantActivityLogDO> first = mapper.selectTimeline(20L, null, null, 3);
+        List<TenantActivityLogDO> first = mapper.selectTimeline(20L, null, null, null, 3);
         assertEquals(List.of("tenant-20-same-second", "tenant-20-same-first", "tenant-20-older"),
                 first.stream().map(TenantActivityLogDO::getEventId).toList());
 
         TenantActivityLogDO cursorRow = first.get(1);
         List<TenantActivityLogDO> second = mapper.selectTimeline(
-                20L, cursorRow.getOccurredAt(), cursorRow.getId(), 3);
+                20L, null, cursorRow.getOccurredAt(), cursorRow.getId(), 3);
         assertEquals(List.of("tenant-20-older"),
                 second.stream().map(TenantActivityLogDO::getEventId).toList());
     }
@@ -120,19 +120,19 @@ class TenantActivityLogMapperIntegrationTest {
         jdbcTemplate.update(
                 "INSERT INTO t_user_tenant(user_id, tenant_id, left_at) VALUES (10, 20, NULL)");
 
-        TenantActivityLogDO currentMemberRow = mapper.selectTimeline(20L, null, null, 1).getFirst();
+        TenantActivityLogDO currentMemberRow = mapper.selectTimeline(20L, null, null, null, 1).getFirst();
         assertEquals("当前昵称", currentMemberRow.getCurrentActorNickname());
         assertEquals("快照昵称", currentMemberRow.getActorNickname());
 
         jdbcTemplate.update("UPDATE t_user SET nickname = '更新后昵称' WHERE username = 'alice'");
         session.clearCache();
-        TenantActivityLogDO renamedMemberRow = mapper.selectTimeline(20L, null, null, 1).getFirst();
+        TenantActivityLogDO renamedMemberRow = mapper.selectTimeline(20L, null, null, null, 1).getFirst();
         assertEquals("更新后昵称", renamedMemberRow.getCurrentActorNickname());
 
         jdbcTemplate.update(
                 "UPDATE t_user_tenant SET left_at = CURRENT_TIMESTAMP WHERE user_id = 10 AND tenant_id = 20");
         session.clearCache();
-        TenantActivityLogDO formerMemberRow = mapper.selectTimeline(20L, null, null, 1).getFirst();
+        TenantActivityLogDO formerMemberRow = mapper.selectTimeline(20L, null, null, null, 1).getFirst();
         assertNull(formerMemberRow.getCurrentActorNickname());
         assertEquals("快照昵称", formerMemberRow.getActorNickname());
     }

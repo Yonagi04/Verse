@@ -72,6 +72,7 @@ class CurrentTenantStateServiceTest {
     void switchUsesTenantMembershipUserLockOrderAndUpdatesBothRows() {
         Fixture fixture = fixture();
         TenantDO tenant = tenant(20L, "TEAM");
+        tenant.setPlanTier("STANDARD");
         UserTenantDO membership = membership(10L, 20L, "ADMIN");
         when(fixture.tenantMapper.selectActiveTenantForUpdate(20L)).thenReturn(tenant);
         when(fixture.userTenantMapper.selectActiveMembershipForUpdate(10L, 20L)).thenReturn(membership);
@@ -79,15 +80,33 @@ class CurrentTenantStateServiceTest {
         when(fixture.userMapper.updateCurrentTenant(10L, 20L)).thenReturn(1);
         when(fixture.userTenantMapper.touchLastAccessedAt(10L, 20L)).thenReturn(1);
 
-        CurrentTenantState result = fixture.service.switchTenant(10L, 20L);
+        CurrentTenantStateService.SwitchedTenant result = fixture.service.switchTenant(10L, 20L);
 
-        assertEquals("ADMIN", result.getRole());
+        assertEquals("ADMIN", result.role());
+        assertEquals("STANDARD", result.planTier());
         InOrder order = inOrder(fixture.tenantMapper, fixture.userTenantMapper, fixture.userMapper);
         order.verify(fixture.tenantMapper).selectActiveTenantForUpdate(20L);
         order.verify(fixture.userTenantMapper).selectActiveMembershipForUpdate(10L, 20L);
         order.verify(fixture.userMapper).selectActiveUserForUpdate(10L);
         order.verify(fixture.userMapper).updateCurrentTenant(10L, 20L);
         order.verify(fixture.userTenantMapper).touchLastAccessedAt(10L, 20L);
+    }
+
+    @Test
+    void switchPersonalTenantAlwaysResolvesEffectiveFreePlanTier() {
+        Fixture fixture = fixture();
+        TenantDO personal = tenant(30L, "PERSONAL");
+        personal.setPlanTier("PREMIUM");
+        when(fixture.tenantMapper.selectActiveTenantForUpdate(30L)).thenReturn(personal);
+        when(fixture.userTenantMapper.selectActiveMembershipForUpdate(10L, 30L))
+                .thenReturn(membership(10L, 30L, "SUPER_ADMIN"));
+        when(fixture.userMapper.selectActiveUserForUpdate(10L)).thenReturn(new UserDO());
+        when(fixture.userMapper.updateCurrentTenant(10L, 30L)).thenReturn(1);
+        when(fixture.userTenantMapper.touchLastAccessedAt(10L, 30L)).thenReturn(1);
+
+        CurrentTenantStateService.SwitchedTenant result = fixture.service.switchTenant(10L, 30L);
+
+        assertEquals("FREE", result.planTier());
     }
 
     @Test

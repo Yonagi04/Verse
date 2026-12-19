@@ -54,6 +54,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getServletPath();
+        // 支付商异步回调走渠道密码学验签，绝不因代理或上游附带无关 Authorization 头被 JWT 误拦。
+        if (path.startsWith("/api/v1/billing/webhooks/")) {
+            return true;
+        }
         // /ws 走 WebSocket 握手认证；/api/v1/openai/** 与 /api/v1/rerank 走 API Key 认证
         if (path.startsWith("/ws") || path.startsWith("/api/v1/openai/") || "/api/v1/rerank".equals(path)) {
             String token = extractToken(request);

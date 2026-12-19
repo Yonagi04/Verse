@@ -44,4 +44,9 @@ public interface ApiKeyMapper extends BaseMapper<ApiKeyDO> {
     /** 管理查询在 SQL 层同时约束创建者和租户。 */
     @Select("SELECT * FROM t_api_key WHERE tenant_id=#{tenantId} AND api_key_id=#{keyId} AND user_id=#{userId} FOR UPDATE")
     ApiKeyDO lockOwnedBudgetKey(@Param("tenantId") Long tenantId, @Param("keyId") Long keyId, @Param("userId") Long userId);
+
+    /** 统计租户内当前活跃且未过期的 API Key 总数（命中 idx_apikey_tenant_status_expires）。 */
+    @Select("SELECT COUNT(*) FROM t_api_key WHERE tenant_id=#{tenantId} AND status=1 "
+            + "AND (expires_at IS NULL OR expires_at > #{now})")
+    long countActiveKeysByTenant(@Param("tenantId") Long tenantId, @Param("now") Date now);
 }

@@ -197,6 +197,7 @@ class CostReconciliationNotificationsTest {
     void firstSnapshotPagesAdministratorsAndDeduplicatesTheSharedContact() {
         var tenant = new TenantDO();
         tenant.setName("team\r\nname");
+        tenant.setPlanTier("STANDARD");
         when(tenants.activeTenant(TENANT_ID)).thenReturn(tenant);
         when(recipients.reconciliationAdmins(TENANT_ID, 0L)).thenReturn(
                 LongStream.rangeClosed(1, 200).mapToObj(id -> recipient(id, "encrypted-email", null)).toList());
@@ -225,6 +226,7 @@ class CostReconciliationNotificationsTest {
     void invalidAndMissingContactsCreateAnEmptyStablePlanWithoutSending() {
         var tenant = new TenantDO();
         tenant.setName("test tenant");
+        tenant.setPlanTier("STANDARD");
         when(tenants.activeTenant(TENANT_ID)).thenReturn(tenant);
         when(recipients.reconciliationAdmins(TENANT_ID, 0L)).thenReturn(List.of(
                 recipient(1L, null, " "), recipient(2L, "invalid-email", "invalid-phone")));
@@ -277,6 +279,7 @@ class CostReconciliationNotificationsTest {
     void smsUsesOriginalTenantAndBatchAndDisabledChannelDoesNotSend() {
         var tenant = new TenantDO();
         tenant.setName("test tenant");
+        tenant.setPlanTier("PREMIUM");
         when(tenants.activeTenant(TENANT_ID)).thenReturn(tenant);
         when(recipients.reconciliationAdmins(TENANT_ID, 0L))
                 .thenReturn(List.of(recipient(USER_ID, null, "encrypted-contact")));
@@ -373,6 +376,41 @@ class CostReconciliationNotificationsTest {
         service.enqueue(1L);
         assertEquals(plan, batch.getRecipientsJson());
         verify(email, never()).send(any());
+    }
+
+    @Test
+    void planGateSkipsPrepareForFreeAndRejectsDisallowedChannelsAtVerifyTime() {
+        var freeSnap = new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                TENANT_ID, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.FREE,
+                0L, 1L, 1, null, null, 0, 1, 0);
+        var stdSnap = new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                TENANT_ID, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.STANDARD,
+                0L, 1L, 1, null, null, 0, 1, 0);
+
+        // 1. FREE 租户 prepare 直接返回 null，不生成快照、不发通知
+        batch.setRecipientsJson(null);
+        org.mockito.Mockito.doReturn(freeSnap).when(tenants).requireActiveTenant(TENANT_ID);
+        service.enqueue(1L);
+        assertNull(batch.getRecipientsJson());
+        verify(email, never()).send(any());
+
+        // 2. verify 阶段：FREE 租户拒绝；STANDARD 租户 SMS 拒绝，EMAIL 允许通过套餐检查
+        String emailReqId = snapshot(MessageChannel.EMAIL);
+        when(tenants.lockActiveTenantForShare(TENANT_ID)).thenReturn(freeSnap);
+        MessageSubmissionRespDTO freeVerify = service.verify(SCENE, emailReqId, attempt(MessageChannel.EMAIL));
+        assertEquals(MessageSubmissionStatus.REJECTED, freeVerify.status());
+        assertEquals("PLAN_CHANNEL_NOT_ALLOWED", freeVerify.errorCode());
+
+        String smsReqId = snapshot(MessageChannel.SMS);
+        when(tenants.lockActiveTenantForShare(TENANT_ID)).thenReturn(stdSnap);
+        MessageSubmissionRespDTO stdSmsVerify = service.verify(SCENE, smsReqId, attempt(MessageChannel.SMS));
+        assertEquals(MessageSubmissionStatus.REJECTED, stdSmsVerify.status());
+        assertEquals("PLAN_CHANNEL_NOT_ALLOWED", stdSmsVerify.errorCode());
+
+        String allowedEmailId = snapshot(MessageChannel.EMAIL);
+        when(records.lockAttempt(SCENE, allowedEmailId, USER_ID, TENANT_ID, attempt(MessageChannel.EMAIL)))
+                .thenReturn(true);
+        assertNull(service.verify(SCENE, allowedEmailId, attempt(MessageChannel.EMAIL)));
     }
 
     private CostAlertRecipient recipient(long id, String emailAddress, String phone) {

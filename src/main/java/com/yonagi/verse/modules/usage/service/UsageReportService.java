@@ -59,7 +59,11 @@ public class UsageReportService {
     public UsageReportRespDTO query(UserContext context, Long tenantId, UsageGranularity granularity,
                                     LocalDateTime from, LocalDateTime to, Long requestedUserId,
                                     Long apiKeyId, Long serviceId) {
-        UsageReportFilter filter=resolveFilter(context,tenantId,granularity,from,to,requestedUserId,apiKeyId,serviceId);
+        UsageReportFilter filter = resolveFilter(context, tenantId, granularity, from, to, requestedUserId, apiKeyId, serviceId);
+        return executeQuery(tenantId, granularity, filter);
+    }
+
+    private UsageReportRespDTO executeQuery(Long tenantId, UsageGranularity granularity, UsageReportFilter filter) {
         List<UsageAggregateRow> rows = aggregateMapper.summarizeHours(tenantId, filter.userId(), filter.apiKeyId(),
                 filter.serviceId(), filter.from(), filter.to());
         Map<LocalDateTime, Metrics> buckets = new HashMap<>();
@@ -204,11 +208,14 @@ public class UsageReportService {
     public UsageDashboardRespDTO dashboard(UserContext context, Long tenantId) {
         LocalDateTime now = LocalDateTime.now(SHANGHAI);
         LocalDateTime hourTo = now.truncatedTo(ChronoUnit.HOURS).plusHours(1);
-        UsageReportRespDTO hours = query(context, tenantId, UsageGranularity.HOUR, hourTo.minusHours(24), hourTo, null);
+        UsageReportRespDTO hours = executeQuery(tenantId, UsageGranularity.HOUR,
+                reportAccess.resolveDashboardFilter(context, tenantId, UsageGranularity.HOUR, hourTo.minusHours(24), hourTo));
         LocalDateTime dayFrom = now.toLocalDate().minusDays(6).atStartOfDay();
         LocalDateTime dayTo = now.toLocalDate().plusDays(1).atStartOfDay();
-        UsageReportRespDTO days = query(context, tenantId, UsageGranularity.DAY, dayFrom, dayTo, null);
-        UsageReportRespDTO today = query(context, tenantId, UsageGranularity.HOUR, now.toLocalDate().atStartOfDay(), hourTo, null);
+        UsageReportRespDTO days = executeQuery(tenantId, UsageGranularity.DAY,
+                reportAccess.resolveDashboardFilter(context, tenantId, UsageGranularity.DAY, dayFrom, dayTo));
+        UsageReportRespDTO today = executeQuery(tenantId, UsageGranularity.HOUR,
+                reportAccess.resolveDashboardFilter(context, tenantId, UsageGranularity.HOUR, now.toLocalDate().atStartOfDay(), hourTo));
         UsageDashboardRespDTO response = new UsageDashboardRespDTO();
         response.setToday(today.getTotal()); response.setRecent24Hours(hours); response.setRecent7Days(days);
         response.setUpdatedAt(LocalDateTime.now(SHANGHAI).toString());

@@ -34,6 +34,12 @@ public class ApiKeyBudgetState {
     /** 过期时间。 */
     private Date expiresAt;
 
+    /** Key 级 RPM 限流上限。 */
+    private Integer rateLimitRpm;
+
+    /** Key 级 TPM 限流上限。 */
+    private Integer rateLimitTpm;
+
     /** 是否启用成本限额。 */
     private Boolean costLimitEnabled;
 

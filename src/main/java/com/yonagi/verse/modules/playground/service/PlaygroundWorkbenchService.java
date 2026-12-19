@@ -45,6 +45,9 @@ import com.yonagi.verse.modules.llm.api.LlmForwardService;
 import com.yonagi.verse.modules.llm.api.CostLimitExceededException;
 import com.yonagi.verse.modules.llm.api.ChatMessage;
 import com.yonagi.verse.modules.llm.api.PricingResolverPort;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.usage.api.PricingSnapshot;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.codec.ServerSentEvent;
@@ -108,8 +111,8 @@ public class PlaygroundWorkbenchService {
     private final WorkbenchModelPricingAssembler modelPricingAssembler;
     private final Map<Long, Sinks.One<Boolean>> stops = new ConcurrentHashMap<>();
 
-    private void enabled(UserContext actor, Long tenant) {
-        playgroundAccess.requireEnabled(actor, tenant);
+    private TenantSnapshot enabled(UserContext actor, Long tenant) {
+        return playgroundAccess.requireEnabled(actor, tenant);
     }
     public List<ModelVO> models(UserContext actor, Long tenant) {
         return withCurrentPrices(tenant, modelMetadata(actor, tenant));
@@ -142,12 +145,26 @@ public class PlaygroundWorkbenchService {
     }
     @Transactional(rollbackFor = Exception.class)
     public WorkspaceVO create(UserContext actor, Long tenant, String kind, CreateReqDTO body) {
-        enabled(actor, tenant);
         requireKind(kind);
         if (body == null) {
             throw PlaygroundConfiguration.invalid();
         }
-        ConfigDTO config = PlaygroundConfiguration.normalize(body.getConfig());
+        // 仅 PRESET 首位锁租户行串行化预设配额，避免 fork -> create(GROUP) 与工作区行锁倒置。
+        TenantSnapshot snapshot = PRESET.equals(kind)
+                ? playgroundAccess.lockEnabledForUpdate(actor, tenant)
+                : enabled(actor, tenant);
+        TenantPlanEntitlement entitlement = snapshot.entitlement();
+        if (PRESET.equals(kind)) {
+            long currentPresets = workspaceMapper.selectCount(Wrappers.lambdaQuery(PlaygroundWorkspaceDO.class)
+                    .eq(PlaygroundWorkspaceDO::getTenantId, tenant)
+                    .eq(PlaygroundWorkspaceDO::getOwnerUserId, actor.getUserId())
+                    .eq(PlaygroundWorkspaceDO::getKind, PRESET)
+                    .eq(PlaygroundWorkspaceDO::getDelFlag, 0));
+            if (currentPresets >= entitlement.playgroundMaxPresetsPerMember()) {
+                throw new ClientException(TenantPlanErrorCodeEnum.PLAN_PLAYGROUND_PRESET_LIMIT_EXCEEDED);
+            }
+        }
+        ConfigDTO config = PlaygroundConfiguration.normalize(body.getConfig(), entitlement.playgroundMaxLanes());
         PlaygroundWorkspaceDO workspace = new PlaygroundWorkspaceDO();
         workspace.setWorkspaceId(SnowflakeIdUtil.nextId());
         workspace.setTenantId(tenant);
@@ -189,7 +206,7 @@ public class PlaygroundWorkbenchService {
     }
     @Transactional(rollbackFor = Exception.class)
     public WorkspaceVO update(UserContext actor, Long tenant, Long id, UpdateReqDTO body) {
-        enabled(actor, tenant);
+        TenantPlanEntitlement entitlement = enabled(actor, tenant).entitlement();
         if (body == null || body.getSuppliedFields() == null) {
             throw PlaygroundConfiguration.invalid();
         }
@@ -212,7 +229,17 @@ public class PlaygroundWorkbenchService {
         }
         PayloadDTO payload = payload(workspace);
         if (supplied.contains("config")) {
-            ConfigDTO config = PlaygroundConfiguration.normalize(body.getConfig());
+            int currentLanes = PRESET.equals(workspace.getKind())
+                    ? (payload.getVersions() == null || payload.getVersions().isEmpty()
+                            ? 1 : payload.getVersions().getLast().getConfig().getLanes().size())
+                    : (payload.getLanes() == null ? 1 : payload.getLanes().size());
+            int allowedLanes = Math.max(entitlement.playgroundMaxLanes(), currentLanes);
+            ConfigDTO config = PlaygroundConfiguration.normalize(body.getConfig(), allowedLanes);
+            if (config.getLanes().size() > entitlement.playgroundMaxLanes()
+                    && config.getLanes().size() > currentLanes) {
+                throw new ClientException("当前方案 PlayGround 最多支持 " + entitlement.playgroundMaxLanes() + " 栏并行对比，请精简栏位或升级方案",
+                        TenantPlanErrorCodeEnum.PLAN_PLAYGROUND_LANE_LIMIT_EXCEEDED);
+            }
             if (PRESET.equals(workspace.getKind())) {
                 payload.getVersions().add(version(config, workspace.getRevision() + 1));
             } else {
@@ -241,7 +268,7 @@ public class PlaygroundWorkbenchService {
     }
     @Transactional(rollbackFor = Exception.class)
     public RoundVO round(UserContext actor, Long tenant, Long id, String prompt, String key) {
-        enabled(actor, tenant);
+        TenantPlanEntitlement entitlement = enabled(actor, tenant).entitlement();
         String normalizedKey = uuid(key);
         if (prompt == null || prompt.isBlank() || prompt.length() > 100_000) {
             throw new ClientException(PlaygroundErrorCodeEnum.INVALID_PROMPT);
@@ -256,6 +283,10 @@ public class PlaygroundWorkbenchService {
         }
         idle(workspace);
         PayloadDTO payload = payload(workspace);
+        if (payload.getLanes().size() > entitlement.playgroundMaxLanes()) {
+            throw new ClientException("当前方案 PlayGround 最多支持 " + entitlement.playgroundMaxLanes() + " 栏并行对比，请精简栏位或升级方案",
+                    TenantPlanErrorCodeEnum.PLAN_PLAYGROUND_LANE_LIMIT_EXCEEDED);
+        }
         // 参数冲突属于整个配置错误；模型失效只影响该栏。
         for (LaneDTO lane : payload.getLanes()) {
             ResolvedModel resolved = availableModel(tenant, Long.valueOf(lane.getServiceId()));
@@ -344,7 +375,9 @@ public class PlaygroundWorkbenchService {
             ResolvedModel resolved = model(tenant, attempt.getServiceId());
             PlaygroundConfiguration.parameters(preparedSnapshot.getConfig(), caps(resolved));
             checkContext(resolved.model(), preparedRequest);
-            rateLimiter.check(tenant, attempt.getServiceId());
+            TenantPlanEntitlement streamEntitlement = enabled(actor, tenant).entitlement();
+            rateLimiter.check(tenant, attempt.getServiceId(),
+                    streamEntitlement.playgroundRpm(), streamEntitlement.playgroundRph());
             List<ChatMessage> messages = preparedRequest.getMessages().stream()
                     .map(message -> new ChatMessage(message.getRole(), message.getContent())).toList();
             preparedUpstream = forwardService.playgroundChatStream(actor, attempt.getServiceId(), messages,
@@ -515,7 +548,11 @@ public class PlaygroundWorkbenchService {
     }
     @Transactional(rollbackFor = Exception.class)
     public WorkspaceVO fork(UserContext actor, Long tenant, Long id, ForkReqDTO body) {
-        enabled(actor, tenant);
+        TenantPlanEntitlement entitlement = enabled(actor, tenant).entitlement();
+        if (!entitlement.playgroundVersionRestoreEnabled()) {
+            throw new ClientException("当前方案不支持 PlayGround 分组 Fork，请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
         if (body == null) {
             throw PlaygroundConfiguration.invalid();
         }
@@ -577,7 +614,11 @@ public class PlaygroundWorkbenchService {
     }
     @Transactional(rollbackFor = Exception.class)
     public WorkspaceVO restore(UserContext actor, Long tenant, Long id, int version) {
-        enabled(actor, tenant);
+        TenantPlanEntitlement entitlement = enabled(actor, tenant).entitlement();
+        if (!entitlement.playgroundVersionRestoreEnabled()) {
+            throw new ClientException("当前方案不支持 PlayGround 预设版本恢复，请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
         PlaygroundWorkspaceDO preset = owned(actor, tenant, id, true);
         if (!PRESET.equals(preset.getKind())) {
             throw PlaygroundConfiguration.invalid();

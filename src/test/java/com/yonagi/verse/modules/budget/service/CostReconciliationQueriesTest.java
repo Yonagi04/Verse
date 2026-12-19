@@ -270,6 +270,39 @@ class CostReconciliationQueriesTest {
                 () -> service.resolve(USER_ID, CODE, 3L, command)));
     }
 
+    @Test
+    void enforcesPlanReconciliationAvailabilityAndRetentionWindow() {
+        var freeSnap = new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                TENANT_ID, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.FREE,
+                0L, 1L, 1, null, null, 0, 1, 0);
+        when(access.requireActiveTenant(TENANT_ID)).thenReturn(freeSnap);
+        ClientException freeEx = assertThrows(ClientException.class,
+                () -> service.page(USER_ID, CODE, CostReconciliationQueries.State.PENDING, null));
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                freeEx.getErrorCode());
+
+        // STANDARD 支持对账但留存窗口 90 天：未封存拒绝、超过窗口拒绝、窗口内允许
+        var stdSnap = new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                TENANT_ID, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.STANDARD,
+                0L, 1L, 1, null, null, 0, 1, 0);
+        when(access.requireActiveTenant(TENANT_ID)).thenReturn(stdSnap);
+        scan.setState("RUNNING");
+        assertUnavailable(() -> service.page(USER_ID, CODE, CostReconciliationQueries.State.PENDING, null));
+
+        scan.setState("SEALED");
+        scan.setCutoffAt(LocalDateTime.now(java.time.ZoneId.of("Asia/Shanghai")).minusDays(120));
+        ClientException expiredWindow = assertThrows(ClientException.class,
+                () -> service.page(USER_ID, CODE, CostReconciliationQueries.State.PENDING, null));
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_USAGE_WINDOW_EXCEEDED.code(),
+                expiredWindow.getErrorCode());
+
+        scan.setCutoffAt(LocalDateTime.now(java.time.ZoneId.of("Asia/Shanghai")).minusDays(10));
+        when(cases.selectList(any())).thenReturn(List.of());
+        when(cases.count(1L, "PENDING")).thenReturn(0L);
+        when(cases.count(1L, "RESOLVED")).thenReturn(0L);
+        assertEquals(CODE, service.page(USER_ID, CODE, CostReconciliationQueries.State.PENDING, null).code());
+    }
+
     private CostReconciliationCaseDO pending(long id) {
         var row = new CostReconciliationCaseDO();
         row.setId(id);

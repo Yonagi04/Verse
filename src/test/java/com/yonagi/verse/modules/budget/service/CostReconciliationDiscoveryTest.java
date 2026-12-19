@@ -279,6 +279,39 @@ class CostReconciliationDiscoveryTest {
         verify(tracking).queueLateAutomatic(invocation,row);
     }
 
+    @Test
+    void freePlanSkipsCaseCreationAndReplaysOnlyUnappliedStagedSettlement() {
+        TenantPlanBudgetPolicy planPolicy = mock(TenantPlanBudgetPolicy.class);
+        CostReconciliationDiscovery gated = new CostReconciliationDiscovery(
+                mock(CostBudgetService.class), tenants, mock(LlmCostBudgetLedger.class),
+                invocations, settlements, attempts, barrier, signals, scans, batches, cases,
+                new ReconciliationEvidence(new CostCalculator()), events, tracking, planPolicy);
+        when(planPolicy.isReconciliationEnabled(7L)).thenReturn(false);
+
+        // 1. unapplied=true：标记 CLEAR，不建 Case/Batch，但发内部 Outbox 重放事件避免暂存堆积
+        invocation.setState("FINALIZING");
+        var unapplied = settlement("CALCULATED", false);
+        when(settlements.lockEvent("event")).thenReturn(unapplied);
+        assertTrue(gated.classify(page, invocation, false));
+        assertEquals("CLEAR", invocation.getReconciliationDisposition());
+        verify(cases, never()).insert(any(CostReconciliationCaseDO.class));
+        var eventCaptor = ArgumentCaptor.forClass(CostReconciliationEvent.class);
+        verify(events).publish(eventCaptor.capture(), eq(7L));
+        assertEquals("cost-reconciliation-free-replay-event", eventCaptor.getValue().getEventId());
+        assertEquals("event", eventCaptor.getValue().getStagedEventId());
+
+        // 2. unapplied=false（仅 attempt 存在、无未应用结算）：直接 CLEAR 且不发布重放事件
+        clearInvocations(events);
+        invocation.setReconciliationDisposition("TRACKING");
+        invocation.setState("RUNNING");
+        when(settlements.lockEvent("event")).thenReturn(null);
+        when(attempts.latest("request")).thenReturn(attempt());
+        assertTrue(gated.classify(page, invocation, false));
+        assertEquals("CLEAR", invocation.getReconciliationDisposition());
+        verify(cases, never()).insert(any(CostReconciliationCaseDO.class));
+        verifyNoInteractions(events);
+    }
+
     private CostReconciliationCaseDO expiryFixture() {
         var row = automatic();
         invocation.setReconciliationDisposition("CASE");

@@ -118,6 +118,7 @@ public class LlmStreamForwardOrchestrator {
             config.put("maxTokens", parameters.get("max_tokens"));
         }
         UpstreamProtocol protocol = modelResolver.protocolFor(service, ModelOperation.CHAT_COMPLETIONS);
+        guard.requirePlanAllows(tenant, ModelOperation.CHAT_COMPLETIONS, protocol);
         body.putAll(PlaygroundModelParameterPolicy.parameters(config,
                 PlaygroundModelParameterPolicy.capabilities(service.getProviderSettings(), protocol)));
         // 原生适配器有严格字段白名单，不能携带 OpenAI 专用 stream_options。
@@ -136,6 +137,7 @@ public class LlmStreamForwardOrchestrator {
         String model = guard.requireModelAlias(body);
         LlmServiceDO service = modelResolver.resolve(tenant.tenantId(), model);
         UpstreamProtocol protocol = modelResolver.protocolFor(service, ModelOperation.RESPONSES);
+        guard.requirePlanAllows(tenant, ModelOperation.RESPONSES, protocol);
         String requestBody = guard.apiOutputBody(service, body, ModelOperation.RESPONSES);
         RateLimitContext rateCtx = guard.buildRateContext(ctx, tenant, service);
         costBudgetService.check(ctx, service.getServiceId());
@@ -223,6 +225,8 @@ public class LlmStreamForwardOrchestrator {
                                                          String requestId, Instant requestStartedAt,
                                                          InvocationSource source) {
         modelResolver.requireBinding(service, ModelOperation.CHAT_COMPLETIONS);
+        UpstreamProtocol protocol = modelResolver.protocolFor(service, ModelOperation.CHAT_COMPLETIONS);
+        guard.requirePlanAllows(tenant, ModelOperation.CHAT_COMPLETIONS, protocol);
         String requestBody = source == InvocationSource.API_KEY
                 ? guard.apiOutputBody(service, body, ModelOperation.CHAT_COMPLETIONS) : body;
         RateLimitContext rateCtx = guard.buildRateContext(ctx, tenant, service);
@@ -236,10 +240,10 @@ public class LlmStreamForwardOrchestrator {
         }
 
         ForwardContext forwardContext = guard.buildForwardContext(
-                service, requestBody, ModelOperation.CHAT_COMPLETIONS,
-                modelResolver.protocolFor(service, ModelOperation.CHAT_COMPLETIONS));
+                tenant, service, requestBody, ModelOperation.CHAT_COMPLETIONS, protocol);
 
-        boolean auditEnabled = Integer.valueOf(1).equals(tenant.auditEnabled());
+        boolean auditEnabled = Integer.valueOf(1).equals(tenant.auditEnabled())
+                && tenant.entitlement().auditEnabled();
 
         costBudgetService.begin(ctx, service.getServiceId(), requestId, requestStartedAt, BudgetInvocationMode.STREAM);
         try {

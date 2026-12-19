@@ -31,6 +31,11 @@ public class TenantInfoRespDTO {
     private String type;
 
     /**
+     * 租户生效套餐等级：FREE / STANDARD / PREMIUM
+     */
+    private String planTier;
+
+    /**
      * 租户简介
      */
     private String description;

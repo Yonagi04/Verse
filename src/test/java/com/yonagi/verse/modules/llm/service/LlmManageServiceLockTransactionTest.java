@@ -11,6 +11,7 @@ import com.yonagi.verse.common.util.AesUtil;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.llm.api.LlmManageErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelBudgetConfigPort;
+import com.yonagi.verse.modules.llm.api.PricingConfigReqDTO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
@@ -19,6 +20,7 @@ import com.yonagi.verse.modules.llm.web.dto.LlmServiceUpdateReqDTO;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import com.yonagi.verse.modules.tenant.api.TenantActivityPort;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -112,6 +114,10 @@ class LlmManageServiceLockTransactionTest {
         when(userDirectory.lockActiveUserForShare(1L))
                 .thenReturn(Optional.of(new UserDirectoryPort.UserProfileView(
                         1L, "admin", "管理员", null, 1, 0, 2L)));
+        TenantAccessPort.TenantSnapshot snapshot = new TenantAccessPort.TenantSnapshot(2L, "team", "TEAM",
+                com.yonagi.verse.modules.tenant.api.TenantPlanTier.STANDARD, 0L, 1L, 1, null, null, 0, 1, 0);
+        when(tenantAccess.lockActiveTenantForUpdate(2L)).thenReturn(snapshot);
+        when(tenantAccess.lockActiveTenantForShare(2L)).thenReturn(snapshot);
         when(aesUtil.encrypt("sk-plain")).thenReturn("encrypted-key");
     }
 
@@ -144,7 +150,7 @@ class LlmManageServiceLockTransactionTest {
                 def -> def.getIsolationLevel() == TransactionDefinition.ISOLATION_READ_COMMITTED));
         order.verify(costConfiguration).requireAdmin(2L, 1L);
         order.verify(userDirectory).lockActiveUserForShare(1L);
-        order.verify(llmServiceMapper).selectCount(any());
+        order.verify(llmServiceMapper, org.mockito.Mockito.times(2)).selectCount(any());
         order.verify(llmServiceMapper).insert(any(LlmServiceDO.class));
         order.verify(txManager).commit(any());
         order.verify(lock).isHeldByCurrentThread();
@@ -325,6 +331,100 @@ class LlmManageServiceLockTransactionTest {
             logger.detachAppender(appender);
             appender.stop();
         }
+    }
+
+    @Test
+    void downgradedTenantUpdateAllowsPreservedPeakPricingAndRejectsModifiedPeakPricing() {
+        when(llmServiceMapper.selectOne(any())).thenReturn(existingService("GPT-4o"));
+        when(llmServiceMapper.update(any())).thenReturn(1);
+        when(capabilityMapper.selectList(any())).thenReturn(java.util.List.of());
+
+        PricingConfigReqDTO pricing = new PricingConfigReqDTO();
+        pricing.setEnabled(true);
+        pricing.setBillingMode("TOKEN");
+        PricingConfigReqDTO.PeakPeriodReqDTO peak = new PricingConfigReqDTO.PeakPeriodReqDTO();
+        peak.setWeekdays(java.util.List.of(1, 5));
+        peak.setStartTime("09:00");
+        peak.setEndTime("18:00");
+        pricing.setPeakPeriods(java.util.List.of(peak));
+
+        LlmServiceUpdateReqDTO update = new LlmServiceUpdateReqDTO();
+        update.setDescription("仅更新描述");
+        update.setPricing(pricing);
+
+        // 标准版（peakPricingEnabled=false）携带未改动存量分时段定价 -> 差量放行
+        when(pricingService.preservesExistingPeakPeriods(2L, 3L, pricing)).thenReturn(true);
+        assertTrue(service.updateLlmService(1L, 2L, 3L, update));
+
+        // 改动/新增分时段定价 -> 拒绝并抛 PLAN_FEATURE_NOT_AVAILABLE
+        when(pricingService.preservesExistingPeakPeriods(2L, 3L, pricing)).thenReturn(false);
+        ClientException ex = assertThrows(ClientException.class,
+                () -> service.updateLlmService(1L, 2L, 3L, update));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(), ex.getErrorCode());
+    }
+
+    @Test
+    void addAndUpdateEnforceModelCountLimitRateLimitAndFallbackPlanGates() {
+        TenantAccessPort.TenantSnapshot freeSnap = new TenantAccessPort.TenantSnapshot(
+                2L, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.FREE,
+                0L, 1L, 1, null, null, 0, 0, 0);
+        when(tenantAccess.lockActiveTenantForUpdate(2L)).thenReturn(freeSnap);
+
+        // 1. 新增模型达到免费版上限（5）拒绝
+        when(llmServiceMapper.selectCount(any())).thenReturn(5L);
+        ClientException countEx = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, validAddRequest("m-cap")));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_LLM_SERVICE_LIMIT_EXCEEDED.code(), countEx.getErrorCode());
+
+        // 2. 免费版新增模型开启模型级限流被拒绝；新增分时段定价被拒绝
+        when(llmServiceMapper.selectCount(any())).thenReturn(1L);
+        LlmServiceAddReqDTO withRpm = validAddRequest("m-rpm");
+        withRpm.setRpm(10);
+        ClientException freeRpm = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, withRpm));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(), freeRpm.getErrorCode());
+
+        LlmServiceAddReqDTO withPeak = validAddRequest("m-peak");
+        PricingConfigReqDTO peakCfg = new PricingConfigReqDTO();
+        peakCfg.setEnabled(true);
+        peakCfg.setBillingMode("TOKEN");
+        PricingConfigReqDTO.PeakPeriodReqDTO period = new PricingConfigReqDTO.PeakPeriodReqDTO();
+        period.setWeekdays(java.util.List.of(1));
+        period.setStartTime("09:00");
+        period.setEndTime("18:00");
+        peakCfg.setPeakPeriods(java.util.List.of(period));
+        withPeak.setPricing(peakCfg);
+        ClientException freePeak = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, withPeak));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(), freePeak.getErrorCode());
+
+        // 3. 标准版模型级 RPM/TPM 超过上限拒绝
+        TenantAccessPort.TenantSnapshot stdSnap = new TenantAccessPort.TenantSnapshot(
+                2L, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.STANDARD,
+                0L, 1L, 1, null, null, 0, 0, 0);
+        when(tenantAccess.lockActiveTenantForUpdate(2L)).thenReturn(stdSnap);
+        LlmServiceAddReqDTO overRpm = validAddRequest("m-over-rpm");
+        overRpm.setRpm(1000);
+        ClientException overRpmEx = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, overRpm));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP.code(), overRpmEx.getErrorCode());
+
+        LlmServiceAddReqDTO overTpm = validAddRequest("m-over-tpm");
+        overTpm.setTpm(2_000_000);
+        ClientException overTpmEx = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, overTpm));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP.code(), overTpmEx.getErrorCode());
+
+        // 4. 免费版编辑模型尝试新增 Fallback 被拒绝
+        when(tenantAccess.lockActiveTenantForUpdate(2L)).thenReturn(freeSnap);
+        when(tenantAccess.lockActiveTenantForShare(2L)).thenReturn(freeSnap);
+        when(llmServiceMapper.selectOne(any())).thenReturn(existingService("GPT-4o"));
+        when(capabilityMapper.selectList(any())).thenReturn(java.util.List.of());
+        LlmServiceUpdateReqDTO addFallback = new LlmServiceUpdateReqDTO();
+        addFallback.setFallbackServiceId(99L);
+        ClientException fbEx = assertThrows(ClientException.class,
+                () -> service.updateLlmService(1L, 2L, 3L, addFallback));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(), fbEx.getErrorCode());
     }
 
     private LlmServiceAddReqDTO validAddRequest(String name) {

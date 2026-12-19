@@ -53,7 +53,8 @@ public class RerankController {
         int status = "A000800".equals(code) ? 404
                 : "A000801".equals(code) ? 401
                 : "A000802".equals(code) ? 429
-                : "A000806".equals(code) ? 413
+                : "A001809".equals(code) ? 403
+                : ("A000806".equals(code) || "A001811".equals(code)) ? 413
                 : code.startsWith("C") ? 502 : 400;
         OpenAiErrorRespDTO<OpenAiErrorRespDTO.DetailDTO> envelope =
                 OpenAiErrorRespDTO.gatewayError(e.getErrorMessage(), code);

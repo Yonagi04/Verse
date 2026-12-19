@@ -8,20 +8,16 @@ import com.yonagi.verse.modules.llm.domain.RateLimiter;
 import com.yonagi.verse.modules.tenant.api.TenantRateLimitInvalidator;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.redisson.api.RRateLimiter;
-import org.redisson.api.RateIntervalUnit;
-import org.redisson.api.RateType;
-import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 限流实现 — RPM 硬限流用 Redisson {@link RRateLimiter}（请求前精确拦截），
- * TPM 软限流用 Redis 计数器（请求前读、请求后结算），三级维度（租户 → Key → 模型）。
- *
- * @author Yonagi
+ * 限流实现 — RPM 硬限流采用 1-RTT 原子 Redis Lua 分钟窗口脚本（动态上限由 {@code ARGV} 传入，
+ * 升级与改库降级 0 延迟生效），TPM 软限流采用 Redis 分钟计数器，三级维度（租户 → Key → 模型）。
  */
 @Slf4j
 @Component
@@ -32,12 +28,19 @@ public class RedisRateLimiter implements RateLimiter, TenantRateLimitInvalidator
     private static final String DIM_KEY = "key";
     private static final String DIM_MODEL = "model";
 
-    /**
-     * TPM 计数窗口 TTL（秒）：epoch 分钟粒度下，2 分钟足够覆盖跨分钟边界
-     */
-    private static final int TPM_WINDOW_TTL_SECONDS = 120;
+    /** 分钟级计数窗口 TTL（秒）：2 分钟足够覆盖跨分钟边界且无历史键残留。 */
+    private static final int WINDOW_TTL_SECONDS = 120;
 
-    private final RedissonClient redissonClient;
+    private static final DefaultRedisScript<Long> RPM_ACQUIRE_SCRIPT = new DefaultRedisScript<>("""
+            local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+            if current >= tonumber(ARGV[1]) then return 0 end
+            local nextVal = redis.call('INCR', KEYS[1])
+            if nextVal == 1 then
+              redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+            end
+            return 1
+            """, Long.class);
+
     private final StringRedisTemplate stringRedisTemplate;
 
     @Override
@@ -56,16 +59,10 @@ public class RedisRateLimiter implements RateLimiter, TenantRateLimitInvalidator
 
     @Override
     public void invalidateTenantRpm(Long tenantId) {
-        if (tenantId == null) {
-            return;
-        }
-        redissonClient.getRateLimiter(
-                RedisKeyConstant.RATE_LIMIT_RPM_KEY + DIM_TENANT + ":" + tenantId).delete();
+        // RPM 上限已由 Lua 脚本每次请求动态通过 ARGV 传入，变更立即生效；无需删除历史窗口键。
     }
 
-    /**
-     * 单维度检查：RPM 硬限流（请求前扣减）+ TPM 软限流（读已结算计数），任一超限抛 A000802。
-     */
+    /** 单维度检查：RPM 硬限流（请求前原子校验并扣减）+ TPM 软限流（读已结算计数），任一超限抛 A000802。 */
     private void checkDimension(String dimension, Long id, Integer rpm, Integer tpm) {
         if (id == null) {
             return;
@@ -79,23 +76,23 @@ public class RedisRateLimiter implements RateLimiter, TenantRateLimitInvalidator
     }
 
     private boolean tryAcquireRpm(String dimension, Long id, int rpm) {
-        RRateLimiter rateLimiter = redissonClient.getRateLimiter(
-                RedisKeyConstant.RATE_LIMIT_RPM_KEY + dimension + ":" + id);
-        rateLimiter.trySetRate(RateType.OVERALL, rpm, 1, RateIntervalUnit.MINUTES);
-        return rateLimiter.tryAcquire();
+        String key = RedisKeyConstant.RATE_LIMIT_RPM_KEY + dimension + ":" + id + ":" + epochMinute();
+        Long allowed = stringRedisTemplate.execute(RPM_ACQUIRE_SCRIPT, List.of(key),
+                String.valueOf(rpm), String.valueOf(WINDOW_TTL_SECONDS));
+        return Long.valueOf(1L).equals(allowed);
     }
 
     private long currentTpm(String dimension, Long id) {
         String key = RedisKeyConstant.RATE_LIMIT_TPM_KEY + dimension + ":" + id + ":" + epochMinute();
         String value = stringRedisTemplate.opsForValue().get(key);
         if (value == null) {
-            return 0;
+            return 0L;
         }
         try {
             return Long.parseLong(value);
         } catch (NumberFormatException e) {
             log.warn("[llm-ratelimit] TPM 计数非数值: key={}, value={}", key, value);
-            return 0;
+            return 0L;
         }
     }
 
@@ -105,10 +102,10 @@ public class RedisRateLimiter implements RateLimiter, TenantRateLimitInvalidator
         }
         String key = RedisKeyConstant.RATE_LIMIT_TPM_KEY + dimension + ":" + id + ":" + epochMinute();
         stringRedisTemplate.opsForValue().increment(key, totalTokens);
-        stringRedisTemplate.expire(key, TPM_WINDOW_TTL_SECONDS, TimeUnit.SECONDS);
+        stringRedisTemplate.expire(key, WINDOW_TTL_SECONDS, TimeUnit.SECONDS);
     }
 
     private long epochMinute() {
-        return System.currentTimeMillis() / 60000;
+        return System.currentTimeMillis() / 60_000L;
     }
 }

@@ -15,6 +15,8 @@ import com.yonagi.verse.common.constant.RedisKeyConstant;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantInviteDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantInviteMapper;
 import com.yonagi.verse.modules.tenant.web.dto.TenantInviteReqDTO;
@@ -68,18 +70,22 @@ public class TenantInviteService {
 
     @Transactional(rollbackFor = Exception.class)
     public TenantInviteRespDTO inviteUser(Long userId, Long tenantId, TenantInviteReqDTO requestParam) {
+        TenantDO tenantDO = validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.INVITE_CODE_CAN_NOT_GENE);
+        Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
+        if (!isJoinedTenant) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
+        }
+        TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenantDO.getType(), tenantDO.getPlanTier());
+        int effectiveDailyLimit = maxInviteCodePerDay == null
+                ? entitlement.maxInviteCodesPerDay()
+                : Math.min(maxInviteCodePerDay, entitlement.maxInviteCodesPerDay());
+
         LambdaQueryWrapper<TenantInviteDO> queryWrapper = Wrappers.lambdaQuery(TenantInviteDO.class)
                 .eq(TenantInviteDO::getTenantId, tenantId)
                 .ge(TenantInviteDO::getCreateTime, getStartOfToday());
         Long count = tenantInviteMapper.selectCount(queryWrapper);
-        if (count >= maxInviteCodePerDay) {
+        if (count >= effectiveDailyLimit) {
             throw new ClientException(TenantErrorCodeEnum.INVITE_CODE_GENE_PER_DAY_LIMIT);
-        }
-
-        validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.INVITE_CODE_CAN_NOT_GENE);
-        Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
-        if (!isJoinedTenant) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
         }
 
         String inviteCode = generateInviteCode();

@@ -7,6 +7,9 @@ import com.yonagi.verse.common.enums.RoleEnum;
 import com.yonagi.verse.modules.tenant.api.TenantActivityTargetType;
 import com.yonagi.verse.modules.tenant.api.TenantActivityType;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
+import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
 import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
@@ -43,6 +46,10 @@ public class TenantAdminTransferService {
         var targetUser = userDirectory.lockActiveUserForUpdate(targetId).orElse(null);
         if (targetUser == null) {
             throw invalidTransfer();
+        }
+        if (TenantPlanPolicy.effectiveTier(tenant.getType(), tenant.getPlanTier()) == TenantPlanTier.FREE
+                && tenantMapper.countOwnedFreeTeamTenants(targetId) >= TenantPlanPolicy.MAX_OWNED_FREE_TEAM_TENANTS) {
+            throw new ClientException(TenantPlanErrorCodeEnum.PLAN_FREE_TEAM_LIMIT_EXCEEDED);
         }
         if (membershipMapper.transferSuperAdminRoles(tenantId, operatorId, targetId) != 2
                 || tenantMapper.transferOwner(tenantId, operatorId, targetId) != 1) {

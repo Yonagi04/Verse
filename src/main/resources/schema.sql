@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS `t_tenant` (
     `settings_version` BIGINT NOT NULL DEFAULT 0 COMMENT '整份租户设置并发版本',
     `name`        VARCHAR(100) NOT NULL COMMENT '租户名称',
     `type`        VARCHAR(20)  NOT NULL COMMENT '类型：PERSONAL / TEAM',
+    `plan_tier`   VARCHAR(20)  NOT NULL DEFAULT 'FREE' COMMENT '租户套餐等级：FREE / STANDARD / PREMIUM',
+    `plan_version` BIGINT      NOT NULL DEFAULT 0 COMMENT '租户套餐并发版本号',
+    `plan_updated_at` DATETIME DEFAULT NULL COMMENT '租户套餐最近变更时间',
+    `plan_expire_at`  DATETIME DEFAULT NULL COMMENT '租户套餐到期时间（预留付费订阅）',
     `owner_id`    BIGINT       NOT NULL COMMENT '租户所有者用户ID，团队租户随超管交接更新',
     `description` VARCHAR(255) DEFAULT NULL COMMENT '租户描述',
     `logo`        VARCHAR(512) DEFAULT NULL COMMENT '租户Logo在S3中的objectKey',
@@ -60,7 +64,8 @@ CREATE TABLE IF NOT EXISTS `t_tenant` (
     `del_flag`    TINYINT      NOT NULL DEFAULT 0 COMMENT '逻辑删除',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_tenant_id` (`tenant_id`),
-    KEY `idx_owner_id` (`owner_id`)
+    KEY `idx_owner_id` (`owner_id`),
+    KEY `idx_owner_type_plan_status` (`owner_id`, `type`, `plan_tier`, `status`, `del_flag`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='租户表';
 
 -- ============================================
@@ -124,7 +129,8 @@ CREATE TABLE IF NOT EXISTS `t_api_key` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_api_key` (`api_key`),
     UNIQUE KEY `uk_api_key_id` (`api_key_id`),
-    KEY `idx_user_tenant` (`user_id`, `tenant_id`)
+    KEY `idx_user_tenant` (`user_id`, `tenant_id`),
+    KEY `idx_apikey_tenant_status_expires` (`tenant_id`, `status`, `expires_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='API Key表';
 
 -- ============================================
@@ -1557,3 +1563,112 @@ CREATE TABLE IF NOT EXISTS t_skill_favorite (
     KEY idx_fav_folder_saved (user_id,folder_id,saved_at,favorite_id),
     CONSTRAINT ck_fav_folder_nonnegative CHECK (folder_id >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='个人Skill收藏关系';
+
+-- Verse SaaS 支付订单、回调事件幂等审计与租户套餐履约幂等账本
+CREATE TABLE IF NOT EXISTS `t_billing_order` (
+    `id`                    BIGINT       NOT NULL AUTO_INCREMENT COMMENT '自增主键',
+    `order_no`              VARCHAR(32)  NOT NULL COMMENT '商户业务唯一订单号（作为渠道 out_trade_no）',
+    `tenant_id`             BIGINT       NOT NULL COMMENT '所属团队租户业务ID',
+    `operator_id`           BIGINT       NOT NULL COMMENT '发起支付的管理员用户ID',
+    `client_request_id`     VARCHAR(64)  NOT NULL COMMENT '客户端幂等请求标识',
+    `order_type`            VARCHAR(16)  NOT NULL COMMENT '订单类型：UPGRADE / RENEW',
+    `from_plan_tier`        VARCHAR(20)  NOT NULL COMMENT '下单时租户原套餐快照',
+    `target_plan_tier`      VARCHAR(20)  NOT NULL COMMENT '目标购买套餐等级：STANDARD / PREMIUM',
+    `billing_cycle`         VARCHAR(16)  NOT NULL COMMENT '计费周期：MONTHLY / YEARLY',
+    `expected_plan_version` BIGINT       NOT NULL COMMENT '下单时租户套餐并发版本快照',
+    `provider`              VARCHAR(24)  NOT NULL COMMENT '支付供应商：ALIPAY / STRIPE',
+    `currency`              VARCHAR(8)   NOT NULL COMMENT 'ISO-4217 货币编码：CNY / USD',
+    `amount_minor`          BIGINT       NOT NULL COMMENT '应付金额（最小货币单位整数，如分/美分）',
+    `paid_amount_minor`     BIGINT       DEFAULT NULL COMMENT '渠道回传实付金额（最小货币单位整数）',
+    `status`                VARCHAR(24)  NOT NULL COMMENT '订单状态：INIT/PENDING/PAID/FULFILLED/CANCELED/EXPIRED/FAILED/REFUND_REQUIRED/REFUNDING/REFUNDED',
+    `active_tenant_id`      BIGINT GENERATED ALWAYS AS (IF(`status` IN ('INIT', 'PENDING'), `tenant_id`, NULL)) STORED COMMENT '活跃未终态订单租户唯一约束生成列',
+    `provider_session_id`   VARCHAR(128) DEFAULT NULL COMMENT '渠道预下单或收银台会话ID',
+    `provider_trade_no`     VARCHAR(128) DEFAULT NULL COMMENT '渠道支付成交流水号（空白统一存 NULL）',
+    `checkout_type`         VARCHAR(24)  DEFAULT NULL COMMENT '收银交互类型：REDIRECT_URL / QR_CODE',
+    `checkout_payload`      TEXT         DEFAULT NULL COMMENT '收银台拉起载荷（进入终态后置 NULL）',
+    `expires_at`            DATETIME     NOT NULL COMMENT '订单支付截止时间（上海时间）',
+    `paid_at`               DATETIME     DEFAULT NULL COMMENT '渠道支付成功时间（上海时间）',
+    `fulfilled_at`          DATETIME     DEFAULT NULL COMMENT '租户套餐履约完成时间（上海时间）',
+    `closed_at`             DATETIME     DEFAULT NULL COMMENT '取消、过期或失败关单时间（上海时间）',
+    `failure_code`          VARCHAR(64)  DEFAULT NULL COMMENT '失败或需人工退款原因码',
+    `retry_count`           INT          NOT NULL DEFAULT 0 COMMENT '补偿重试次数',
+    `next_retry_at`         DATETIME     DEFAULT NULL COMMENT '下次允许补偿重试时间（指数退避，终态置 NULL）',
+    `version`               BIGINT       NOT NULL DEFAULT 0 COMMENT '乐观锁版本号',
+    `create_time`           DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `update_time`           DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_order_no` (`order_no`),
+    UNIQUE KEY `uk_tenant_client_req` (`tenant_id`, `client_request_id`),
+    UNIQUE KEY `uk_provider_trade_no` (`provider`, `provider_trade_no`),
+    UNIQUE KEY `uk_active_tenant` (`active_tenant_id`),
+    KEY `idx_tenant_create_id` (`tenant_id`, `create_time`, `id`),
+    KEY `idx_status_retry` (`status`, `next_retry_at`, `id`),
+    KEY `idx_provider_session` (`provider`, `provider_session_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='租户套餐支付订单表（财务审计主表，禁删）';
+
+CREATE TABLE IF NOT EXISTS `t_billing_webhook_event` (
+    `id`                BIGINT        NOT NULL AUTO_INCREMENT COMMENT '自增主键',
+    `provider`          VARCHAR(24)   NOT NULL COMMENT '支付供应商编码',
+    `provider_event_id` VARCHAR(128)  NOT NULL COMMENT '渠道唯一事件ID（如 notify_id / evt_xxx）',
+    `event_type`        VARCHAR(64)   NOT NULL COMMENT '渠道事件类型',
+    `order_no`          VARCHAR(32)   DEFAULT NULL COMMENT '关联本地商户订单号',
+    `provider_trade_no` VARCHAR(128)  DEFAULT NULL COMMENT '事件携带的渠道成交流水号',
+    `process_status`    VARCHAR(24)   NOT NULL COMMENT '事件处理状态：RECEIVED / PROCESSED / IGNORED / FAILED',
+    `payload_digest`    CHAR(64)      NOT NULL COMMENT '原始回调报文 SHA-256 摘要',
+    `summary_json`      VARCHAR(1024) DEFAULT NULL COMMENT '脱敏后的核心业务字段摘要 JSON',
+    `error_message`     VARCHAR(255)  DEFAULT NULL COMMENT '处理失败摘要原因',
+    `processed_at`      DATETIME      DEFAULT NULL COMMENT '事件完成处理时间',
+    `create_time`       DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '接收时间',
+    `update_time`       DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_provider_event` (`provider`, `provider_event_id`),
+    KEY `idx_order_no` (`order_no`),
+    KEY `idx_status_create_id` (`process_status`, `create_time`, `id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='支付异步回调验签事件幂等审计表';
+
+CREATE TABLE IF NOT EXISTS `t_tenant_plan_fulfillment` (
+    `id`                   BIGINT      NOT NULL AUTO_INCREMENT COMMENT '自增主键',
+    `order_no`             VARCHAR(32) NOT NULL COMMENT '关联支付订单号（严格单次履约唯一键）',
+    `status`               VARCHAR(24) NOT NULL DEFAULT 'FULFILLED' COMMENT '履约记录状态：FULFILLED / ABORTED_FOR_REFUND',
+    `tenant_id`            BIGINT      NOT NULL COMMENT '目标团队租户业务ID',
+    `operator_id`          BIGINT      NOT NULL COMMENT '发起支付的管理员用户ID',
+    `order_type`           VARCHAR(16) NOT NULL COMMENT '履约类型：UPGRADE / RENEW',
+    `from_plan_tier`       VARCHAR(20) NOT NULL COMMENT '履约前租户生效套餐',
+    `target_plan_tier`     VARCHAR(20) NOT NULL COMMENT '履约后目标套餐',
+    `billing_cycle`        VARCHAR(16) NOT NULL COMMENT '计费周期：MONTHLY / YEARLY',
+    `previous_expire_at`   DATETIME    DEFAULT NULL COMMENT '履约前套餐到期时间',
+    `new_expire_at`        DATETIME    DEFAULT NULL COMMENT '履约后新套餐到期时间（仅 FULFILLED 有值）',
+    `applied_plan_version` BIGINT      DEFAULT NULL COMMENT '本次履约写入后的租户套餐版本号（仅 FULFILLED 有值）',
+    `create_time`          DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '履约完成时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_order_no` (`order_no`),
+    KEY `idx_tenant_create` (`tenant_id`, `create_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='租户套餐付费履约幂等账本表';
+
+CREATE TABLE IF NOT EXISTS `t_billing_refund` (
+    `id`                       BIGINT       NOT NULL AUTO_INCREMENT COMMENT '自增主键',
+    `refund_no`                VARCHAR(32)  NOT NULL COMMENT '系统唯一退款单号（作为渠道幂等键 out_request_no / Idempotency-Key）',
+    `order_no`                 VARCHAR(32)  NOT NULL COMMENT '关联商户支付订单号',
+    `tenant_id`                BIGINT       NOT NULL COMMENT '所属团队租户业务ID',
+    `provider`                 VARCHAR(24)  NOT NULL COMMENT '支付供应商：ALIPAY / STRIPE',
+    `target_provider_trade_no` VARCHAR(128) NOT NULL COMMENT '目标退款的渠道支付成交流水号',
+    `provider_refund_no`       VARCHAR(128) DEFAULT NULL COMMENT '渠道返回的退款流水号（部分渠道常规交易可为空）',
+    `currency`                 VARCHAR(8)   NOT NULL COMMENT 'ISO-4217 货币编码：CNY / USD',
+    `refund_amount_minor`      BIGINT       NOT NULL COMMENT '原路退款金额（最小货币单位整数，严格取渠道实付金额）',
+    `reason_code`              VARCHAR(64)  NOT NULL COMMENT '触发退款原因码（如 LATE_PAID_AFTER_CLOSED）',
+    `status`                   VARCHAR(24)  NOT NULL COMMENT '退款状态：PENDING / PROCESSING / SUCCEEDED / MANUAL_REQUIRED',
+    `failure_code`             VARCHAR(64)  DEFAULT NULL COMMENT '渠道拒绝或人工介入原因码',
+    `failure_message`          VARCHAR(255) DEFAULT NULL COMMENT '脱敏失败摘要',
+    `retry_count`              INT          NOT NULL DEFAULT 0 COMMENT '自动退款尝试次数（TX-R1 抢占即递增）',
+    `next_retry_at`            DATETIME     DEFAULT NULL COMMENT '下次允许抢占/重试时间（60s 租约或指数退避，终态置 NULL）',
+    `refunded_at`              DATETIME     DEFAULT NULL COMMENT '渠道确认退款完成时间（上海时间）',
+    `version`                  BIGINT       NOT NULL DEFAULT 0 COMMENT '乐观锁版本号',
+    `create_time`              DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `update_time`              DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_refund_no` (`refund_no`),
+    UNIQUE KEY `uk_provider_trade_refund` (`provider`, `target_provider_trade_no`),
+    KEY `idx_order_no_id` (`order_no`, `id`),
+    KEY `idx_status_retry` (`status`, `next_retry_at`, `id`),
+    CONSTRAINT `ck_billing_refund_amount_positive` CHECK (`refund_amount_minor` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='支付异常/迟到付款自动原路退款审计表（财务账本，禁删）';

@@ -199,4 +199,70 @@ class TenantCrudServiceHomeTest {
         verify(userTenantService, never()).isUserJoinedTenant(any(), any());
         verify(redisTemplate.opsForValue(), never()).get(anyString());
     }
+
+    @Test
+    void createTenantAndAnnouncementEnforceFreeTeamCapAndNotificationPlanGate() {
+        TenantMapper tenantMapper = mock(TenantMapper.class);
+        UserTenantService userTenantService = mock(UserTenantService.class);
+        var userDirectory = mock(com.yonagi.verse.modules.identity.api.UserDirectoryPort.class);
+        var notificationPort = mock(com.yonagi.verse.modules.tenant.api.TenantNotificationPort.class);
+        TenantValidationHelper validation = mock(TenantValidationHelper.class);
+        StringRedisTemplate redisTemplate = mock(StringRedisTemplate.class, RETURNS_DEEP_STUBS);
+        TenantCrudService service = new TenantCrudService(
+                com.yonagi.verse.support.AccessTestSupport.tenant(tenantMapper, userTenantService),
+                tenantMapper, mock(com.yonagi.verse.modules.budget.service.TenantCostBudgetLedger.class),
+                userTenantService, userDirectory, redisTemplate, mock(JwtUtil.class),
+                notificationPort, validation, mock(TenantMediaService.class),
+                mock(CurrentTenantStateService.class), mock(TenantActivityRecorder.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "maxNotificationSendPerDay", 50);
+
+        // 1. createTenant：账号非活跃拒绝；已拥有 1 个免费团队拒绝；达标创建成功写入 FREE / version=0
+        var createReq = new com.yonagi.verse.modules.tenant.web.dto.TenantCreateReqDTO();
+        createReq.setName("新团队");
+        when(userDirectory.lockActiveUserForUpdate(10L)).thenReturn(java.util.Optional.empty());
+        assertThrows(ClientException.class, () -> service.createTenant(10L, createReq));
+
+        when(userDirectory.lockActiveUserForUpdate(10L)).thenReturn(java.util.Optional.of(
+                new com.yonagi.verse.modules.identity.api.UserDirectoryPort.UserContactView(
+                        10L, "alice", "Alice", null, null, null, null, 1, 0, null)));
+        when(userTenantService.getUserJoinedTenantCount(10L)).thenReturn(2L);
+        when(tenantMapper.countOwnedFreeTeamTenants(10L)).thenReturn(1L);
+        ClientException capEx = assertThrows(ClientException.class, () -> service.createTenant(10L, createReq));
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FREE_TEAM_LIMIT_EXCEEDED.code(),
+                capEx.getErrorCode());
+
+        when(tenantMapper.countOwnedFreeTeamTenants(10L)).thenReturn(0L);
+        when(tenantMapper.insert(any(TenantDO.class))).thenReturn(1);
+        when(userTenantService.createUserTenant(any(), any(), any())).thenReturn(true);
+        assertEquals(Boolean.TRUE, service.createTenant(10L, createReq));
+
+        // 2. sendNotificationInTenant：FREE 拒绝；STANDARD 按套餐上限 5 截断配置值 50
+        TenantDO freeTeam = new TenantDO();
+        freeTeam.setTenantId(20L);
+        freeTeam.setType("TEAM");
+        freeTeam.setPlanTier("FREE");
+        when(validation.validateTenantTeamActive(20L, com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum.TENANT_PERMISSION_DENIED))
+                .thenReturn(freeTeam);
+        when(userTenantService.isUserJoinedTenant(10L, 20L)).thenReturn(true);
+        var notifyReq = new com.yonagi.verse.modules.tenant.web.dto.TenantSendNotificationReqDTO();
+        notifyReq.setReceiverType(1);
+        notifyReq.setSeverity("INFO");
+        notifyReq.setTitle("公告");
+        notifyReq.setContent("内容");
+        ClientException freeNotify = assertThrows(ClientException.class,
+                () -> service.sendNotificationInTenant(10L, 20L, notifyReq));
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                freeNotify.getErrorCode());
+
+        freeTeam.setPlanTier("STANDARD");
+        UserTenantDO member = new UserTenantDO();
+        member.setUserId(30L);
+        when(userTenantService.getTenantAllMembers(20L)).thenReturn(List.of(member));
+        assertEquals(Boolean.TRUE, service.sendNotificationInTenant(10L, 20L, notifyReq));
+        verify(notificationPort).sendAnnouncementSync(
+                org.mockito.ArgumentMatchers.eq(20L), org.mockito.ArgumentMatchers.eq("INFO"),
+                org.mockito.ArgumentMatchers.eq("公告"), org.mockito.ArgumentMatchers.eq("内容"),
+                org.mockito.ArgumentMatchers.eq(10L), org.mockito.ArgumentMatchers.eq(List.of(30L)),
+                org.mockito.ArgumentMatchers.eq(5));
+    }
 }

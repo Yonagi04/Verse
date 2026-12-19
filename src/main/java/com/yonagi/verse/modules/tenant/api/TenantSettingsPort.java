@@ -28,8 +28,14 @@ public interface TenantSettingsPort {
     record LockedTenantSettings(
             /** 租户 ID。 */ Long tenantId,
             /** 租户类型（PERSONAL / TEAM）。 */ String type,
+            /** 当前生效套餐等级。 */ TenantPlanTier planTier,
             /** 当前设置版本号。 */ long settingsVersion,
             /** 是否启用演练场（1=启用）。 */ Integer playgroundEnabled,
             /** 调用者在租户内的有效角色。 */ String memberRole) {
+
+        /** 解析当前租户生效权益。 */
+        public TenantPlanEntitlement entitlement() {
+            return TenantPlanPolicy.resolve(type, planTier);
+        }
     }
 }

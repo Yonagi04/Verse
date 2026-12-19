@@ -3,6 +3,9 @@ package com.yonagi.verse.modules.apikey.service;
 import com.yonagi.verse.common.cache.QueryCache;
 import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 
 import cn.hutool.crypto.digest.DigestUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -67,13 +70,25 @@ public class ApiKeyService {
 
     @Transactional(rollbackFor = Exception.class)
     public ApiKeyRespDTO createApiKey(Long userId, Long tenantId, ApiKeyCreateReqDTO requestParam) {
-        validateTenantAndMembership(userId, tenantId);
+        // 全局锁序：先锁租户行（串行化 Key 配额计数），再锁用户行，杜绝死锁与并发超限。
+        TenantSnapshot tenant = tenantAccess.lockActiveTenantForUpdate(tenantId);
+        tenantAccess.requireMembership(userId, tenantId);
         if (apiKeyMapper.lockActiveKeyOwner(userId) == null) {
             throw new ClientException(com.yonagi.verse.modules.identity.api.UserErrorCodeEnum.USER_ACCOUNT_CLOSED);
         }
 
+        Date now = new Date();
+        TenantPlanEntitlement entitlement = tenant.entitlement();
+        if (apiKeyMapper.countActiveKeysByTenant(tenantId, now) >= entitlement.maxApiKeys()) {
+            throw new ClientException(TenantPlanErrorCodeEnum.PLAN_API_KEY_LIMIT_EXCEEDED);
+        }
+
+        Integer rpm = normalizeLimit(requestParam.getRpm());
+        Integer tpm = normalizeLimit(requestParam.getTpm());
+        validateKeyRateLimits(entitlement, rpm, tpm, null, null);
+
         Date expiresAt = requestParam.getExpiresAt();
-        if (expiresAt != null && expiresAt.before(new Date())) {
+        if (expiresAt != null && expiresAt.before(now)) {
             throw new ClientException(ApiKeyErrorCodeEnum.API_KEY_EXPIRE_DATE_IS_INVALID);
         }
 
@@ -88,9 +103,9 @@ public class ApiKeyService {
         apiKeyDO.setName(requestParam.getName());
         apiKeyDO.setStatus(1);
         apiKeyDO.setExpiresAt(expiresAt);
-        apiKeyDO.setRateLimitRpm(normalizeLimit(requestParam.getRpm()));
-        apiKeyDO.setRateLimitTpm(normalizeLimit(requestParam.getTpm()));
-        apiKeyDO.setCreateTime(new Date());
+        apiKeyDO.setRateLimitRpm(rpm);
+        apiKeyDO.setRateLimitTpm(tpm);
+        apiKeyDO.setCreateTime(now);
         apiKeyDO.setCostLimitEnabled(false);
         apiKeyDO.setCostConfigVersion(0L);
         ApiKeyBudgetState budgetState = ApiKeyBudgetStoreAdapter.toBudgetState(apiKeyDO);
@@ -140,7 +155,9 @@ public class ApiKeyService {
 
     @Transactional(rollbackFor = Exception.class)
     public Boolean updateApiKey(Long userId, Long tenantId, Long apiKeyId, ApiKeyUpdateReqDTO requestParam) {
-        validateTenantAndMembership(userId, tenantId);
+        // 先锁租户行以保持全局锁序（t_tenant -> t_api_key），同时串行化过期 Key 重新激活的配额校验。
+        TenantSnapshot tenant = tenantAccess.lockActiveTenantForUpdate(tenantId);
+        tenantAccess.requireMembership(userId, tenantId);
         ApiKeyBudgetState apiKey = costBudgetService.lockOwnedKey(tenantId, apiKeyId, userId);
         if (!userId.equals(apiKey.getUserId())) {
             throw new ClientException(ApiKeyErrorCodeEnum.API_KEY_NOT_EXIST);
@@ -156,6 +173,17 @@ public class ApiKeyService {
             throw new ClientException(ApiKeyErrorCodeEnum.API_KEY_EXPIRE_DATE_IS_INVALID);
         }
 
+        TenantPlanEntitlement entitlement = tenant.entitlement();
+        boolean wasInactive = apiKey.getStatus() == 2 || (oldExpiresAt != null && oldExpiresAt.before(now));
+        boolean willBeActive = newExpiresAt == null || !newExpiresAt.before(now);
+        if (wasInactive && willBeActive && apiKeyMapper.countActiveKeysByTenant(tenantId, now) >= entitlement.maxApiKeys()) {
+            throw new ClientException(TenantPlanErrorCodeEnum.PLAN_API_KEY_LIMIT_EXCEEDED);
+        }
+
+        Integer rpm = normalizeLimit(requestParam.getRpm());
+        Integer tpm = normalizeLimit(requestParam.getTpm());
+        validateKeyRateLimits(entitlement, rpm, tpm, apiKey.getRateLimitRpm(), apiKey.getRateLimitTpm());
+
         costBudgetService.merge(apiKey, requestParam.getCostLimit());
         int updated = apiKeyMapper.update(Wrappers.lambdaUpdate(ApiKeyDO.class)
                 .eq(ApiKeyDO::getApiKeyId, apiKeyId)
@@ -168,9 +196,9 @@ public class ApiKeyService {
                 .set(ApiKeyDO::getCostConfigVersion, apiKey.getCostConfigVersion())
                 .set(ApiKeyDO::getName, requestParam.getName())
                 .set(ApiKeyDO::getExpiresAt, newExpiresAt)
-                .set(ApiKeyDO::getRateLimitRpm, normalizeLimit(requestParam.getRpm()))
-                .set(ApiKeyDO::getRateLimitTpm, normalizeLimit(requestParam.getTpm()))
-                .set(ApiKeyDO::getStatus, newExpiresAt != null && newExpiresAt.before(now) ? 2 : 1));
+                .set(ApiKeyDO::getRateLimitRpm, rpm)
+                .set(ApiKeyDO::getRateLimitTpm, tpm)
+                .set(ApiKeyDO::getStatus, willBeActive ? 1 : 2));
         if (updated < 1) {
             log.error("Update API key failed, userId: {}, tenantId: {}, apiKeyId: {}", userId, tenantId, apiKeyId);
             throw new ServerException(ApiKeyErrorCodeEnum.API_KEY_UPDATE_ERROR);
@@ -194,6 +222,19 @@ public class ApiKeyService {
      */
     private Integer normalizeLimit(Integer value) {
         return value != null && value > 0 ? value : null;
+    }
+
+    /** 校验 API Key 级自定义限流不超过当前套餐硬顶（编辑时允许保留降级前未变动的旧值）。 */
+    private void validateKeyRateLimits(TenantPlanEntitlement entitlement, Integer rpm, Integer tpm,
+                                       Integer oldRpm, Integer oldTpm) {
+        if (rpm != null && rpm > entitlement.maxRpm() && !java.util.Objects.equals(oldRpm, rpm)) {
+            throw new ClientException("API Key RPM 限流不能超过当前方案上限（" + entitlement.maxRpm() + "）",
+                    TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP);
+        }
+        if (tpm != null && tpm > entitlement.maxTpm() && !java.util.Objects.equals(oldTpm, tpm)) {
+            throw new ClientException("API Key TPM 限流不能超过当前方案上限（" + entitlement.maxTpm() + "）",
+                    TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP);
+        }
     }
 
     private String generateApiKey() {

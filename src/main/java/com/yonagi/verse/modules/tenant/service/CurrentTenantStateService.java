@@ -7,6 +7,7 @@ import com.yonagi.verse.common.security.TenantContextPort;
 import com.yonagi.verse.modules.identity.api.CurrentTenantState;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
 import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
@@ -70,7 +71,7 @@ public class CurrentTenantStateService implements TenantContextPort {
     }
 
     @Transactional(rollbackFor = Exception.class)
-    public CurrentTenantState switchTenant(Long userId, Long tenantId) {
+    public SwitchedTenant switchTenant(Long userId, Long tenantId) {
         // 全部租户状态写事务固定按：租户行 -> 成员关系行 -> 用户行 加锁。
         TenantDO tenant = tenantMapper.selectActiveTenantForUpdate(tenantId);
         if (tenant == null) {
@@ -89,12 +90,12 @@ public class CurrentTenantStateService implements TenantContextPort {
                 || userTenantMapper.touchLastAccessedAt(userId, tenantId) < 1) {
             throw new ServerException(TenantErrorCodeEnum.TENANT_SWITCH_ERROR);
         }
-        return new CurrentTenantState()
-                .setStoredTenantId(tenantId)
-                .setTenantId(tenantId)
-                .setName(tenant.getName())
-                .setType(tenant.getType())
-                .setRole(membership.getRole());
+        return new SwitchedTenant(
+                tenantId,
+                tenant.getName(),
+                tenant.getType(),
+                TenantPlanPolicy.effectiveTier(tenant.getType(), tenant.getPlanTier()).name(),
+                membership.getRole());
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -138,5 +139,14 @@ public class CurrentTenantStateService implements TenantContextPort {
 
     private CurrentTenantState emptyState() {
         return new CurrentTenantState();
+    }
+
+    /** 切换租户后返回给租户域用例的当前租户快照（避免修改身份域非目标模块契约）。 */
+    public record SwitchedTenant(
+            /** 目标租户 ID。 */ Long tenantId,
+            /** 目标租户名称。 */ String name,
+            /** 目标租户类型。 */ String type,
+            /** 目标租户生效套餐等级：FREE / STANDARD / PREMIUM。 */ String planTier,
+            /** 当前用户在目标租户中的角色。 */ String role) {
     }
 }

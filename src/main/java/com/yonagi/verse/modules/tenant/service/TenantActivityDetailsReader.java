@@ -61,6 +61,12 @@ public final class TenantActivityDetailsReader {
             case "retryAt" -> details.setRetryAt(text(parser));
             case "provider" -> details.setProvider(text(parser));
             case "modelName" -> details.setModelName(text(parser));
+            case "oldPlan" -> details.setOldPlan(text(parser));
+            case "newPlan" -> details.setNewPlan(text(parser));
+            case "plan" -> details.setPlan(text(parser));
+            case "billingCycle" -> details.setBillingCycle(text(parser));
+            case "orderNo" -> details.setOrderNo(text(parser));
+            case "planExpireAt" -> details.setPlanExpireAt(text(parser));
             case "credentialChanged" -> {
                 if (parser.currentToken() == JsonToken.VALUE_TRUE || parser.currentToken() == JsonToken.VALUE_FALSE) {
                     details.setCredentialChanged(parser.getBooleanValue());

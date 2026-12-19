@@ -60,6 +60,7 @@ class TenantMediaServiceTest {
     void adminCanUploadAndPersistBanner() throws Exception {
         TenantDO tenant = new TenantDO();
         tenant.setTenantId(20L);
+        tenant.setPlanTier("PREMIUM");
         when(userTenantService.isUserJoinedTenant(10L, 20L)).thenReturn(true);
         when(userTenantService.getRoleByUserIdAndTenantId(10L, 20L)).thenReturn("ADMIN");
         when(tenantMapper.selectOne(any())).thenReturn(tenant);
@@ -91,6 +92,7 @@ class TenantMediaServiceTest {
     @Test
     void rejectsUnsupportedContentType() {
         TenantDO tenant = new TenantDO();
+        tenant.setPlanTier("STANDARD");
         when(userTenantService.isUserJoinedTenant(10L, 20L)).thenReturn(true);
         when(userTenantService.getRoleByUserIdAndTenantId(10L, 20L)).thenReturn("ADMIN");
         when(tenantMapper.selectOne(any())).thenReturn(tenant);
@@ -106,6 +108,7 @@ class TenantMediaServiceTest {
     void adminCanSelectBuiltInBannerPreset() {
         TenantDO tenant = new TenantDO();
         tenant.setTenantId(20L);
+        tenant.setPlanTier("PREMIUM");
         tenant.setBanner("tenants/20/banner/old.webp");
         when(userTenantService.isUserJoinedTenant(10L, 20L)).thenReturn(true);
         when(userTenantService.getRoleByUserIdAndTenantId(10L, 20L)).thenReturn("ADMIN");

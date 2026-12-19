@@ -178,10 +178,62 @@ verse:
     # JWT 认证白名单（不走 JWT 鉴权，如 LLM 调用接口使用 API Key 独立认证）
     ignore-paths: /api/v1/users/hasUsername,/api/v1/users/register,/api/v1/users/login,/api/v1/users/password/**,/api/v1/tenants/invites/**/info,/api/v1/openai/**,/api/v1/rerank,/ws/**
   tenant:
-    max-invite-code-per-day: 10
-    max-notification-send-per-day: 5
+    max-invite-code-per-day: 50
+    max-notification-send-per-day: 20
     # 路径中存在 tenantId 时强制与 JWT 当前租户一致；紧急回滚时可临时关闭。
     context-isolation-enabled: true
+    plan:
+      # Phase 1 无支付直连升级保护开关：prod 默认关闭，dev/test 显式开启。
+      direct-upgrade-enabled: ${VERSE_TENANT_DIRECT_UPGRADE_ENABLED:false}
+  billing:
+    # 线上默认关闭，注入正式凭据完成预检后由环境变量开启；所有渠道密钥禁止明文提交仓库。
+    enabled: ${VERSE_BILLING_ENABLED:false}
+    order-expire-minutes: ${VERSE_BILLING_ORDER_EXPIRE_MINUTES:30}
+    connect-timeout: ${VERSE_BILLING_CONNECT_TIMEOUT:5s}
+    read-timeout: ${VERSE_BILLING_READ_TIMEOUT:15s}
+    proxy-url: ${VERSE_BILLING_PROXY_URL:}
+    notify-base-url: ${VERSE_BILLING_NOTIFY_BASE_URL:}
+    # 线上不兜底 localhost；存在任意已启用下单渠道时启动/下单强制校验合法地址。
+    return-base-url: ${VERSE_FRONTEND_ORIGIN:}
+    webhook-max-body-bytes: 262144
+    create-starts-per-minute: 10
+    compensation:
+      enabled: ${VERSE_BILLING_COMPENSATION_ENABLED:true}
+      fixed-delay-ms: 30000
+      batch-size: 15
+      run-budget-ms: 12000
+      init-unknown-grace-seconds: 120
+      paid-retry-grace-seconds: 15
+    webhook-cleanup:
+      retention-days: 180
+      batch-size: 500
+      max-rows-per-run: 5000
+    auto-refund:
+      enabled: ${VERSE_BILLING_AUTO_REFUND_ENABLED:true}
+      max-attempts: 8
+      first-retry-delay-seconds: 15
+      processing-lease-seconds: 60
+    post-close-probe:
+      enabled: ${VERSE_BILLING_POST_CLOSE_PROBE_ENABLED:true}
+      grace-after-expire-minutes: 2
+      hard-stop-after-expire-hours: 24
+    providers:
+      alipay:
+        enabled: ${VERSE_BILLING_ALIPAY_ENABLED:false}
+        gateway-url: ${VERSE_BILLING_ALIPAY_GATEWAY_URL:https://openapi.alipay.com/gateway.do}
+        proxy-url: ${VERSE_BILLING_ALIPAY_PROXY_URL:}
+        app-id: ${VERSE_BILLING_ALIPAY_APP_ID:}
+        private-key: ${VERSE_BILLING_ALIPAY_PRIVATE_KEY:}
+        alipay-public-key: ${VERSE_BILLING_ALIPAY_PUBLIC_KEY:}
+        seller-id: ${VERSE_BILLING_ALIPAY_SELLER_ID:}
+        currency: CNY
+      stripe:
+        enabled: ${VERSE_BILLING_STRIPE_ENABLED:false}
+        api-base-url: ${VERSE_BILLING_STRIPE_API_BASE_URL:https://api.stripe.com}
+        proxy-url: ${VERSE_BILLING_STRIPE_PROXY_URL:}
+        api-key: ${VERSE_BILLING_STRIPE_API_KEY:}
+        webhook-secret: ${VERSE_BILLING_STRIPE_WEBHOOK_SECRET:}
+        currency: USD
   async:
     # 每类副作用可独立降级为同步执行（不走 MQ，直接调用 handler），用于 MQ 故障时的回滚开关
     login-log:

@@ -3,6 +3,7 @@ package com.yonagi.verse.modules.playground.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.playground.domain.PlaygroundErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.common.util.JsonNumbers;
 import com.yonagi.verse.modules.llm.api.LlmModelReadPort;
@@ -30,10 +31,19 @@ public final class PlaygroundConfiguration {
     private PlaygroundConfiguration() {
     }
 
-    /** 生成独立规范化配置；调用方栏位不会被生成标识或默认值原地改写。 */
+    /** 生成独立规范化配置（默认最大 3 栏位）；调用方栏位不会被生成标识或默认值原地改写。 */
     public static ConfigDTO normalize(ConfigDTO input) {
+        return normalize(input, 3);
+    }
+
+    /** 按租户方案栏位上限生成独立规范化配置。 */
+    public static ConfigDTO normalize(ConfigDTO input, int maxLanes) {
         if (input == null || input.getLanes() == null || input.getLanes().isEmpty() || input.getLanes().size() > 3) {
             throw invalid();
+        }
+        if (input.getLanes().size() > maxLanes) {
+            throw new ClientException("当前方案 PlayGround 最多支持 " + maxLanes + " 栏并行对比，请精简栏位或升级方案",
+                    TenantPlanErrorCodeEnum.PLAN_PLAYGROUND_LANE_LIMIT_EXCEEDED);
         }
         Set<String> ids = new HashSet<>();
         List<LaneDTO> lanes = new ArrayList<>();

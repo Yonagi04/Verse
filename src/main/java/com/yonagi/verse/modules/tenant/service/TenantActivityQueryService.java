@@ -10,6 +10,8 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
 import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
 import com.yonagi.verse.common.convention.exception.ClientException;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantActivityLogDO;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantActivityLogMapper;
@@ -24,6 +26,7 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
 import java.util.Base64;
 import java.util.List;
@@ -40,6 +43,7 @@ public class TenantActivityQueryService {
     static final int MIN_LIMIT = 1;
     static final int MAX_LIMIT = 50;
     private static final int MAX_CURSOR_LENGTH = 512;
+    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final JsonFactory JSON_FACTORY = new JsonFactory();
 
     private final TenantActivityAccessPolicy activityAccess;
@@ -58,12 +62,16 @@ public class TenantActivityQueryService {
             tables = {"t_tenant", "t_user_tenant", "t_user", "t_tenant_activity_log"})
     public TenantActivityListRespDTO listActivities(Long userId, Long tenantId,
                                                      Integer requestedLimit, String encodedCursor) {
-        activityAccess.requireRecording(userId, tenantId);
+        TenantDO tenant = activityAccess.requireRecording(userId, tenantId);
+        TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenant.getType(), tenant.getPlanTier());
+        LocalDateTime earliestOccurredAt = LocalDateTime.now(SHANGHAI)
+                .minusDays(entitlement.activityRetentionDays());
 
         int limit = validateLimit(requestedLimit);
         ActivityCursor cursor = parseCursor(encodedCursor);
         List<TenantActivityLogDO> rows = activityLogMapper.selectTimeline(
                 tenantId,
+                earliestOccurredAt,
                 cursor == null ? null : cursor.occurredAt(),
                 cursor == null ? null : cursor.id(),
                 limit + 1);
@@ -81,7 +89,8 @@ public class TenantActivityQueryService {
     }
 
     private boolean isRecordingEnabled(TenantDO tenant) {
-        return Integer.valueOf(1).equals(tenant.getActivityRecordingEnabled());
+        return Integer.valueOf(1).equals(tenant.getActivityRecordingEnabled())
+                && TenantPlanPolicy.resolve(tenant.getType(), tenant.getPlanTier()).activityRecordingEnabled();
     }
 
     private int validateLimit(Integer requestedLimit) {

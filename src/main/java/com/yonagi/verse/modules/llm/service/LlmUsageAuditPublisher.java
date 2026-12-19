@@ -211,7 +211,7 @@ public class LlmUsageAuditPublisher {
     public void publishAudit(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
                              String body, String response, String requestId,
                              long start, String status, String errorCode, ModelOperation operation) {
-        if (!Integer.valueOf(1).equals(tenant.auditEnabled())) {
+        if (!Integer.valueOf(1).equals(tenant.auditEnabled()) || !tenant.entitlement().auditEnabled()) {
             return;
         }
         LlmAuditEvent event = new LlmAuditEvent();
@@ -241,7 +241,7 @@ public class LlmUsageAuditPublisher {
                                    String body, String response, String requestId, long start,
                                    JSONObject usage, String status, String errorCode,
                                    InvocationSource source) {
-        if (!Integer.valueOf(1).equals(tenant.auditEnabled())) {
+        if (!Integer.valueOf(1).equals(tenant.auditEnabled()) || !tenant.entitlement().auditEnabled()) {
             return;
         }
         LlmAuditEvent event = new LlmAuditEvent();

@@ -6,6 +6,8 @@ import com.yonagi.verse.modules.tenant.api.TenantQueryAccess;
 import com.yonagi.verse.common.cache.QueryCached;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.yonagi.verse.modules.tenant.api.TenantOverviewUsageConfigPort;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
 import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
@@ -41,6 +43,8 @@ public class TenantOverviewService {
     private static final Map<String, String> ACTIVITY_TITLES = Map.ofEntries(
             Map.entry("TENANT_SETTINGS_UPDATED", "租户设置已更新"),
             Map.entry("TENANT_PROFILE_UPDATED", "租户资料已更新"),
+            Map.entry("TENANT_PLAN_UPGRADED", "租户方案已升级"),
+            Map.entry("TENANT_PLAN_RENEWED", "租户方案已续费"),
             Map.entry("MEMBER_JOINED", "有成员加入租户"),
             Map.entry("MEMBER_LEFT", "有成员退出租户"),
             Map.entry("MEMBER_REMOVED", "有成员被移除"),
@@ -186,9 +190,18 @@ public class TenantOverviewService {
     }
 
     private List<TenantOverviewRespDTO.Activity> recentActivities(TenantDO tenant) {
-        if (!Integer.valueOf(1).equals(tenant.getActivityRecordingEnabled())) return null;
+        if (!Integer.valueOf(1).equals(tenant.getActivityRecordingEnabled())) {
+            return null;
+        }
+        TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenant.getType(), tenant.getPlanTier());
+        if (!entitlement.activityRecordingEnabled()) {
+            return null;
+        }
+        LocalDateTime earliestOccurredAt = LocalDateTime.now(SHANGHAI)
+                .minusDays(entitlement.activityRetentionDays());
         try {
-            return overviewMapper.recentActivities(tenant.getTenantId(), List.copyOf(ACTIVITY_TITLES.keySet()))
+            return overviewMapper.recentActivities(
+                            tenant.getTenantId(), List.copyOf(ACTIVITY_TITLES.keySet()), earliestOccurredAt)
                     .stream().filter(row -> ACTIVITY_TITLES.containsKey(row.getType()))
                     .map(this::activity).toList();
         } catch (RuntimeException error) {

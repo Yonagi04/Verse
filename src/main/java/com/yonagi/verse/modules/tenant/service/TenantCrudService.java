@@ -29,6 +29,10 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.common.enums.RoleEnum;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
+import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
+import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import com.yonagi.verse.modules.identity.api.UserErrorCodeEnum;
 import com.yonagi.verse.common.security.JwtUtil;
 import com.yonagi.verse.common.util.SnowflakeIdUtil;
@@ -143,6 +147,9 @@ public class TenantCrudService {
                     dto.setTenantId(ut.getTenantId());
                     dto.setName(tenant != null ? tenant.getName() : null);
                     dto.setType(tenant != null ? tenant.getType() : null);
+                    dto.setPlanTier(tenant != null
+                            ? TenantPlanPolicy.effectiveTier(tenant.getType(), tenant.getPlanTier()).name()
+                            : TenantPlanTier.FREE.name());
                     dto.setRole(ut.getRole());
                     dto.setCurrent(ut.getTenantId().equals(currentTenantId));
                     dto.setJoinedAt(ut.getJoinedAt());
@@ -156,9 +163,16 @@ public class TenantCrudService {
 
     @Transactional(rollbackFor = Exception.class)
     public Boolean createTenant(Long userId, TenantCreateReqDTO requestParam) {
+        if (userDirectory.lockActiveUserForUpdate(userId).isEmpty()) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+        }
         Long joinedTenantCount = userTenantService.getUserJoinedTenantCount(userId);
         if (joinedTenantCount >= 10) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_COUNT_EXCEEDS);
+        }
+        long ownedFreeTeamCount = tenantMapper.countOwnedFreeTeamTenants(userId);
+        if (ownedFreeTeamCount >= TenantPlanPolicy.MAX_OWNED_FREE_TEAM_TENANTS) {
+            throw new ClientException(TenantPlanErrorCodeEnum.PLAN_FREE_TEAM_LIMIT_EXCEEDED);
         }
 
         String tenantName = requestParam.getName();
@@ -230,6 +244,7 @@ public class TenantCrudService {
         // 完整响应由统一查询切面缓存，实时权限由命中前校验保护。
         TenantInfoRespDTO resp = new TenantInfoRespDTO();
         BeanUtil.copyProperties(tenantDO, resp);
+        resp.setPlanTier(TenantPlanPolicy.effectiveTier(tenantDO.getType(), tenantDO.getPlanTier()).name());
         resp.setLogoUrl(tenantMediaService.resolveUrl(tenantDO.getLogo()));
         resp.setBannerUrl(tenantMediaService.resolveUrl(tenantDO.getBanner()));
 
@@ -315,19 +330,28 @@ public class TenantCrudService {
         // 最近访问时间变更后清理关系缓存，下一次读取获得新快照。
         stringRedisTemplate.delete(RedisKeyConstant.USER_TENANT_RELATION_KEY + userId + ":" + tenantId);
         TenantSwitchRespDTO resp = new TenantSwitchRespDTO();
-        resp.setName(state.getName());
-        resp.setTenantId(state.getTenantId());
-        resp.setType(state.getType());
-        resp.setRole(state.getRole());
+        resp.setName(state.name());
+        resp.setTenantId(state.tenantId());
+        resp.setType(state.type());
+        resp.setPlanTier(state.planTier());
+        resp.setRole(state.role());
         return resp;
     }
 
     public Boolean sendNotificationInTenant(Long userId, Long tenantId, TenantSendNotificationReqDTO requestParam) {
-        validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+        TenantDO tenantDO = validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
         Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
         if (!isJoinedTenant) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
         }
+        TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenantDO.getType(), tenantDO.getPlanTier());
+        if (entitlement.maxNotificationsPerDay() <= 0) {
+            throw new ClientException("当前方案不支持租户群发通知，请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+        int effectiveDailyLimit = maxNotificationSendPerDay == null
+                ? entitlement.maxNotificationsPerDay()
+                : Math.min(maxNotificationSendPerDay, entitlement.maxNotificationsPerDay());
         Integer receiverType = requestParam.getReceiverType();
         List<Long> receiverIdList = new ArrayList<>();
         if (receiverType == 1) {
@@ -339,7 +363,7 @@ public class TenantCrudService {
         }
 
         notificationPort.sendAnnouncementSync(tenantId, requestParam.getSeverity(),
-                requestParam.getTitle(), requestParam.getContent(), userId, receiverIdList, maxNotificationSendPerDay);
+                requestParam.getTitle(), requestParam.getContent(), userId, receiverIdList, effectiveDailyLimit);
         return Boolean.TRUE;
     }
 
@@ -349,6 +373,8 @@ public class TenantCrudService {
         tenantDO.setTenantId(tenantId);
         tenantDO.setName(name);
         tenantDO.setType(type);
+        tenantDO.setPlanTier(TenantPlanTier.FREE.name());
+        tenantDO.setPlanVersion(0L);
         tenantDO.setOwnerId(userId);
         tenantDO.setDescription(description);
         tenantDO.setStatus(1);

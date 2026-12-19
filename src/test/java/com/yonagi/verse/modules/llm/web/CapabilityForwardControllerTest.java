@@ -217,4 +217,44 @@ class CapabilityForwardControllerTest {
                         {"error":{"message":"Rerank rejected","type":"%s","code":"%s"}}
                         """.formatted(expectedType, expectedCode), true));
     }
+
+    @Test
+    void transcribeEnforcesPlanMultimodalAvailabilityAndMediaSizeCap() throws Exception {
+        com.yonagi.verse.modules.tenant.api.TenantAccessPort tenantAccess =
+                mock(com.yonagi.verse.modules.tenant.api.TenantAccessPort.class);
+        LlmForwardController gated = new LlmForwardController(service, new InFlightRequestCoalescer(), tenantAccess);
+
+        // 1. FREE 租户不支持语音转写多模态能力
+        var freeSnap = new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                2L, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.FREE,
+                0L, 1L, 1, null, null, 0, 1, 0);
+        when(tenantAccess.requireActiveTenant(2L)).thenReturn(freeSnap);
+        MockMultipartFile smallAudio = new MockMultipartFile("file", "clip.wav", "audio/wav", new byte[] {1, 2, 3});
+        var freeResp = gated.transcribe("alias", smallAudio, null, null, null, null);
+        assertEquals(403, freeResp.getStatusCode().value());
+        JsonNode freeErr = JSON_MAPPER.readTree((String) freeResp.getBody()).path("error");
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                freeErr.path("code").textValue());
+
+        // 2. STANDARD 租户超出 10 MB 音频上限被拒绝
+        var stdSnap = new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                2L, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.STANDARD,
+                0L, 1L, 1, null, null, 0, 1, 0);
+        when(tenantAccess.requireActiveTenant(2L)).thenReturn(stdSnap);
+        MockMultipartFile overStdLimit = new MockMultipartFile("file", "big.wav", "audio/wav", new byte[10 * 1024 * 1024 + 1]);
+        var overResp = gated.transcribe("alias", overStdLimit, null, null, null, null);
+        assertEquals(413, overResp.getStatusCode().value());
+        JsonNode overErr = JSON_MAPPER.readTree((String) overResp.getBody()).path("error");
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_MULTIMODAL_PAYLOAD_EXCEEDED.code(),
+                overErr.path("code").textValue());
+
+        // 3. STANDARD 租户在限额内放行
+        byte[] okBody = "{\"text\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
+        when(service.media(any(), eq(ModelOperation.TRANSCRIPTION), eq("alias"), any(), anyString(), any()))
+                .thenReturn(new AdapterExchange.BinaryResult(okBody, MediaType.APPLICATION_JSON,
+                        AdapterExchange.UsageEvidence.unknown(), 200, Map.of()));
+        var okResp = gated.transcribe("alias", smallAudio, "json", "zh", "hint", "0");
+        assertEquals(200, okResp.getStatusCode().value());
+        assertArrayEquals(okBody, (byte[]) okResp.getBody());
+    }
 }

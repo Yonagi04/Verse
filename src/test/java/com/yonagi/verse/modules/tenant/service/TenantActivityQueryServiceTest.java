@@ -92,17 +92,17 @@ class TenantActivityQueryServiceTest {
     @Test
     void validatesDefaultAndBoundaryLimitsBeforeQuerying() {
         Fixture fixture = fixture(activeTenant(true), membership("MEMBER"));
-        when(fixture.activityLogMapper.selectTimeline(anyLong(), any(), any(), anyInt()))
+        when(fixture.activityLogMapper.selectTimeline(anyLong(), any(), any(), any(), anyInt()))
                 .thenReturn(List.of());
 
         fixture.service.listActivities(10L, 20L, null, null);
-        verify(fixture.activityLogMapper).selectTimeline(20L, null, null, 31);
+        verify(fixture.activityLogMapper).selectTimeline(org.mockito.ArgumentMatchers.eq(20L), any(), isNull(), isNull(), org.mockito.ArgumentMatchers.eq(31));
 
         fixture.service.listActivities(10L, 20L, 1, null);
-        verify(fixture.activityLogMapper).selectTimeline(20L, null, null, 2);
+        verify(fixture.activityLogMapper).selectTimeline(org.mockito.ArgumentMatchers.eq(20L), any(), isNull(), isNull(), org.mockito.ArgumentMatchers.eq(2));
 
         fixture.service.listActivities(10L, 20L, 50, null);
-        verify(fixture.activityLogMapper).selectTimeline(20L, null, null, 51);
+        verify(fixture.activityLogMapper).selectTimeline(org.mockito.ArgumentMatchers.eq(20L), any(), isNull(), isNull(), org.mockito.ArgumentMatchers.eq(51));
 
         assertThrows(ClientException.class,
                 () -> fixture.service.listActivities(10L, 20L, 0, null));
@@ -118,7 +118,7 @@ class TenantActivityQueryServiceTest {
                 row(30L, "event-30", newest),
                 row(29L, "event-29", newest),
                 row(28L, "event-28", newest.minusSeconds(1)));
-        when(fixture.activityLogMapper.selectTimeline(anyLong(), any(), any(), anyInt()))
+        when(fixture.activityLogMapper.selectTimeline(anyLong(), any(), any(), any(), anyInt()))
                 .thenReturn(firstRows, List.of(row(28L, "event-28", newest.minusSeconds(1))));
 
         TenantActivityListRespDTO first = fixture.service.listActivities(10L, 20L, 2, null);
@@ -140,7 +140,7 @@ class TenantActivityQueryServiceTest {
         ArgumentCaptor<LocalDateTime> occurredAt = ArgumentCaptor.forClass(LocalDateTime.class);
         ArgumentCaptor<Long> id = ArgumentCaptor.forClass(Long.class);
         verify(fixture.activityLogMapper, times(2)).selectTimeline(
-                org.mockito.ArgumentMatchers.eq(20L), occurredAt.capture(), id.capture(),
+                org.mockito.ArgumentMatchers.eq(20L), any(), occurredAt.capture(), id.capture(),
                 org.mockito.ArgumentMatchers.eq(3));
         assertNull(occurredAt.getAllValues().get(0));
         assertNull(id.getAllValues().get(0));
@@ -168,7 +168,7 @@ class TenantActivityQueryServiceTest {
             assertThrows(ClientException.class, () -> fixture.service.listActivities(10L, 20L, 30, cursor));
         }
 
-        verify(fixture.activityLogMapper, never()).selectTimeline(anyLong(), any(), any(), anyInt());
+        verify(fixture.activityLogMapper, never()).selectTimeline(anyLong(), any(), any(), any(), anyInt());
     }
 
     @Test
@@ -187,7 +187,7 @@ class TenantActivityQueryServiceTest {
         row.setDetailJson("""
                 {"oldRole":"MEMBER","newRole":"ADMIN","modelName":"other-event-only","secret":"hidden"}
                 """);
-        when(fixture.activityLogMapper.selectTimeline(anyLong(), isNull(), isNull(), anyInt()))
+        when(fixture.activityLogMapper.selectTimeline(anyLong(), any(), isNull(), isNull(), anyInt()))
                 .thenReturn(List.of(row));
 
         TenantActivityListRespDTO response = fixture.service.listActivities(10L, 20L, 30, null);
@@ -212,7 +212,7 @@ class TenantActivityQueryServiceTest {
         TenantActivityLogDO row = row(9L, "event-9", LocalDateTime.of(2026, 9, 19, 8, 30));
         row.setActivityType("MEMBER_ROLE_CHANGED");
         row.setDetailJson("{\"oldRole\":{\"secret\":\"hidden\"}}");
-        when(fixture.activityLogMapper.selectTimeline(anyLong(), isNull(), isNull(), anyInt()))
+        when(fixture.activityLogMapper.selectTimeline(anyLong(), any(), isNull(), isNull(), anyInt()))
                 .thenReturn(List.of(row));
 
         TenantActivityListRespDTO response = fixture.service.listActivities(10L, 20L, 30, null);
@@ -227,7 +227,7 @@ class TenantActivityQueryServiceTest {
         Fixture fixture = fixture(activeTenant(true), membership("MEMBER"));
         TenantActivityLogDO row = row(9L, "event-9", LocalDateTime.of(2026, 9, 19, 8, 30));
         row.setActorNickname("离开前昵称");
-        when(fixture.activityLogMapper.selectTimeline(anyLong(), isNull(), isNull(), anyInt()))
+        when(fixture.activityLogMapper.selectTimeline(anyLong(), any(), isNull(), isNull(), anyInt()))
                 .thenReturn(List.of(row));
 
         TenantActivityListRespDTO response = fixture.service.listActivities(10L, 20L, 30, null);
@@ -252,6 +252,7 @@ class TenantActivityQueryServiceTest {
         TenantDO tenant = new TenantDO();
         tenant.setTenantId(20L);
         tenant.setStatus(1);
+        tenant.setPlanTier("STANDARD");
         tenant.setActivityRecordingEnabled(enabled ? 1 : 0);
         return tenant;
     }

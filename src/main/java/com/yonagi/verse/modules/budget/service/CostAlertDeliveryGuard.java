@@ -17,15 +17,16 @@ import com.yonagi.verse.common.messaging.MessageSendEligibility;
 import com.yonagi.verse.common.messaging.MessageSendAttemptPolicy;
 import com.yonagi.verse.common.messaging.SendAttemptContext;
 import com.yonagi.verse.common.messaging.SendRecordStore;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.*;
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 /** 两种成本作用域共享外发前复核，元数据只作 RC 非锁定读取。 */
-@Service @RequiredArgsConstructor
+@Service
 public class CostAlertDeliveryGuard implements MessageSendEligibility {
     private static final Set<String> COST_ALERT_SCENES = Set.of(
             "LLM_COST_WARNING", "LLM_COST_LIMIT", "TENANT_COST_WARNING", "TENANT_COST_LIMIT");
@@ -39,6 +40,54 @@ public class CostAlertDeliveryGuard implements MessageSendEligibility {
     private final UserDirectoryPort users;
     private final SendRecordStore records;
     private final BudgetPeriodResolver time;
+    private final TenantPlanBudgetPolicy planPolicy;
+
+    @Autowired
+    public CostAlertDeliveryGuard(LlmCostBudgetLedger ledger,
+                                  TenantCostBudgetLedger tenantLedger,
+                                  TenantMembershipPort tenants,
+                                  LlmCostAlertEventMapper events,
+                                  LlmCostAlertDeliveryMapper deliveries,
+                                  UserDirectoryPort users,
+                                  SendRecordStore records,
+                                  BudgetPeriodResolver time,
+                                  TenantPlanBudgetPolicy planPolicy) {
+        this(ledger, tenantLedger, tenants, events, deliveries, users, records, time,
+                Objects.requireNonNull(planPolicy, "planPolicy"), true);
+    }
+
+    /** 兼容既有八参单测构造器（生产环境由 Spring 调用 @Autowired 全参构造器强制注入）。 */
+    public CostAlertDeliveryGuard(LlmCostBudgetLedger ledger,
+                                  TenantCostBudgetLedger tenantLedger,
+                                  TenantMembershipPort tenants,
+                                  LlmCostAlertEventMapper events,
+                                  LlmCostAlertDeliveryMapper deliveries,
+                                  UserDirectoryPort users,
+                                  SendRecordStore records,
+                                  BudgetPeriodResolver time) {
+        this(ledger, tenantLedger, tenants, events, deliveries, users, records, time, null, false);
+    }
+
+    private CostAlertDeliveryGuard(LlmCostBudgetLedger ledger,
+                                   TenantCostBudgetLedger tenantLedger,
+                                   TenantMembershipPort tenants,
+                                   LlmCostAlertEventMapper events,
+                                   LlmCostAlertDeliveryMapper deliveries,
+                                   UserDirectoryPort users,
+                                   SendRecordStore records,
+                                   BudgetPeriodResolver time,
+                                   TenantPlanBudgetPolicy planPolicy,
+                                   boolean ignored) {
+        this.ledger = ledger;
+        this.tenantLedger = tenantLedger;
+        this.tenants = tenants;
+        this.events = events;
+        this.deliveries = deliveries;
+        this.users = users;
+        this.records = records;
+        this.time = time;
+        this.planPolicy = planPolicy;
+    }
 
     public record State(boolean enabled, boolean ready, boolean warning, int threshold, List<String> channels,
             java.util.function.Function<String,BigDecimal> limit,
@@ -46,13 +95,19 @@ public class CostAlertDeliveryGuard implements MessageSendEligibility {
             java.util.function.Supplier<CostBudgetDecision> decision) { }
     public State lockState(LlmCostAlertEventDO event) {
         var now = time.now();
+        boolean warningAllowedByPlan = planPolicy == null || planPolicy.isThresholdWarningAllowed(event.getTenantId());
         if ("TENANT".equals(event.getScopeType())) {
             var c = tenantLedger.lock(event.getTenantId());
             boolean ready = tenantLedger.ready(c, now);
             var staged = ready ? tenantLedger.stagedCosts(c.getTenantId(), now) : CostReconciliationBudgetRead.StagedCosts.EMPTY;
-            return new State(Boolean.TRUE.equals(c.getCostLimitEnabled()), ready && staged.available(),
-                    Boolean.TRUE.equals(c.getWarningEnabled()), c.getWarningThresholdPercent(), TenantCostBudgetLedger.channels(c),
-                    p -> TenantCostBudgetLedger.limit(c,p), p -> staged.include(tenantLedger.load(c,p), p, null, null),
+            boolean tenantEnabled = planPolicy == null
+                    ? Boolean.TRUE.equals(c.getCostLimitEnabled())
+                    : planPolicy.isTenantBudgetEffective(c);
+            return new State(tenantEnabled, ready && staged.available(),
+                    Boolean.TRUE.equals(c.getWarningEnabled()) && warningAllowedByPlan,
+                    c.getWarningThresholdPercent(), TenantCostBudgetLedger.channels(c),
+                    p -> planPolicy == null ? TenantCostBudgetLedger.limit(c, p) : planPolicy.effectiveTenantLimit(c, p),
+                    p -> staged.include(tenantLedger.load(c, p), p, null, null),
                     () -> tenantLedger.decision(c));
         }
         if (event.getScopeType() != null && !"LLM".equals(event.getScopeType())) throw new CostBudgetUnavailableException();
@@ -60,7 +115,8 @@ public class CostAlertDeliveryGuard implements MessageSendEligibility {
         boolean ready = ledger.ready(c, now);
         var staged = ready ? ledger.stagedCosts(c.getTenantId(), now) : CostReconciliationBudgetRead.StagedCosts.EMPTY;
         return new State(Boolean.TRUE.equals(c.getCostLimitEnabled()), ready && staged.available(),
-                Boolean.TRUE.equals(c.getWarningEnabled()), c.getWarningThresholdPercent(), LlmCostBudgetLedger.channels(c),
+                Boolean.TRUE.equals(c.getWarningEnabled()) && warningAllowedByPlan,
+                c.getWarningThresholdPercent(), LlmCostBudgetLedger.channels(c),
                 p -> LlmCostBudgetLedger.limit(c,p), p -> staged.include(ledger.load(c,p), p, null, c.getServiceId()),
                 () -> ledger.decision(c));
     }
@@ -138,6 +194,9 @@ public class CostAlertDeliveryGuard implements MessageSendEligibility {
         return event.getEventType().equals(type) ? null : "STATE_CHANGED";
     }
     public String recipientReason(LlmCostAlertEventDO event, LlmCostAlertDeliveryDO delivery, State config) {
+        if (planPolicy != null && !planPolicy.isAlertChannelAllowed(event.getTenantId(), delivery.getChannel())) {
+            return "PLAN_CHANNEL_NOT_ALLOWED";
+        }
         String role = tenants.recipientRole(event.getTenantId(),delivery.getRecipientUserId());
         if (role == null) return "RECIPIENT_LEFT";
         if (!"IN_APP".equals(delivery.getChannel()) && !List.of("ADMIN","SUPER_ADMIN").contains(role)) return "ROLE_CHANGED";
