@@ -119,7 +119,6 @@ class BillingOrderServiceAndTxTest {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         }
-        when(lock.isHeldByCurrentThread()).thenReturn(true);
 
         BillingGatewayRegistry registry = new BillingGatewayRegistry(List.of(alipayGateway));
         orderService = new BillingOrderService(
@@ -364,6 +363,20 @@ class BillingOrderServiceAndTxTest {
         assertEquals("BO_REPLAY", replayed.getOrderNo());
         assertEquals("https://pay.example.com/1", replayed.getCheckoutPayload());
         verify(alipayGateway, never()).createCheckout(any());
+
+        // 6. 解锁阶段 Redis 异常绝不覆盖主流程返回，且不额外远程调用 isHeldByCurrentThread；tryLock 异常平滑降级直走 DB
+        doThrow(new RuntimeException("redis unlock glitch")).when(lock).unlock();
+        BillingOrderDetailRespDTO replayedDespiteUnlockFail =
+                orderService.createOrder(actor, createReq("req-replay"));
+        assertEquals("BO_REPLAY", replayedDespiteUnlockFail.getOrderNo());
+        verify(lock, never()).isHeldByCurrentThread();
+
+        RLock degradedLock = mock(RLock.class);
+        when(redissonClient.getLock(anyString())).thenReturn(degradedLock);
+        when(degradedLock.tryLock(anyLong(), any())).thenThrow(new RuntimeException("redis down"));
+        BillingOrderDetailRespDTO degradedReplay = orderService.createOrder(actor, createReq("req-replay"));
+        assertEquals("BO_REPLAY", degradedReplay.getOrderNo());
+        verify(degradedLock, never()).unlock();
     }
 
     @Test

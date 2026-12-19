@@ -74,7 +74,6 @@ class BillingRefundCoordinatorTest {
         RLock lock = mock(RLock.class);
         when(redissonClient.getLock(anyString())).thenReturn(lock);
         when(lock.tryLock(0L, TimeUnit.SECONDS)).thenReturn(true);
-        when(lock.isHeldByCurrentThread()).thenReturn(true);
 
         coordinator = new BillingRefundCoordinator(
                 properties, refundMapper, orderMapper, refundTxService,
@@ -103,6 +102,9 @@ class BillingRefundCoordinatorTest {
         assertEquals(29900L, cmdCaptor.getValue().refundAmountMinor());
         verify(gateway, never()).queryRefund(any());
         verify(orderMapper).casMarkRefunded("BO_1");
+        RLock lock = redissonClient.getLock("any");
+        verify(lock).unlock();
+        verify(lock, never()).isHeldByCurrentThread();
     }
 
     @Test

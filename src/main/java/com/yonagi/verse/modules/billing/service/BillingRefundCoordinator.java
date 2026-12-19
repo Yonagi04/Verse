@@ -237,27 +237,37 @@ public class BillingRefundCoordinator {
     }
 
     private void runWithRefundLock(Long refundId, Runnable action) {
-        RLock lock = null;
-        boolean locked = false;
+        RLock lock;
         try {
             lock = redissonClient.getLock(RedisKeyConstant.BILLING_REFUND_LOCK_KEY + refundId);
-            locked = lock.tryLock(0L, TimeUnit.SECONDS);
-            if (!locked) {
-                return;
-            }
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            return;
         } catch (RuntimeException ex) {
             // Redis 故障平滑降级，强互斥由 DB TX-R1 乐观锁与 60s 租约兜底。
             log.warn("billing_refund_lock_redis_degraded refundId={} type={}",
                     refundId, ex.getClass().getSimpleName());
-        }
-        try {
             action.run();
+            return;
+        }
+        boolean locked = false;
+        try {
+            boolean degraded = false;
+            try {
+                locked = lock.tryLock(0L, TimeUnit.SECONDS);
+            } catch (RuntimeException ex) {
+                // Redis 故障平滑降级，强互斥由 DB TX-R1 乐观锁与 60s 租约兜底。
+                log.warn("billing_refund_lock_redis_degraded refundId={} type={}",
+                        refundId, ex.getClass().getSimpleName());
+                degraded = true;
+            }
+            if (!locked && !degraded) {
+                return;
+            }
+            action.run();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         } finally {
-            if (locked && lock != null && lock.isHeldByCurrentThread()) {
+            if (locked) {
                 try {
+                    // unlock 原子校验持锁线程，避免前置远程 isHeldByCurrentThread 异常逃逸 finally。
                     lock.unlock();
                 } catch (RuntimeException ex) {
                     log.warn("billing_refund_lock_unlock_failed refundId={}", refundId, ex);

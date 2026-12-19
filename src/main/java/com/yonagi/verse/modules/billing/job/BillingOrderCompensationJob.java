@@ -60,20 +60,17 @@ public class BillingOrderCompensationJob {
             return;
         }
         RLock lock = redissonClient.getLock(RedisKeyConstant.BILLING_COMPENSATION_LOCK_KEY);
-        boolean locked;
+        boolean locked = false;
         try {
-            locked = lock.tryLock(0L, TimeUnit.SECONDS);
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            return;
-        } catch (RuntimeException ex) {
-            log.warn("billing_compensation_lock_unavailable type={}", ex.getClass().getSimpleName());
-            return;
-        }
-        if (!locked) {
-            return;
-        }
-        try {
+            try {
+                locked = lock.tryLock(0L, TimeUnit.SECONDS);
+            } catch (RuntimeException ex) {
+                log.warn("billing_compensation_lock_unavailable type={}", ex.getClass().getSimpleName());
+                return;
+            }
+            if (!locked) {
+                return;
+            }
             long deadlineNanos = System.nanoTime()
                     + TimeUnit.MILLISECONDS.toNanos(Math.max(1000L, properties.getCompensation().getRunBudgetMs()));
             int batchSize = Math.max(1, properties.getCompensation().getBatchSize());
@@ -91,9 +88,12 @@ public class BillingOrderCompensationJob {
                 processPostCloseProbePhase(BillingOrderStatus.CANCELED, probeBatch, deadlineNanos);
                 processPostCloseProbePhase(BillingOrderStatus.EXPIRED, probeBatch, deadlineNanos);
             }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         } finally {
-            if (lock.isHeldByCurrentThread()) {
+            if (locked) {
                 try {
+                    // unlock 原子校验持锁线程，避免前置远程 isHeldByCurrentThread 异常逃逸 finally。
                     lock.unlock();
                 } catch (RuntimeException ex) {
                     log.warn("billing_compensation_unlock_failed", ex);

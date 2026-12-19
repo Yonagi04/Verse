@@ -33,7 +33,8 @@ public class BillingWebhookExceptionAdvice {
     @ExceptionHandler(BoundedRequestBodyReader.PayloadTooLargeException.class)
     public ResponseEntity<String> payloadTooLarge(HttpServletRequest request,
                                                   BoundedRequestBodyReader.PayloadTooLargeException ex) {
-        log.warn("billing_webhook_payload_too_large path={} limit={}", request.getServletPath(), ex.maxBytes());
+        log.warn("billing_webhook_payload_too_large path={} limit={}",
+                sanitizeForLog(request.getServletPath()), ex.maxBytes());
         return formatError(request, 413, "PAYLOAD_TOO_LARGE");
     }
 
@@ -59,8 +60,15 @@ public class BillingWebhookExceptionAdvice {
     @ExceptionHandler({IOException.class, RuntimeException.class})
     public ResponseEntity<String> internalFailure(HttpServletRequest request, Exception ex) {
         log.error("billing_webhook_unhandled_failure path={} type={}",
-                request.getServletPath(), ex.getClass().getSimpleName(), ex);
+                sanitizeForLog(request.getServletPath()), ex.getClass().getSimpleName(), ex);
         return formatError(request, 500, "INTERNAL_RETRYABLE_ERROR");
+    }
+
+    private static String sanitizeForLog(String value) {
+        if (value == null) {
+            return "null";
+        }
+        return value.replace('\r', '_').replace('\n', '_');
     }
 
     private ResponseEntity<String> formatError(HttpServletRequest request, int status, String reason) {

@@ -342,29 +342,37 @@ public class BillingOrderService {
     }
 
     private <T> T runWithTenantCreateLock(Long tenantId, java.util.function.Supplier<T> action) {
-        RLock lock = null;
-        boolean locked = false;
+        RLock lock;
         try {
             lock = redissonClient.getLock(RedisKeyConstant.BILLING_CREATE_LOCK_KEY + tenantId);
-            locked = lock.tryLock(2L, TimeUnit.SECONDS);
-            if (!locked) {
-                throw new ClientException(BillingErrorCodeEnum.BILLING_PENDING_ORDER_EXISTS);
-            }
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            throw new ServerException(BillingErrorCodeEnum.BILLING_GATEWAY_ERROR);
-        } catch (ClientException ex) {
-            throw ex;
         } catch (RuntimeException ex) {
             // Redis 锁不可用时降级直走 DB uk_active_tenant 唯一约束保证强互斥。
             log.warn("billing_create_lock_redis_degraded tenantId={} type={}",
                     tenantId, ex.getClass().getSimpleName());
-        }
-        try {
             return action.get();
+        }
+        boolean locked = false;
+        try {
+            boolean degraded = false;
+            try {
+                locked = lock.tryLock(2L, TimeUnit.SECONDS);
+            } catch (RuntimeException ex) {
+                // Redis 锁不可用时降级直走 DB uk_active_tenant 唯一约束保证强互斥。
+                log.warn("billing_create_lock_redis_degraded tenantId={} type={}",
+                        tenantId, ex.getClass().getSimpleName());
+                degraded = true;
+            }
+            if (!locked && !degraded) {
+                throw new ClientException(BillingErrorCodeEnum.BILLING_PENDING_ORDER_EXISTS);
+            }
+            return action.get();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new ServerException(BillingErrorCodeEnum.BILLING_GATEWAY_ERROR);
         } finally {
-            if (locked && lock != null && lock.isHeldByCurrentThread()) {
+            if (locked) {
                 try {
+                    // unlock 原子校验持锁线程，避免前置远程 isHeldByCurrentThread 异常逃逸 finally。
                     lock.unlock();
                 } catch (RuntimeException ex) {
                     log.warn("billing_create_lock_unlock_failed tenantId={}", tenantId, ex);

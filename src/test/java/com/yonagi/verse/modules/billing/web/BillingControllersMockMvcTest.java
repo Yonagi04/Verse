@@ -1,5 +1,8 @@
 package com.yonagi.verse.modules.billing.web;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.common.security.UserContextHolder;
 import com.yonagi.verse.common.web.GlobalExceptionHandler;
@@ -14,12 +17,18 @@ import com.yonagi.verse.modules.billing.web.dto.BillingProvidersRespDTO;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
@@ -29,6 +38,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -155,6 +165,9 @@ class BillingControllersMockMvcTest {
         webhookMvc.perform(get("/api/v1/billing/webhooks/stripe"))
                 .andExpect(status().isMethodNotAllowed())
                 .andExpect(jsonPath("$.reason").value("METHOD_NOT_ALLOWED"));
+        webhookMvc.perform(put("/api/v1/billing/webhooks/alipay"))
+                .andExpect(status().isMethodNotAllowed())
+                .andExpect(content().string("failure"));
 
         // 3. Service 抛未捕获 RuntimeException -> HTTP 500（绝不被 GlobalExceptionHandler 吞为 HTTP 200）
         when(webhookService.handleWebhook(any())).thenThrow(new IllegalStateException("db down"));
@@ -172,5 +185,39 @@ class BillingControllersMockMvcTest {
                         .content("notify_id=n1&sign=abc"))
                 .andExpect(status().isOk())
                 .andExpect(content().string("success"));
+    }
+
+    @Test
+    void webhookExceptionAdviceSanitizesLineBreaksInServletPathLogs() {
+        Logger logger = (Logger) LoggerFactory.getLogger(BillingWebhookExceptionAdvice.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            BillingWebhookExceptionAdvice advice = new BillingWebhookExceptionAdvice();
+            MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/v1/billing/webhooks/stripe");
+            request.setServletPath("/api/v1/billing/webhooks/stripe\r\nforged");
+
+            ResponseEntity<String> tooLarge = advice.payloadTooLarge(
+                    request, new BoundedRequestBodyReader.PayloadTooLargeException(1024));
+            assertEquals(413, tooLarge.getStatusCode().value());
+
+            ResponseEntity<String> failure = advice.internalFailure(
+                    request, new IllegalStateException("io failure"));
+            assertEquals(500, failure.getStatusCode().value());
+
+            assertEquals(2, appender.list.size());
+            assertTrue(appender.list.get(0).getFormattedMessage()
+                    .contains("path=/api/v1/billing/webhooks/stripe__forged"));
+            assertTrue(appender.list.get(1).getFormattedMessage()
+                    .contains("path=/api/v1/billing/webhooks/stripe__forged"));
+            for (ILoggingEvent event : appender.list) {
+                assertFalse(event.getFormattedMessage().contains("\r"));
+                assertFalse(event.getFormattedMessage().contains("\n"));
+            }
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
     }
 }

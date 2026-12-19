@@ -37,48 +37,50 @@ public class BillingWebhookCleanupJob {
     @Scheduled(cron = "0 30 3 * * ?", scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void cleanupExpiredEvents() {
         RLock lock = redissonClient.getLock(RedisKeyConstant.BILLING_WEBHOOK_CLEANUP_LOCK_KEY);
-        boolean locked;
+        boolean locked = false;
         try {
-            locked = lock.tryLock(0L, TimeUnit.SECONDS);
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            return;
-        } catch (RuntimeException ex) {
-            log.warn("billing_webhook_cleanup_lock_unavailable type={}", ex.getClass().getSimpleName());
-            return;
-        }
-        if (!locked) {
-            return;
-        }
-        try {
-            int retentionDays = Math.max(30, properties.getWebhookCleanup().getRetentionDays());
-            int batchSize = Math.max(50, properties.getWebhookCleanup().getBatchSize());
-            int maxRows = Math.max(batchSize, properties.getWebhookCleanup().getMaxRowsPerRun());
-            LocalDateTime cutoff = LocalDateTime.now(clock).minusDays(retentionDays);
-            int deletedTotal = 0;
+            try {
+                locked = lock.tryLock(0L, TimeUnit.SECONDS);
+            } catch (RuntimeException ex) {
+                log.warn("billing_webhook_cleanup_lock_unavailable type={}", ex.getClass().getSimpleName());
+                return;
+            }
+            if (!locked) {
+                return;
+            }
+            try {
+                int retentionDays = Math.max(30, properties.getWebhookCleanup().getRetentionDays());
+                int batchSize = Math.max(50, properties.getWebhookCleanup().getBatchSize());
+                int maxRows = Math.max(batchSize, properties.getWebhookCleanup().getMaxRowsPerRun());
+                LocalDateTime cutoff = LocalDateTime.now(clock).minusDays(retentionDays);
+                int deletedTotal = 0;
 
-            for (String status : CLEANABLE_STATUSES) {
-                while (deletedTotal < maxRows) {
-                    int remaining = Math.min(batchSize, maxRows - deletedTotal);
-                    List<Long> ids = webhookEventMapper.selectExpiredIdsByStatus(status, cutoff, remaining);
-                    if (ids == null || ids.isEmpty()) {
-                        break;
-                    }
-                    int deleted = webhookEventMapper.deleteByIds(ids);
-                    deletedTotal += deleted;
-                    if (ids.size() < remaining) {
-                        break;
+                for (String status : CLEANABLE_STATUSES) {
+                    while (deletedTotal < maxRows) {
+                        int remaining = Math.min(batchSize, maxRows - deletedTotal);
+                        List<Long> ids = webhookEventMapper.selectExpiredIdsByStatus(status, cutoff, remaining);
+                        if (ids == null || ids.isEmpty()) {
+                            break;
+                        }
+                        int deleted = webhookEventMapper.deleteByIds(ids);
+                        deletedTotal += deleted;
+                        if (ids.size() < remaining) {
+                            break;
+                        }
                     }
                 }
+                if (deletedTotal > 0) {
+                    log.info("billing_webhook_cleanup_completed deleted={} cutoff={}", deletedTotal, cutoff);
+                }
+            } catch (RuntimeException ex) {
+                log.warn("billing_webhook_cleanup_failed type={}", ex.getClass().getSimpleName(), ex);
             }
-            if (deletedTotal > 0) {
-                log.info("billing_webhook_cleanup_completed deleted={} cutoff={}", deletedTotal, cutoff);
-            }
-        } catch (RuntimeException ex) {
-            log.warn("billing_webhook_cleanup_failed type={}", ex.getClass().getSimpleName(), ex);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         } finally {
-            if (lock.isHeldByCurrentThread()) {
+            if (locked) {
                 try {
+                    // unlock 原子校验持锁线程，避免前置远程 isHeldByCurrentThread 异常逃逸 finally。
                     lock.unlock();
                 } catch (RuntimeException ex) {
                     log.warn("billing_webhook_cleanup_unlock_failed", ex);

@@ -88,7 +88,7 @@ public class OpenAiMediaAdapter implements ProviderAdapter, MediaOperationAdapte
         parts.add("file", new HttpEntity<>(resource, fileHeaders));
         multipart.fields().forEach(parts::add);
         RestClient.RequestBodySpec outbound = client.post().uri(url(context)).contentType(MediaType.MULTIPART_FORM_DATA);
-        outbound = authenticate(outbound, context);
+        outbound = withApiKeyHeader(outbound, context);
         byte[] bytes = read(outbound.body(parts), effectiveLimit(maxOutputBytes, context.getMaxOutputBytes()));
         MediaType resultType = switch (format) {
             case "json", "verbose_json" -> MediaType.APPLICATION_JSON;
@@ -132,13 +132,13 @@ public class OpenAiMediaAdapter implements ProviderAdapter, MediaOperationAdapte
             default -> throw unsupported();
         };
         body.put("model", model(context));
-        byte[] bytes = read(authenticate(client.post().uri(url(context)).contentType(MediaType.APPLICATION_JSON), context)
+        byte[] bytes = read(withApiKeyHeader(client.post().uri(url(context)).contentType(MediaType.APPLICATION_JSON), context)
                 .body(JSON.toJSONString(body)), effectiveLimit(maxOutputBytes, context.getMaxOutputBytes()));
         return new AdapterExchange.BinaryResult(bytes, type, AdapterExchange.UsageEvidence.unknown(),
                 200, Map.of("format", format, "bytes", String.valueOf(bytes.length)));
     }
 
-    private RestClient.RequestBodySpec authenticate(RestClient.RequestBodySpec request, ForwardContext context) {
+    private RestClient.RequestBodySpec withApiKeyHeader(RestClient.RequestBodySpec request, ForwardContext context) {
         return request.header(protocol == UpstreamProtocol.OPENAI_COMPAT
                         ? HttpHeaders.AUTHORIZATION : "api-key",
                 protocol == UpstreamProtocol.OPENAI_COMPAT ? "Bearer " + context.getApiKey() : context.getApiKey());

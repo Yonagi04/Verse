@@ -283,7 +283,6 @@ class BillingWebhookAndSyncServiceTest {
         RLock lock = mock(RLock.class);
         when(redisson.getLock(anyString())).thenReturn(lock);
         when(lock.tryLock(0L, java.util.concurrent.TimeUnit.SECONDS)).thenReturn(true);
-        when(lock.isHeldByCurrentThread()).thenReturn(true);
 
         BillingOrderDO stuckPaid = order("BO_STUCK", BillingOrderStatus.PAID);
         BillingRefundDO dueRefund = new BillingRefundDO();
@@ -315,6 +314,7 @@ class BillingWebhookAndSyncServiceTest {
         phaseOrder.verify(orderMapper).selectDueForCompensation(eq("CANCELED"), any(), eq(5));
         phaseOrder.verify(txService).advancePostCloseProbeTx(canceledProbe, false);
         verify(lock).unlock();
+        verify(lock, never()).isHeldByCurrentThread();
     }
 
     @Test
@@ -364,7 +364,6 @@ class BillingWebhookAndSyncServiceTest {
         verify(eventMapper, never()).selectExpiredIdsByStatus(anyString(), any(), anyInt());
 
         when(lock.tryLock(0L, java.util.concurrent.TimeUnit.SECONDS)).thenReturn(true);
-        when(lock.isHeldByCurrentThread()).thenReturn(true);
         when(eventMapper.selectExpiredIdsByStatus(eq("PROCESSED"), any(), eq(50))).thenReturn(List.of(1L, 2L, 3L));
         when(eventMapper.selectExpiredIdsByStatus(eq("IGNORED"), any(), eq(50))).thenReturn(List.of(4L));
         when(eventMapper.deleteByIds(List.of(1L, 2L, 3L))).thenReturn(3);
@@ -375,6 +374,7 @@ class BillingWebhookAndSyncServiceTest {
         verify(eventMapper).deleteByIds(List.of(1L, 2L, 3L));
         verify(eventMapper).deleteByIds(List.of(4L));
         verify(lock).unlock();
+        verify(lock, never()).isHeldByCurrentThread();
     }
 
     private BillingOrderDO order(String orderNo, BillingOrderStatus status) {

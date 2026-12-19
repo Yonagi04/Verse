@@ -11,7 +11,9 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
@@ -26,7 +28,7 @@ import java.util.Map;
  *
  * <p>禁止使用 {@code @RequestBody} 与 {@code getParameterMap()}，直接通过
  * {@link BoundedRequestBodyReader} 对原始输入流执行 256 KiB 硬截断读取，再转为纯值对象交由 Service 处理。</p>
- * <p>路由不限制 HTTP Method 而是在入口显式校验 {@code POST}，确保非 POST 请求已绑定本控制器并由
+ * <p>将 {@code POST} 主入口与非 {@code POST} 拒单入口同路径显式拆分，确保非 POST 请求仍绑定本控制器并由
  * {@link BillingWebhookExceptionAdvice} 返回精确 HTTP 405，避免方法匹配前置异常漏入全局处理器被包为 HTTP 200。</p>
  */
 @RestController
@@ -38,14 +40,10 @@ public class BillingWebhookController {
     private final BillingProperties properties;
 
     /** 接收并处理各支付渠道异步通知回调（仅接受 POST）。 */
-    @RequestMapping("/{provider}")
+    @PostMapping("/{provider}")
     public ResponseEntity<String> receiveWebhook(@PathVariable String provider,
                                                  HttpServletRequest request)
-            throws IOException, HttpRequestMethodNotSupportedException {
-        if (!HttpMethod.POST.matches(request.getMethod())) {
-            throw new HttpRequestMethodNotSupportedException(
-                    request.getMethod(), List.of(HttpMethod.POST.name()));
-        }
+            throws IOException {
         int maxBytes = Math.max(1024, properties.getWebhookMaxBodyBytes());
         byte[] rawBody = BoundedRequestBodyReader.readBounded(request.getInputStream(), maxBytes);
         GatewayWebhookRequest webhookRequest = new GatewayWebhookRequest(
@@ -59,6 +57,24 @@ public class BillingWebhookController {
         return ResponseEntity.status(ack.httpStatus())
                 .contentType(MediaType.parseMediaType(ack.contentType()))
                 .body(ack.body());
+    }
+
+    /** 显式拒绝非 POST 回调请求，交由 {@link BillingWebhookExceptionAdvice} 输出精确 HTTP 405。 */
+    @RequestMapping(
+            value = "/{provider}",
+            method = {
+                    RequestMethod.GET,
+                    RequestMethod.HEAD,
+                    RequestMethod.PUT,
+                    RequestMethod.PATCH,
+                    RequestMethod.DELETE,
+                    RequestMethod.OPTIONS,
+                    RequestMethod.TRACE
+            })
+    public ResponseEntity<String> rejectUnsupportedMethod(HttpServletRequest request)
+            throws HttpRequestMethodNotSupportedException {
+        throw new HttpRequestMethodNotSupportedException(
+                request.getMethod(), List.of(HttpMethod.POST.name()));
     }
 
     private static Map<String, String> extractLowercaseHeaders(HttpServletRequest request) {
