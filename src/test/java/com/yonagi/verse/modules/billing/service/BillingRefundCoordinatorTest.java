@@ -24,6 +24,7 @@ import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -41,6 +42,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class BillingRefundCoordinatorTest {
+
+    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     private BillingProperties properties;
     private BillingRefundMapper refundMapper;
@@ -91,7 +94,7 @@ class BillingRefundCoordinatorTest {
         when(fulfillmentPort.reserveRefundBarrier(any()))
                 .thenReturn(TenantPlanRefundBarrierResult.BARRIER_RESERVED);
         when(gateway.refundOrder(any()))
-                .thenReturn(GatewayRefundResult.succeeded("SET_1", LocalDateTime.now()));
+                .thenReturn(GatewayRefundResult.succeeded("SET_1", nowShanghai()));
         when(refundMapper.casMarkSucceeded(eq(1L), eq(1L), eq("SET_1"), any())).thenReturn(1);
 
         coordinator.executeRefundIfEnabled(1L);
@@ -130,7 +133,7 @@ class BillingRefundCoordinatorTest {
     void retryAlwaysQueriesFirstAndSkipsResendWhenAlreadySucceededOrResendsSameRefundNo() {
         // 1. 过期 PROCESSING 抢占后先查 queryRefund 发现渠道已退成功 -> 直接完结不重发 refundOrder
         BillingRefundDO expired = sampleRefund(3L, "BR_3", "BO_3", BillingRefundStatus.PROCESSING, 1, 1L);
-        expired.setNextRetryAt(LocalDateTime.now().minusSeconds(5));
+        expired.setNextRetryAt(nowShanghai().minusSeconds(5));
         BillingRefundDO reclaimed = sampleRefund(3L, "BR_3", "BO_3", BillingRefundStatus.PROCESSING, 2, 2L);
         BillingRefundDO succeeded = sampleRefund(3L, "BR_3", "BO_3", BillingRefundStatus.SUCCEEDED, 2, 3L);
         when(refundMapper.selectByRefundId(3L)).thenReturn(expired, reclaimed, succeeded);
@@ -138,7 +141,7 @@ class BillingRefundCoordinatorTest {
         when(orderMapper.selectByOrderNo("BO_3")).thenReturn(sampleOrder("BO_3", BillingOrderStatus.REFUNDING));
         when(fulfillmentPort.reserveRefundBarrier(any()))
                 .thenReturn(TenantPlanRefundBarrierResult.BARRIER_RESERVED);
-        when(gateway.queryRefund(any())).thenReturn(GatewayRefundResult.succeeded("SET_3", LocalDateTime.now()));
+        when(gateway.queryRefund(any())).thenReturn(GatewayRefundResult.succeeded("SET_3", nowShanghai()));
         when(refundMapper.casMarkSucceeded(eq(3L), eq(2L), eq("SET_3"), any())).thenReturn(1);
 
         coordinator.executeRefundIfEnabled(3L);
@@ -149,7 +152,7 @@ class BillingRefundCoordinatorTest {
 
         // 2. queryRefund 返回 NOT_FOUND 时复用相同 refundNo 重发，且网络超时异常在内部消化并排指数退避
         BillingRefundDO expired2 = sampleRefund(4L, "BR_4", "BO_4", BillingRefundStatus.PROCESSING, 1, 1L);
-        expired2.setNextRetryAt(LocalDateTime.now().minusSeconds(5));
+        expired2.setNextRetryAt(nowShanghai().minusSeconds(5));
         BillingRefundDO reclaimed2 = sampleRefund(4L, "BR_4", "BO_4", BillingRefundStatus.PROCESSING, 2, 2L);
         when(refundMapper.selectByRefundId(4L)).thenReturn(expired2, reclaimed2, reclaimed2, reclaimed2);
         when(refundMapper.casClaimExpiredProcessing(eq(4L), eq(1L), any(), any())).thenReturn(1);
@@ -185,7 +188,7 @@ class BillingRefundCoordinatorTest {
 
         // 3. 手动 /sync 遇未到期 60s 租约 PROCESSING 时仅做只读 queryRefund，绝不递增 retry_count 或重发 refundOrder
         BillingRefundDO inLease = sampleRefund(6L, "BR_6", "BO_6", BillingRefundStatus.PROCESSING, 1, 1L);
-        inLease.setNextRetryAt(LocalDateTime.now().plusSeconds(45));
+        inLease.setNextRetryAt(nowShanghai().plusSeconds(45));
         when(refundMapper.selectByRefundId(6L)).thenReturn(inLease);
         doReturn(GatewayRefundResult.processing("re_6", "pending")).when(gateway).queryRefund(any());
 
@@ -228,5 +231,9 @@ class BillingRefundCoordinatorTest {
         o.setAmountMinor(29900L);
         o.setStatus(status.name());
         return o;
+    }
+
+    private static LocalDateTime nowShanghai() {
+        return LocalDateTime.now(SHANGHAI);
     }
 }

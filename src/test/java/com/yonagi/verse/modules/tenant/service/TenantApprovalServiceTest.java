@@ -84,7 +84,11 @@ class TenantApprovalServiceTest {
         TenantDO tenant = new TenantDO();
         tenant.setTenantId(20L);
         tenant.setName("当前团队");
+        tenant.setType("TEAM");
+        tenant.setPlanTier("FREE");
         when(validation.validateTenantTeamActive(eq(20L), any())).thenReturn(tenant);
+        TenantAccessPolicy tenantAccess = mock(TenantAccessPolicy.class);
+        when(tenantAccess.lockActiveTenantForUpdateEntity(20L)).thenReturn(tenant);
         memberships = mock(UserTenantService.class);
         when(memberships.isUserJoinedTenant(anyLong(), eq(20L))).thenReturn(true);
         when(memberships.createUserTenant(30L, 20L, "MEMBER")).thenReturn(true);
@@ -93,7 +97,7 @@ class TenantApprovalServiceTest {
         activities = mock(TenantActivityRecorder.class);
         redis = mock(StringRedisTemplate.class);
         users = mock(UserMapper.class);
-        TenantApprovalService target = new TenantApprovalService(mock(TenantAccessPolicy.class),
+        TenantApprovalService target = new TenantApprovalService(tenantAccess,
                 requests,
                 validation,
                 memberships,

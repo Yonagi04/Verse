@@ -40,6 +40,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -62,6 +63,8 @@ import static org.mockito.Mockito.when;
 import org.mockito.ArgumentCaptor;
 
 class BillingOrderServiceAndTxTest {
+
+    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     private TenantAccessPort tenantAccess;
     private BillingOrderMapper orderMapper;
@@ -195,7 +198,7 @@ class BillingOrderServiceAndTxTest {
 
         GatewayWebhookEvent retryEvt = new GatewayWebhookEvent(
                 "evt-retry", "TRADE_SUCCESS", GatewayWebhookAction.PAID,
-                "BO_PAID", "BO_PAID", "TRADE_1", 29900L, "CNY", LocalDateTime.now(), "{}");
+                "BO_PAID", "BO_PAID", "TRADE_1", 29900L, "CNY", nowShanghai(), "{}");
         BillingOrderTxService.WebhookTxResult retryRes =
                 txService.recordWebhookAndApplyTx(PaymentProviderType.ALIPAY, retryEvt, "digest");
         assertEquals(BillingOrderTxService.WebhookTxOutcome.READY_FOR_FULFILLMENT, retryRes.outcome());
@@ -210,7 +213,7 @@ class BillingOrderServiceAndTxTest {
         when(orderMapper.selectByOrderNo("BO_MISMATCH")).thenReturn(pending);
         GatewayWebhookEvent mismatchEvt = new GatewayWebhookEvent(
                 "evt-mismatch", "TRADE_SUCCESS", GatewayWebhookAction.PAID,
-                "BO_MISMATCH", "BO_MISMATCH", "TRADE_M", 1L, "CNY", LocalDateTime.now(), "{}");
+                "BO_MISMATCH", "BO_MISMATCH", "TRADE_M", 1L, "CNY", nowShanghai(), "{}");
         BillingOrderTxService.WebhookTxResult mismatchRes =
                 txService.recordWebhookAndApplyTx(PaymentProviderType.ALIPAY, mismatchEvt, "digest");
         assertEquals(BillingOrderTxService.WebhookTxOutcome.REFUND_REQUIRED, mismatchRes.outcome());
@@ -221,7 +224,7 @@ class BillingOrderServiceAndTxTest {
         when(orderMapper.selectByOrderNo("BO_CANCELED")).thenReturn(canceled);
         GatewayWebhookEvent lateEvt = new GatewayWebhookEvent(
                 "evt-late", "TRADE_SUCCESS", GatewayWebhookAction.PAID,
-                "BO_CANCELED", "BO_CANCELED", "TRADE_LATE", 29900L, "CNY", LocalDateTime.now(), "{}");
+                "BO_CANCELED", "BO_CANCELED", "TRADE_LATE", 29900L, "CNY", nowShanghai(), "{}");
         BillingOrderTxService.WebhookTxResult lateRes =
                 txService.recordWebhookAndApplyTx(PaymentProviderType.ALIPAY, lateEvt, "digest");
         assertEquals(BillingOrderTxService.WebhookTxOutcome.REFUND_REQUIRED, lateRes.outcome());
@@ -234,14 +237,14 @@ class BillingOrderServiceAndTxTest {
 
         GatewayWebhookEvent sameTrade = new GatewayWebhookEvent(
                 "evt-same", "TRADE_SUCCESS", GatewayWebhookAction.PAID,
-                "BO_DONE", "BO_DONE", "TRADE_ORIG", 29900L, "CNY", LocalDateTime.now(), "{}");
+                "BO_DONE", "BO_DONE", "TRADE_ORIG", 29900L, "CNY", nowShanghai(), "{}");
         BillingOrderTxService.WebhookTxResult sameRes =
                 txService.recordWebhookAndApplyTx(PaymentProviderType.ALIPAY, sameTrade, "digest");
         assertEquals(BillingOrderTxService.WebhookTxOutcome.COMPLETED_NO_FULFILL, sameRes.outcome());
 
         GatewayWebhookEvent diffTrade = new GatewayWebhookEvent(
                 "evt-diff", "TRADE_SUCCESS", GatewayWebhookAction.PAID,
-                "BO_DONE", "BO_DONE", "TRADE_SECOND", 29900L, "CNY", LocalDateTime.now(), "{}");
+                "BO_DONE", "BO_DONE", "TRADE_SECOND", 29900L, "CNY", nowShanghai(), "{}");
         BillingOrderTxService.WebhookTxResult diffRes =
                 txService.recordWebhookAndApplyTx(PaymentProviderType.ALIPAY, diffTrade, "digest");
         assertEquals(BillingOrderTxService.WebhookTxOutcome.REFUND_REQUIRED, diffRes.outcome());
@@ -435,7 +438,7 @@ class BillingOrderServiceAndTxTest {
 
         BillingOrderDO expiredPending = sampleOrder("BO_EXP", 100L, BillingOrderStatus.PENDING);
         expiredPending.setExpectedPlanVersion(2L);
-        expiredPending.setExpiresAt(LocalDateTime.now().minusMinutes(5));
+        expiredPending.setExpiresAt(nowShanghai().minusMinutes(5));
         when(orderMapper.selectByTenantAndClientRequestId(100L, "req-exp")).thenReturn(expiredPending);
         ClientException expReplay = assertThrows(ClientException.class, () -> txService.createInitOrderTx(
                 actor, 100L, BillingOrderType.UPGRADE, TenantPlanTier.STANDARD, BillingCycle.MONTHLY,
@@ -461,7 +464,7 @@ class BillingOrderServiceAndTxTest {
                 .thenReturn(sampleOrder("BO_FUL", 100L, BillingOrderStatus.FULFILLED));
         GatewayWebhookEvent dupEvt = new GatewayWebhookEvent(
                 "evt-done", "checkout.session.completed", GatewayWebhookAction.PAID,
-                "BO_FUL", "cs_1", "pi_1", 29900L, "CNY", LocalDateTime.now(), "{}");
+                "BO_FUL", "cs_1", "pi_1", 29900L, "CNY", nowShanghai(), "{}");
         assertEquals(BillingOrderTxService.WebhookTxOutcome.DUPLICATE_DONE,
                 txService.recordWebhookAndApplyTx(PaymentProviderType.STRIPE, dupEvt, "d").outcome());
 
@@ -471,7 +474,7 @@ class BillingOrderServiceAndTxTest {
         when(orderMapper.selectByProviderAndSession("STRIPE", "cs_missing")).thenReturn(null);
         GatewayWebhookEvent missingEvt = new GatewayWebhookEvent(
                 "evt-miss", "checkout.session.completed", GatewayWebhookAction.PAID,
-                "BO_MISSING", "cs_missing", "pi_x", 29900L, "CNY", LocalDateTime.now(), "{}");
+                "BO_MISSING", "cs_missing", "pi_x", 29900L, "CNY", nowShanghai(), "{}");
         assertEquals(BillingOrderTxService.WebhookTxOutcome.IGNORED,
                 txService.recordWebhookAndApplyTx(PaymentProviderType.STRIPE, missingEvt, "d").outcome());
 
@@ -507,7 +510,7 @@ class BillingOrderServiceAndTxTest {
         when(orderMapper.casMarkPaid(eq("BO_PAY"), eq("PENDING"), eq(0L), eq("TR_OK"), eq(29900L), any(), any()))
                 .thenReturn(1);
         GatewayOrderQueryResult paidQuery = new GatewayOrderQueryResult(
-                GatewayPaymentState.PAID, "TR_OK", 29900L, "CNY", LocalDateTime.now(), "OK");
+                GatewayPaymentState.PAID, "TR_OK", 29900L, "CNY", nowShanghai(), "OK");
         BillingOrderTxService.PaymentApplyResult paidRes = txService.applySyncPaidTx(
                 "BO_PAY", PaymentProviderType.ALIPAY, paidQuery);
         assertEquals(BillingOrderTxService.PaymentApplyOutcome.READY_FOR_FULFILLMENT, paidRes.outcome());
@@ -527,7 +530,7 @@ class BillingOrderServiceAndTxTest {
         BillingOrderDO pendingMismatch = sampleOrder("BO_MIS_100", 100L, BillingOrderStatus.PENDING);
         when(orderMapper.selectByOrderNo("BO_MIS_100")).thenReturn(pendingMismatch);
         GatewayOrderQueryResult paid100 = new GatewayOrderQueryResult(
-                GatewayPaymentState.PAID, "TR_100", 100L, "CNY", LocalDateTime.now(), "OK");
+                GatewayPaymentState.PAID, "TR_100", 100L, "CNY", nowShanghai(), "OK");
         BillingOrderTxService.PaymentApplyResult misRes =
                 txService.applySyncPaidTx("BO_MIS_100", PaymentProviderType.ALIPAY, paid100);
         assertEquals(BillingOrderTxService.PaymentApplyOutcome.REFUND_ENQUEUED, misRes.outcome());
@@ -542,7 +545,7 @@ class BillingOrderServiceAndTxTest {
         when(orderMapper.selectByOrderNo("BO_REF_1")).thenReturn(refunding);
         BillingOrderTxService.PaymentApplyResult dupRefunding = txService.applySyncPaidTx(
                 "BO_REF_1", PaymentProviderType.ALIPAY,
-                new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_R1", 29900L, "CNY", LocalDateTime.now(), ""));
+                new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_R1", 29900L, "CNY", nowShanghai(), ""));
         assertEquals(BillingOrderTxService.PaymentApplyOutcome.REFUND_ENQUEUED, dupRefunding.outcome());
         verify(orderMapper, never()).casMarkPaid(eq("BO_REF_1"), any(), anyLong(), any(), any(), any(), any());
 
@@ -562,7 +565,7 @@ class BillingOrderServiceAndTxTest {
         when(orderMapper.selectByOrderNo("BO_NO_TR")).thenReturn(canceledNoTrade);
         BillingOrderTxService.PaymentApplyResult noTradeRes = txService.applySyncPaidTx(
                 "BO_NO_TR", PaymentProviderType.ALIPAY,
-                new GatewayOrderQueryResult(GatewayPaymentState.PAID, null, 0L, "CNY", LocalDateTime.now(), ""));
+                new GatewayOrderQueryResult(GatewayPaymentState.PAID, null, 0L, "CNY", nowShanghai(), ""));
         assertEquals(BillingOrderTxService.PaymentApplyOutcome.REFUND_REQUIRED, noTradeRes.outcome());
         assertNull(noTradeRes.refundId());
     }
@@ -601,9 +604,13 @@ class BillingOrderServiceAndTxTest {
         order.setCurrency("CNY");
         order.setAmountMinor(29900L);
         order.setStatus(status.name());
-        order.setExpiresAt(LocalDateTime.now().plusMinutes(30));
+        order.setExpiresAt(nowShanghai().plusMinutes(30));
         order.setVersion(0L);
         order.setRetryCount(0);
         return order;
+    }
+
+    private static LocalDateTime nowShanghai() {
+        return LocalDateTime.now(SHANGHAI);
     }
 }

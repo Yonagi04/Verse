@@ -139,7 +139,7 @@ class LlmCostBudgetMySqlIntegrationTest {
         guard = new CostAlertDeliveryGuard(ledger, mock(TenantCostBudgetLedger.class), tenantMembership, map(LlmCostAlertEventMapper.class), map(LlmCostAlertDeliveryMapper.class), userDirectory, guardRecords, time);
         when(guardRecords.lockAttempt(anyString(), anyString(), anyLong(), anyLong(), any())).thenReturn(true);
         jdbc.update("INSERT INTO t_user(user_id,username,nickname,password,email,email_hash) VALUES (1,'owner','管理员','test','encrypted','same-email'),(4,'member','成员','test','encrypted','same-email'),(5,'admin','管理员2','test','encrypted','same-email')");
-        jdbc.update("INSERT INTO t_tenant(tenant_id,name,type,owner_id,activity_recording_enabled) VALUES(2,'测试团队','TEAM',1,1)");
+        jdbc.update("INSERT INTO t_tenant(tenant_id,name,type,plan_tier,owner_id,activity_recording_enabled) VALUES(2,'测试团队','TEAM','PREMIUM',1,1)");
         jdbc.update("INSERT INTO t_user_tenant(user_id,tenant_id,role) VALUES(1,2,'SUPER_ADMIN'),(4,2,'MEMBER'),(5,2,'ADMIN')");
         jdbc.update("INSERT INTO t_api_key(api_key_id,user_id,tenant_id,api_key,key_prefix) VALUES(3,1,2,'test-hash','sk_test')");
         for (long id : List.of(10L,11L)) {
@@ -167,20 +167,19 @@ class LlmCostBudgetMySqlIntegrationTest {
     private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class); }
 
     @RepeatedTest(5) void sameAdministratorCanCreateTwoModelsWhileBothHoldPermissionLocks() throws Exception {
-        var users = map(UserMapper.class);
-        var beforeUserLock = new CyclicBarrier(2);
-        var coordinatedUsers = mock(UserMapper.class, invocation -> {
-            // 两个事务均已完成权限当前读，再同时申请创建流程的用户锁。
-            if (invocation.getMethod().getName().startsWith("selectActiveUserFor")) {
-                beforeUserLock.await(5, TimeUnit.SECONDS);
-            }
-            return org.mockito.AdditionalAnswers.delegatesTo(users).answer(invocation);
-        });
-        var models = modelManagement(coordinatedUsers);
+        var startTogether = new CyclicBarrier(2);
+        var models = modelManagement(map(UserMapper.class));
         var pool = Executors.newFixedThreadPool(2);
         try {
-            var first = pool.submit(() -> tx.execute(ignored -> models.addLlmService(1L, 2L, newModel("concurrent-a"))));
-            var second = pool.submit(() -> tx.execute(ignored -> models.addLlmService(1L, 2L, newModel("concurrent-b"))));
+            // 同租户模型创建在事务首位串行获取 t_tenant 排他锁（防配额并发超限及 S->X 死锁），双线程同刻发起应均成功提交。
+            var first = pool.submit(() -> {
+                startTogether.await(5, TimeUnit.SECONDS);
+                return tx.execute(ignored -> models.addLlmService(1L, 2L, newModel("concurrent-a")));
+            });
+            var second = pool.submit(() -> {
+                startTogether.await(5, TimeUnit.SECONDS);
+                return tx.execute(ignored -> models.addLlmService(1L, 2L, newModel("concurrent-b")));
+            });
             assertEquals(Boolean.TRUE, first.get(10, TimeUnit.SECONDS));
             assertEquals(Boolean.TRUE, second.get(10, TimeUnit.SECONDS));
             assertEquals(4, count("t_llm_service"));

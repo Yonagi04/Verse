@@ -42,6 +42,7 @@ import org.springframework.data.redis.core.ValueOperations;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 
@@ -63,6 +64,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class BillingWebhookAndSyncServiceTest {
+
+    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     private PaymentGateway gateway;
     private BillingOrderTxService txService;
@@ -133,13 +136,13 @@ class BillingWebhookAndSyncServiceTest {
 
         GatewayWebhookEvent validEvent = new GatewayWebhookEvent(
                 "notify-1", "TRADE_SUCCESS", GatewayWebhookAction.PAID,
-                "BO_INFLIGHT", "BO_INFLIGHT", "T_1", 29900L, "CNY", LocalDateTime.now(), "{}");
+                "BO_INFLIGHT", "BO_INFLIGHT", "T_1", 29900L, "CNY", nowShanghai(), "{}");
         doReturn(validEvent).when(gateway).parseAndVerifyWebhook(req);
         BillingOrderDO paid = order("BO_INFLIGHT", BillingOrderStatus.PAID);
         when(txService.recordWebhookAndApplyTx(eq(PaymentProviderType.ALIPAY), eq(validEvent), anyString()))
                 .thenReturn(BillingOrderTxService.WebhookTxResult.readyForFulfillment(10L, paid));
         when(fulfillmentPort.fulfillPaidOrder(any())).thenReturn(TenantPlanFulfillmentResult.fulfilled(
-                TenantPlanTier.FREE, TenantPlanTier.STANDARD, 1L, LocalDateTime.now().plusMonths(1)));
+                TenantPlanTier.FREE, TenantPlanTier.STANDARD, 1L, nowShanghai().plusMonths(1)));
         when(txService.markFulfilledTx("BO_INFLIGHT", 0L, 10L))
                 .thenReturn(order("BO_INFLIGHT", BillingOrderStatus.FULFILLED));
 
@@ -156,7 +159,7 @@ class BillingWebhookAndSyncServiceTest {
                 "application/x-www-form-urlencoded", "UTF-8", Map.of());
         GatewayWebhookEvent event = new GatewayWebhookEvent(
                 "notify-2", "TRADE_SUCCESS", GatewayWebhookAction.PAID,
-                "BO_TX2", "BO_TX2", "T_2", 29900L, "CNY", LocalDateTime.now(), "{}");
+                "BO_TX2", "BO_TX2", "T_2", 29900L, "CNY", nowShanghai(), "{}");
         when(gateway.parseAndVerifyWebhook(req)).thenReturn(event);
         BillingOrderDO paid = order("BO_TX2", BillingOrderStatus.PAID);
         when(txService.recordWebhookAndApplyTx(eq(PaymentProviderType.ALIPAY), eq(event), anyString()))
@@ -191,7 +194,7 @@ class BillingWebhookAndSyncServiceTest {
         when(gateway.queryOrder("BO_RACE_CANCEL", "S1", null))
                 .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.PENDING, null, null, null, null, "WAIT"))
                 .thenReturn(new GatewayOrderQueryResult(
-                        GatewayPaymentState.PAID, "T_PAID", 29900L, "CNY", LocalDateTime.now(), "SUCCESS"));
+                        GatewayPaymentState.PAID, "T_PAID", 29900L, "CNY", nowShanghai(), "SUCCESS"));
         when(gateway.closeOrder("BO_RACE_CANCEL", "S1")).thenReturn(GatewayCloseOutcome.FAILED);
         BillingOrderDO paid = order("BO_RACE_CANCEL", BillingOrderStatus.PAID);
         BillingOrderDO fulfilled = order("BO_RACE_CANCEL", BillingOrderStatus.FULFILLED);
@@ -199,7 +202,7 @@ class BillingWebhookAndSyncServiceTest {
                 .thenReturn(new BillingOrderTxService.PaymentApplyResult(
                         BillingOrderTxService.PaymentApplyOutcome.READY_FOR_FULFILLMENT, paid, null, null));
         when(fulfillmentPort.fulfillPaidOrder(any())).thenReturn(TenantPlanFulfillmentResult.fulfilled(
-                TenantPlanTier.FREE, TenantPlanTier.STANDARD, 1L, LocalDateTime.now().plusMonths(1)));
+                TenantPlanTier.FREE, TenantPlanTier.STANDARD, 1L, nowShanghai().plusMonths(1)));
         when(txService.markFulfilledTx("BO_RACE_CANCEL", 0L, null)).thenReturn(fulfilled);
 
         BillingOrderDetailRespDTO cancelRes = syncService.cancelOrder(actor, "BO_RACE_CANCEL");
@@ -244,11 +247,11 @@ class BillingWebhookAndSyncServiceTest {
 
         // 1. 已取消订单在 24h 内被 /sync 核查到迟到付款 -> 入队并触发自动退款 -> 返回 REFUNDED 与 refundNo
         BillingOrderDO canceled = order("BO_LATE", BillingOrderStatus.CANCELED);
-        canceled.setCreateTime(LocalDateTime.now().minusMinutes(5));
+        canceled.setCreateTime(nowShanghai().minusMinutes(5));
         when(orderMapper.selectByOrderNoAndTenant("BO_LATE", 100L)).thenReturn(canceled);
         when(gateway.queryOrder("BO_LATE", "S1", null))
                 .thenReturn(new GatewayOrderQueryResult(
-                        GatewayPaymentState.PAID, "TR_LATE", 29900L, "CNY", LocalDateTime.now(), "SUCCESS"));
+                        GatewayPaymentState.PAID, "TR_LATE", 29900L, "CNY", nowShanghai(), "SUCCESS"));
         when(txService.applySyncPaidTx(eq("BO_LATE"), eq(PaymentProviderType.ALIPAY), any()))
                 .thenReturn(new BillingOrderTxService.PaymentApplyResult(
                         BillingOrderTxService.PaymentApplyOutcome.REFUND_ENQUEUED,
@@ -258,7 +261,7 @@ class BillingWebhookAndSyncServiceTest {
         refundRow.setRefundNo("BR_LATE_99");
         refundRow.setStatus("SUCCEEDED");
         refundRow.setRefundAmountMinor(29900L);
-        refundRow.setRefundedAt(LocalDateTime.now());
+        refundRow.setRefundedAt(nowShanghai());
         when(refundMapper.selectLatestByOrderNo("BO_LATE")).thenReturn(refundRow);
 
         BillingOrderDetailRespDTO resp = syncService.syncOrder(actor, "BO_LATE");
@@ -328,7 +331,7 @@ class BillingWebhookAndSyncServiceTest {
                 "application/x-www-form-urlencoded", "UTF-8", Map.of());
         GatewayWebhookEvent evt = new GatewayWebhookEvent(
                 "notify-dup", "TRADE_SUCCESS", GatewayWebhookAction.PAID,
-                "BO_D", "S1", "T1", 29900L, "CNY", LocalDateTime.now(), "{}");
+                "BO_D", "S1", "T1", 29900L, "CNY", nowShanghai(), "{}");
         doReturn(evt).when(gateway).parseAndVerifyWebhook(req);
         BillingOrderDO active = order("BO_D", BillingOrderStatus.PENDING);
 
@@ -391,10 +394,14 @@ class BillingWebhookAndSyncServiceTest {
         o.setAmountMinor(29900L);
         o.setProviderSessionId("S1");
         o.setStatus(status.name());
-        o.setExpiresAt(LocalDateTime.now().plusMinutes(20));
-        o.setCreateTime(LocalDateTime.now().minusMinutes(1));
+        o.setExpiresAt(nowShanghai().plusMinutes(20));
+        o.setCreateTime(nowShanghai().minusMinutes(1));
         o.setVersion(0L);
         o.setRetryCount(0);
         return o;
+    }
+
+    private static LocalDateTime nowShanghai() {
+        return LocalDateTime.now(SHANGHAI);
     }
 }

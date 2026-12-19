@@ -129,6 +129,8 @@ public class UserAccountClosureIntegrationTest {
         when(redis.opsForValue().setIfAbsent(anyString(), anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
         dependencies.put(StringRedisTemplate.class, redis);
         dependencies.put(UserMapper.class, users);
+        dependencies.put(com.yonagi.verse.modules.identity.api.UserDirectoryPort.class,
+                new com.yonagi.verse.modules.identity.infra.adapter.UserDirectoryAdapter(users));
         dependencies.put(TenantMapper.class, session.getMapper(TenantMapper.class));
         dependencies.put(UserTenantMapper.class, session.getMapper(UserTenantMapper.class));
         dependencies.put(ApiKeyMapper.class, keys);
