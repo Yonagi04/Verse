@@ -17,6 +17,13 @@
     <packaging>jar</packaging>
     <name>Verse</name>
     <description>Verse - Unified LLM Gateway for Multiple LLM Providers</description>
+    <licenses>
+        <license>
+            <name>Apache License, Version 2.0</name>
+            <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
 
     <properties>
         <java.version>21</java.version>
