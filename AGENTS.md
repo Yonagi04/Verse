@@ -7,7 +7,7 @@ Verse 仓库的 Agent 开发入口。本文只保存高频、全局规则；专�
 
 - Java 21、Spring Boot 3.2、Maven、MyBatis-Plus、MySQL、Redisson。
 - 后端根包：`com.yonagi.verse`；前端位于 `D:\Code\verse-frontend`。
-- 后端采用统一的 **Modular Monolith（模块化单体）** 组织：`common/*` 为纯技术底座（禁止反向依赖任何业务模块），`modules/{domain}/{api,web,service,domain,infra,job}` 为 9 个无环业务模块（`identity`、`tenant`、`notification`、`apikey`、`usage`、`llm`、`budget`、`playground`、`skillhub`）。
+- 后端采用统一的 **Modular Monolith（模块化单体）** 组织：`common/*` 为纯技术底座（禁止反向依赖任何业务模块），`modules/{domain}/{api,web,service,domain,infra,job}` 为 10 个无环业务模块（`identity`、`tenant`、`notification`、`apikey`、`usage`、`llm`、`budget`、`playground`、`skillhub`、`billing`）。
 - 跨模块协作必须且只能依赖目标模块的 `modules.{domain}.api` 公开契约与 SPI，严禁跨模块直连对方 `infra/mapper`、`infra/entity` 或内部 `service`；相关约束由 `ArchitectureRulesTest`（10 条硬阻断 ArchUnit 规则）在 `mvn test` 中自动守卫。
 - 控制器位于 `modules.{domain}.web` 并通常返回 `Result<T>`，成功使用 `Results.success(...)`；协议兼容的透传接口可以例外。
 - 业务异常使用实现 `IErrorCode` 的领域错误码，并抛出 `ClientException` 或 `ServerException`。
