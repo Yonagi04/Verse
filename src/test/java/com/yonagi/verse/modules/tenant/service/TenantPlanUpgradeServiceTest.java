@@ -122,6 +122,64 @@ class TenantPlanUpgradeServiceTest {
         assertEquals(TenantPlanErrorCodeEnum.PLAN_DIRECT_UPGRADE_DISABLED.code(), disabled.getErrorCode());
     }
 
+    @Test
+    void rejectsInvalidTargetMissingEntitiesCasFailureAndInvalidatesCachesAfterCommitSafely() {
+        // 1. 目标方案非法或 FREE 直接拒绝
+        ClientException nullTarget = assertThrows(ClientException.class,
+                () -> service.upgradePlan(1L, 10L, upgradeReq(null, "MONTHLY", "0")));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_TRANSITION_INVALID.code(), nullTarget.getErrorCode());
+        ClientException freeTarget = assertThrows(ClientException.class,
+                () -> service.upgradePlan(1L, 10L, upgradeReq("FREE", " ", "0")));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_TRANSITION_INVALID.code(), freeTarget.getErrorCode());
+
+        // 2. 租户 / 活跃用户 / 成员关系缺失
+        when(tenantMapper.selectActiveTenantForUpdate(10L)).thenReturn(null);
+        assertEquals(TenantErrorCodeEnum.TENANT_NOT_EXIST.code(),
+                assertThrows(ClientException.class,
+                        () -> service.upgradePlan(1L, 10L, upgradeReq("STANDARD", null, "0"))).getErrorCode());
+
+        TenantDO tenant = teamTenant(10L, "FREE", 0L);
+        tenant.setPlanVersion(null);
+        when(tenantMapper.selectActiveTenantForUpdate(10L)).thenReturn(tenant);
+        when(userTenantMapper.lockActiveJoiningUser(1L)).thenReturn(null);
+        assertEquals(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED.code(),
+                assertThrows(ClientException.class,
+                        () -> service.upgradePlan(1L, 10L, upgradeReq("STANDARD", "", "0"))).getErrorCode());
+
+        when(userTenantMapper.lockActiveJoiningUser(1L)).thenReturn(1L);
+        when(userTenantMapper.selectActiveMembershipForUpdate(1L, 10L)).thenReturn(null);
+        assertEquals(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED.code(),
+                assertThrows(ClientException.class,
+                        () -> service.upgradePlan(1L, 10L, upgradeReq("STANDARD", "", "0"))).getErrorCode());
+
+        // 3. CAS 更新返回 0 抛 ServerException
+        when(userTenantMapper.selectActiveMembershipForUpdate(1L, 10L)).thenReturn(membership("SUPER_ADMIN"));
+        when(tenantMapper.upgradePlan(eq(10L), eq(0L), eq(1L), eq("STANDARD"), any())).thenReturn(0);
+        assertEquals(TenantErrorCodeEnum.TENANT_UPDATE_ERROR.code(),
+                assertThrows(com.yonagi.verse.common.convention.exception.ServerException.class,
+                        () -> service.upgradePlan(1L, 10L, upgradeReq("STANDARD", " ", "0"))).getErrorCode());
+
+        // 4. 活跃事务中注册 afterCommit 回调，缓存和限流失效异常均被安全兜底吞并
+        when(tenantMapper.upgradePlan(eq(10L), eq(0L), eq(1L), eq("STANDARD"), any())).thenReturn(1);
+        doThrow(new RuntimeException("redis down")).when(redisTemplate).delete(anyString());
+        doThrow(new RuntimeException("rl down")).when(rateLimitInvalidator).invalidateTenantRpm(10L);
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        org.springframework.transaction.support.TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            TenantPlanRespDTO resp = service.upgradePlan(1L, 10L, upgradeReq("STANDARD", null, "0"));
+            assertEquals("STANDARD", resp.getPlanTier());
+            assertEquals("1", resp.getPlanVersion());
+            for (var sync : org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations()) {
+                sync.afterCommit();
+            }
+            verify(redisTemplate).delete(anyString());
+            verify(rateLimitInvalidator).invalidateTenantRpm(10L);
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();
+            org.springframework.transaction.support.TransactionSynchronizationManager.setActualTransactionActive(false);
+        }
+    }
+
     private TenantDO teamTenant(Long id, String tier, long version) {
         TenantDO t = new TenantDO();
         t.setTenantId(id);

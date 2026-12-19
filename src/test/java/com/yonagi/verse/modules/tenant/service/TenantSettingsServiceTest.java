@@ -155,6 +155,78 @@ class TenantSettingsServiceTest {
         verifyNoInteractions(fixture.activityRecorder);
     }
 
+    @Test
+    void freePlanDeltaBlocksNewEnterpriseTogglesAndRateLimitOverCapWhilePreservingLegacy() {
+        TenantDO freeTeam = teamTenant();
+        freeTeam.setPlanTier("FREE");
+        Fixture fixture = fixture("ADMIN", freeTeam);
+
+        // 1. 免费版新增开启加入审批拒绝
+        TenantSettingsUpdateReqDTO reqApproval = new TenantSettingsUpdateReqDTO();
+        reqApproval.setName("旧名称");
+        reqApproval.setJoinApprovalMode(1);
+        reqApproval.setAuditEnabled(false);
+        reqApproval.setActivityRecordingEnabled(false);
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                assertThrows(ClientException.class, () -> fixture.service.updateSettings(10L, 20L, reqApproval)).getErrorCode());
+
+        // 2. 免费版新增开启调用审计拒绝
+        TenantSettingsUpdateReqDTO reqAudit = new TenantSettingsUpdateReqDTO();
+        reqAudit.setName("旧名称");
+        reqAudit.setJoinApprovalMode(0);
+        reqAudit.setAuditEnabled(true);
+        reqAudit.setActivityRecordingEnabled(false);
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                assertThrows(ClientException.class, () -> fixture.service.updateSettings(10L, 20L, reqAudit)).getErrorCode());
+
+        // 3. 免费版新增开启租户动态记录拒绝
+        TenantSettingsUpdateReqDTO reqActivity = new TenantSettingsUpdateReqDTO();
+        reqActivity.setName("旧名称");
+        reqActivity.setJoinApprovalMode(0);
+        reqActivity.setAuditEnabled(false);
+        reqActivity.setActivityRecordingEnabled(true);
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                assertThrows(ClientException.class, () -> fixture.service.updateSettings(10L, 20L, reqActivity)).getErrorCode());
+
+        // 4. 免费版新增超出方案上限的 RPM / TPM 拒绝
+        TenantSettingsUpdateReqDTO reqRpm = new TenantSettingsUpdateReqDTO();
+        reqRpm.setName("旧名称");
+        reqRpm.setJoinApprovalMode(0);
+        reqRpm.setAuditEnabled(false);
+        reqRpm.setActivityRecordingEnabled(false);
+        reqRpm.setRateLimitRpm(500);
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP.code(),
+                assertThrows(ClientException.class, () -> fixture.service.updateSettings(10L, 20L, reqRpm)).getErrorCode());
+
+        TenantSettingsUpdateReqDTO reqTpm = new TenantSettingsUpdateReqDTO();
+        reqTpm.setName("旧名称");
+        reqTpm.setJoinApprovalMode(0);
+        reqTpm.setAuditEnabled(false);
+        reqTpm.setActivityRecordingEnabled(false);
+        reqTpm.setRateLimitTpm(500_000);
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP.code(),
+                assertThrows(ClientException.class, () -> fixture.service.updateSettings(10L, 20L, reqTpm)).getErrorCode());
+
+        // 5. 保留降级前存量高配值只改描述放行
+        freeTeam.setJoinApprovalMode(1);
+        freeTeam.setAuditEnabled(1);
+        freeTeam.setActivityRecordingEnabled(1);
+        freeTeam.setRateLimitRpm(500);
+        freeTeam.setRateLimitTpm(500_000);
+        when(fixture.tenantMapper.update(any())).thenReturn(1);
+        TenantSettingsUpdateReqDTO legacyKeep = new TenantSettingsUpdateReqDTO();
+        legacyKeep.setName("新名称");
+        legacyKeep.setJoinApprovalMode(1);
+        legacyKeep.setAuditEnabled(true);
+        legacyKeep.setActivityRecordingEnabled(true);
+        legacyKeep.setRateLimitRpm(500);
+        legacyKeep.setRateLimitTpm(500_000);
+        var resp = fixture.service.updateSettings(10L, 20L, legacyKeep);
+        assertEquals("FREE", resp.getPlanTier());
+        assertFalse(resp.getEffectiveAuditEnabled());
+        assertFalse(resp.getEffectiveActivityRecordingEnabled());
+    }
+
     private static Fixture fixture(String role, TenantDO tenant) {
         TenantMapper tenantMapper = mock(TenantMapper.class);
         UserTenantMapper userTenantMapper = mock(UserTenantMapper.class);

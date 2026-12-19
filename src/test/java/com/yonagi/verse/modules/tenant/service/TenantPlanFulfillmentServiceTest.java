@@ -22,9 +22,11 @@ import java.time.LocalDateTime;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -227,6 +229,76 @@ class TenantPlanFulfillmentServiceTest {
                 service.reserveRefundBarrier(new TenantPlanRefundBarrierCommand(
                         "BO_ALREADY_OK", 200L, 10L, "UPGRADE", "FREE", TenantPlanTier.STANDARD, "MONTHLY",
                         "FULFILLMENT_CONFLICT")));
+    }
+
+    @Test
+    void coversInvalidCommandsInactivePersonalCasFailureBarrierRaceAndAfterCommitSync() {
+        // 1. 非法指令参数、非法 orderType、非法 billingCycle
+        assertEquals("INVALID_FULFILLMENT_COMMAND", service.fulfillPaidOrder(null).conflictReason());
+        assertEquals("INVALID_FULFILLMENT_COMMAND", service.fulfillPaidOrder(new TenantPlanFulfillmentCommand(
+                " ", 100L, 1L, "UPGRADE", TenantPlanTier.STANDARD, "MONTHLY")).conflictReason());
+        assertEquals("INVALID_FULFILLMENT_COMMAND", service.fulfillPaidOrder(new TenantPlanFulfillmentCommand(
+                "BO_F", 100L, 1L, "UPGRADE", TenantPlanTier.FREE, "MONTHLY")).conflictReason());
+        assertEquals("INVALID_ORDER_TYPE", service.fulfillPaidOrder(new TenantPlanFulfillmentCommand(
+                "BO_T", 100L, 1L, "DOWNGRADE", TenantPlanTier.STANDARD, "MONTHLY")).conflictReason());
+        assertEquals("INVALID_BILLING_CYCLE", service.fulfillPaidOrder(new TenantPlanFulfillmentCommand(
+                "BO_C", 100L, 1L, "UPGRADE", TenantPlanTier.STANDARD, "WEEKLY")).conflictReason());
+
+        // 2. 租户停用 / 个人租户 / 乐观更新返 0 抛 ServerException
+        when(tenantMapper.selectTenantForFulfillmentUpdate(300L)).thenReturn(null);
+        when(fulfillmentMapper.selectByOrderNo("BO_INACT")).thenReturn(null);
+        assertEquals("TENANT_INACTIVE", service.fulfillPaidOrder(new TenantPlanFulfillmentCommand(
+                "BO_INACT", 300L, 1L, "UPGRADE", TenantPlanTier.STANDARD, "MONTHLY")).conflictReason());
+
+        TenantDO personal = activeTeamTenant(301L, "FREE", 0L, null);
+        personal.setType("PERSONAL");
+        when(tenantMapper.selectTenantForFulfillmentUpdate(301L)).thenReturn(personal);
+        when(fulfillmentMapper.selectByOrderNo("BO_PERS")).thenReturn(null);
+        assertEquals("TENANT_NOT_TEAM", service.fulfillPaidOrder(new TenantPlanFulfillmentCommand(
+                "BO_PERS", 301L, 1L, "UPGRADE", TenantPlanTier.STANDARD, "MONTHLY")).conflictReason());
+
+        TenantDO casTeam = activeTeamTenant(302L, "FREE", 0L, null);
+        when(tenantMapper.selectTenantForFulfillmentUpdate(302L)).thenReturn(casTeam);
+        when(fulfillmentMapper.selectByOrderNo("BO_CAS0")).thenReturn(null);
+        when(fulfillmentMapper.insert(any(TenantPlanFulfillmentDO.class))).thenReturn(1);
+        when(tenantMapper.upgradePlanWithExpireAt(eq(302L), eq(0L), eq(1L), eq("STANDARD"), any(), any()))
+                .thenReturn(0);
+        assertThrows(com.yonagi.verse.common.convention.exception.ServerException.class,
+                () -> service.fulfillPaidOrder(new TenantPlanFulfillmentCommand(
+                        "BO_CAS0", 302L, 1L, "UPGRADE", TenantPlanTier.STANDARD, "MONTHLY")));
+
+        // 3. 活跃事务中注册 afterCommit 回调且缓存失效异常被安全消化
+        when(tenantMapper.upgradePlanWithExpireAt(eq(302L), eq(0L), eq(1L), eq("STANDARD"), any(), any()))
+                .thenReturn(1);
+        doThrow(new RuntimeException("redis down")).when(rateLimitInvalidator).invalidateTenantRpm(302L);
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        org.springframework.transaction.support.TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            TenantPlanFulfillmentResult ok = service.fulfillPaidOrder(new TenantPlanFulfillmentCommand(
+                    "BO_SYNC_1", 302L, 1L, "UPGRADE", TenantPlanTier.STANDARD, "MONTHLY"));
+            assertEquals(TenantPlanFulfillmentResult.Outcome.FULFILLED, ok.outcome());
+            for (var sync : org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations()) {
+                sync.afterCommit();
+            }
+            verify(rateLimitInvalidator).invalidateTenantRpm(302L);
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clear();
+        }
+
+        // 4. reserveRefundBarrier：非法参数、缺省快照兜底与 DuplicateKeyException 并发回查
+        assertThrows(IllegalArgumentException.class, () -> service.reserveRefundBarrier(null));
+        assertThrows(IllegalArgumentException.class, () -> service.reserveRefundBarrier(
+                new TenantPlanRefundBarrierCommand(" ", 200L, 1L, null, null, null, null, "R")));
+
+        TenantPlanFulfillmentDO fulfilledRow = new TenantPlanFulfillmentDO();
+        fulfilledRow.setStatus("FULFILLED");
+        when(tenantMapper.selectTenantForFulfillmentUpdate(303L)).thenReturn(null);
+        when(fulfillmentMapper.selectByOrderNo("BO_BR_RACE")).thenReturn(null, fulfilledRow);
+        when(fulfillmentMapper.insert(any(TenantPlanFulfillmentDO.class)))
+                .thenThrow(new DuplicateKeyException("uk_order_no"));
+        assertEquals(TenantPlanRefundBarrierResult.ALREADY_FULFILLED,
+                service.reserveRefundBarrier(new TenantPlanRefundBarrierCommand(
+                        "BO_BR_RACE", 303L, null, null, null, null, null, "LATE")));
     }
 
     private TenantDO activeTeamTenant(Long tenantId, String planTier, Long version, LocalDateTime expireAt) {

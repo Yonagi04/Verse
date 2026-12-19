@@ -378,6 +378,41 @@ class CostReconciliationNotificationsTest {
         verify(email, never()).send(any());
     }
 
+    @Test
+    void planGateSkipsPrepareForFreeAndRejectsDisallowedChannelsAtVerifyTime() {
+        var freeSnap = new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                TENANT_ID, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.FREE,
+                0L, 1L, 1, null, null, 0, 1, 0);
+        var stdSnap = new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                TENANT_ID, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.STANDARD,
+                0L, 1L, 1, null, null, 0, 1, 0);
+
+        // 1. FREE 租户 prepare 直接返回 null，不生成快照、不发通知
+        batch.setRecipientsJson(null);
+        org.mockito.Mockito.doReturn(freeSnap).when(tenants).requireActiveTenant(TENANT_ID);
+        service.enqueue(1L);
+        assertNull(batch.getRecipientsJson());
+        verify(email, never()).send(any());
+
+        // 2. verify 阶段：FREE 租户拒绝；STANDARD 租户 SMS 拒绝，EMAIL 允许通过套餐检查
+        String emailReqId = snapshot(MessageChannel.EMAIL);
+        when(tenants.lockActiveTenantForShare(TENANT_ID)).thenReturn(freeSnap);
+        MessageSubmissionRespDTO freeVerify = service.verify(SCENE, emailReqId, attempt(MessageChannel.EMAIL));
+        assertEquals(MessageSubmissionStatus.REJECTED, freeVerify.status());
+        assertEquals("PLAN_CHANNEL_NOT_ALLOWED", freeVerify.errorCode());
+
+        String smsReqId = snapshot(MessageChannel.SMS);
+        when(tenants.lockActiveTenantForShare(TENANT_ID)).thenReturn(stdSnap);
+        MessageSubmissionRespDTO stdSmsVerify = service.verify(SCENE, smsReqId, attempt(MessageChannel.SMS));
+        assertEquals(MessageSubmissionStatus.REJECTED, stdSmsVerify.status());
+        assertEquals("PLAN_CHANNEL_NOT_ALLOWED", stdSmsVerify.errorCode());
+
+        String allowedEmailId = snapshot(MessageChannel.EMAIL);
+        when(records.lockAttempt(SCENE, allowedEmailId, USER_ID, TENANT_ID, attempt(MessageChannel.EMAIL)))
+                .thenReturn(true);
+        assertNull(service.verify(SCENE, allowedEmailId, attempt(MessageChannel.EMAIL)));
+    }
+
     private CostAlertRecipient recipient(long id, String emailAddress, String phone) {
         var recipient = new CostAlertRecipient();
         recipient.setUserId(id);

@@ -162,6 +162,55 @@ class PricingConfigurationServiceTest {
         requestRule.setRequestPriceFen(new BigDecimal("10"));
         switchedMode.setPeakPeriods(List.of(requestRule));
         assertFalse(service.preservesExistingPeakPeriods(20L, 30L, switchedMode));
+
+        // 边界覆盖：null/未开启/空时段/无当前定价/REQUEST 匹配/非法星期或时段/TOKEN 携带 requestPrice
+        assertTrue(service.preservesExistingPeakPeriods(20L, 30L, null));
+        PricingConfigReqDTO disabled = new PricingConfigReqDTO();
+        disabled.setEnabled(false);
+        assertTrue(service.preservesExistingPeakPeriods(20L, 30L, disabled));
+        assertTrue(service.preservesExistingPeakPeriods(20L, 30L, tokenConfig("1", null, "1")));
+
+        LlmServicePricingDO reqActive = new LlmServicePricingDO();
+        reqActive.setPricingId(502L);
+        reqActive.setBillingMode("REQUEST");
+        LlmPricingPeakPeriodDO reqExisting = new LlmPricingPeakPeriodDO();
+        reqExisting.setWeekdayMask((1 << 0) | (1 << 4));
+        reqExisting.setStartMinute(540);
+        reqExisting.setEndMinute(1080);
+        reqExisting.setPeakRequestPriceFen(new BigDecimal("10.00"));
+        when(pricingMapper.selectOne(any())).thenReturn(reqActive);
+        when(peakMapper.selectList(any())).thenReturn(List.of(reqExisting));
+        assertTrue(service.preservesExistingPeakPeriods(20L, 30L, switchedMode));
+
+        // 非法星期、起止倒置、无效时间格式、REQUEST 模式误传 tokenPrices、空存量行均返回 false
+        PricingConfigReqDTO badRule = new PricingConfigReqDTO();
+        badRule.setEnabled(true);
+        badRule.setBillingMode("REQUEST");
+        PricingConfigReqDTO.PeakPeriodReqDTO invalidDay = new PricingConfigReqDTO.PeakPeriodReqDTO();
+        invalidDay.setWeekdays(List.of(8));
+        invalidDay.setStartTime("09:00");
+        invalidDay.setEndTime("18:00");
+        badRule.setPeakPeriods(List.of(invalidDay));
+        assertFalse(service.preservesExistingPeakPeriods(20L, 30L, badRule));
+
+        invalidDay.setWeekdays(List.of(1));
+        invalidDay.setStartTime("18:00");
+        invalidDay.setEndTime("09:00");
+        assertFalse(service.preservesExistingPeakPeriods(20L, 30L, badRule));
+
+        invalidDay.setStartTime("bad");
+        invalidDay.setEndTime("18:00");
+        assertFalse(service.preservesExistingPeakPeriods(20L, 30L, badRule));
+
+        invalidDay.setStartTime("09:00");
+        invalidDay.setTokenPrices(tokenPrices("1", null, "1"));
+        assertFalse(service.preservesExistingPeakPeriods(20L, 30L, badRule));
+
+        when(peakMapper.selectList(any())).thenReturn(List.of());
+        assertFalse(service.preservesExistingPeakPeriods(20L, 30L, switchedMode));
+
+        when(pricingMapper.selectOne(any())).thenReturn(null);
+        assertFalse(service.preservesExistingPeakPeriods(20L, 30L, switchedMode));
     }
 
     private PricingConfigReqDTO tokenConfig(String missPrice, String hitPrice, String outputPrice) {

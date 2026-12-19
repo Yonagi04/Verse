@@ -570,6 +570,243 @@ class BillingOrderServiceAndTxTest {
         assertNull(noTradeRes.refundId());
     }
 
+    @Test
+    void txServiceCoversFulfillConflictPostCloseProbeDuplicateTradesAndCasRetries() {
+        // 1. markRefundAfterFulfillConflictTx：订单不存在 / 已 FULFILLED / CAS=1 自动退款开启与关闭 / CAS=0 并发已履约与已有退款单
+        when(orderMapper.selectByOrderNo("BO_NONE")).thenReturn(null);
+        assertNull(txService.markRefundAfterFulfillConflictTx("BO_NONE", 0L, "CONFLICT", 1L).order());
+
+        BillingOrderDO alreadyDone = sampleOrder("BO_FC_DONE", 100L, BillingOrderStatus.FULFILLED);
+        when(orderMapper.selectByOrderNo("BO_FC_DONE")).thenReturn(alreadyDone);
+        assertNull(txService.markRefundAfterFulfillConflictTx("BO_FC_DONE", 0L, "CONFLICT", 2L).refundId());
+        verify(webhookEventMapper).updateProcessStatus(eq(2L), eq("PROCESSED"), eq("BO_FC_DONE"), isNull(), any());
+
+        BillingOrderDO paidConflict = sampleOrder("BO_FC_AUTO", 100L, BillingOrderStatus.PAID);
+        paidConflict.setProviderTradeNo("TR_FC_1");
+        paidConflict.setPaidAmountMinor(29900L);
+        BillingOrderDO refundingAfter = sampleOrder("BO_FC_AUTO", 100L, BillingOrderStatus.REFUNDING);
+        when(orderMapper.selectByOrderNo("BO_FC_AUTO")).thenReturn(paidConflict, refundingAfter);
+        when(orderMapper.casMarkRefundState(eq("BO_FC_AUTO"), eq("PAID"), eq(0L),
+                eq("REFUNDING"), eq("TENANT_INACTIVE"), isNull(), isNull(), isNull())).thenReturn(1);
+        BillingOrderTxService.FulfillConflictTxResult fcAuto =
+                txService.markRefundAfterFulfillConflictTx("BO_FC_AUTO", 0L, "TENANT_INACTIVE", 3L);
+        assertEquals(500L, fcAuto.refundId());
+        verify(webhookEventMapper).updateProcessStatus(eq(3L), eq("PROCESSED"), eq("BO_FC_AUTO"), eq("TENANT_INACTIVE"), any());
+
+        // 自动退款关闭 -> REFUND_REQUIRED 且退款单落 MANUAL_REQUIRED
+        properties.getAutoRefund().setEnabled(false);
+        BillingOrderDO paidManual = sampleOrder("BO_FC_MAN", 100L, BillingOrderStatus.PAID);
+        paidManual.setProviderTradeNo("TR_FC_MAN");
+        paidManual.setPaidAmountMinor(29900L);
+        BillingOrderDO refundReqAfter = sampleOrder("BO_FC_MAN", 100L, BillingOrderStatus.REFUND_REQUIRED);
+        when(orderMapper.selectByOrderNo("BO_FC_MAN")).thenReturn(paidManual, refundReqAfter);
+        when(orderMapper.casMarkRefundState(eq("BO_FC_MAN"), eq("PAID"), eq(0L),
+                eq("REFUND_REQUIRED"), eq("FULFILLMENT_CONFLICT"), isNull(), isNull(), isNull())).thenReturn(1);
+        BillingOrderTxService.FulfillConflictTxResult fcManual =
+                txService.markRefundAfterFulfillConflictTx("BO_FC_MAN", 0L, null, 4L);
+        assertEquals(500L, fcManual.refundId());
+        properties.getAutoRefund().setEnabled(true);
+
+        // CAS 返 0：并发已 FULFILLED 时不建退款单；并发已由他线程建退款单时返回既有 refundId
+        BillingOrderDO racePaid = sampleOrder("BO_FC_RACE1", 100L, BillingOrderStatus.PAID);
+        racePaid.setProviderTradeNo("TR_R1");
+        racePaid.setPaidAmountMinor(29900L);
+        when(orderMapper.selectByOrderNo("BO_FC_RACE1"))
+                .thenReturn(racePaid, sampleOrder("BO_FC_RACE1", 100L, BillingOrderStatus.FULFILLED));
+        when(orderMapper.casMarkRefundState(eq("BO_FC_RACE1"), eq("PAID"), eq(0L),
+                anyString(), anyString(), any(), any(), any())).thenReturn(0);
+        assertNull(txService.markRefundAfterFulfillConflictTx("BO_FC_RACE1", 0L, "C", 5L).refundId());
+
+        BillingOrderDO racePaid2 = sampleOrder("BO_FC_RACE2", 100L, BillingOrderStatus.PAID);
+        racePaid2.setProviderTradeNo("TR_R2");
+        racePaid2.setPaidAmountMinor(29900L);
+        when(orderMapper.selectByOrderNo("BO_FC_RACE2"))
+                .thenReturn(racePaid2, sampleOrder("BO_FC_RACE2", 100L, BillingOrderStatus.REFUNDING));
+        when(orderMapper.casMarkRefundState(eq("BO_FC_RACE2"), eq("PAID"), eq(0L),
+                anyString(), anyString(), any(), any(), any())).thenReturn(0);
+        BillingRefundDO existingRef = new BillingRefundDO();
+        existingRef.setId(777L);
+        when(refundMapper.selectByProviderAndTradeNo("ALIPAY", "TR_R2")).thenReturn(existingRef);
+        assertEquals(777L, txService.markRefundAfterFulfillConflictTx("BO_FC_RACE2", 0L, "C", 6L).refundId());
+
+        // 2. advancePostCloseProbeTx：硬截止清零 / 宽限到期非异常清零 / 网关异常退避 / 阶梯推进 / 越界封顶
+        txService.advancePostCloseProbeTx(null, false);
+
+        BillingOrderDO hardStopped = sampleOrder("BO_PR_HARD", 100L, BillingOrderStatus.CANCELED);
+        hardStopped.setExpiresAt(nowShanghai().minusHours(48));
+        txService.advancePostCloseProbeTx(hardStopped, true);
+        verify(orderMapper).casClearNextRetry("BO_PR_HARD", "CANCELED", 0L);
+
+        BillingOrderDO pastGrace = sampleOrder("BO_PR_GRACE", 100L, BillingOrderStatus.EXPIRED);
+        pastGrace.setExpiresAt(nowShanghai().minusHours(2));
+        txService.advancePostCloseProbeTx(pastGrace, false);
+        verify(orderMapper).casClearNextRetry("BO_PR_GRACE", "EXPIRED", 0L);
+
+        BillingOrderDO errRetry = sampleOrder("BO_PR_ERR", 100L, BillingOrderStatus.CANCELED);
+        errRetry.setExpiresAt(nowShanghai().plusMinutes(10));
+        errRetry.setRetryCount(2);
+        txService.advancePostCloseProbeTx(errRetry, true);
+        verify(orderMapper).casScheduleNextRetry(eq("BO_PR_ERR"), eq("CANCELED"), eq(0L), any());
+
+        BillingOrderDO stepped = sampleOrder("BO_PR_STEP", 100L, BillingOrderStatus.CANCELED);
+        stepped.setExpiresAt(nowShanghai().plusMinutes(30));
+        stepped.setRetryCount(0);
+        txService.advancePostCloseProbeTx(stepped, false);
+        verify(orderMapper).casScheduleNextRetry(eq("BO_PR_STEP"), eq("CANCELED"), eq(0L), any());
+
+        BillingOrderDO overStep = sampleOrder("BO_PR_OVER", 100L, BillingOrderStatus.CANCELED);
+        overStep.setExpiresAt(nowShanghai().plusMinutes(30));
+        overStep.setRetryCount(10);
+        txService.advancePostCloseProbeTx(overStep, false);
+        verify(orderMapper).casScheduleNextRetry(eq("BO_PR_OVER"), eq("CANCELED"), eq(0L), any());
+
+        txService.clearPostCloseProbeTx("BO_PR_CLEAR", BillingOrderStatus.CANCELED, 1L);
+        verify(orderMapper).casClearNextRetry("BO_PR_CLEAR", "CANCELED", 1L);
+
+        // 3. applyPaidToOrder：PAID/REFUNDING/REFUNDED/REFUND_REQUIRED 异号双付、REFUND_REQUIRED 同号、CAS 冲突重入与耗尽
+        BillingOrderDO paidDiff = sampleOrder("BO_P_DIFF", 100L, BillingOrderStatus.PAID);
+        paidDiff.setProviderTradeNo("TR_OLD");
+        when(orderMapper.selectByOrderNo("BO_P_DIFF")).thenReturn(paidDiff);
+        assertEquals(BillingOrderTxService.PaymentApplyOutcome.REFUND_REQUIRED,
+                txService.applySyncPaidTx("BO_P_DIFF", PaymentProviderType.ALIPAY,
+                        new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_NEW", 29900L, "CNY", nowShanghai(), "")).outcome());
+
+        BillingOrderDO refundingDiff = sampleOrder("BO_RF_DIFF", 100L, BillingOrderStatus.REFUNDING);
+        refundingDiff.setProviderTradeNo("TR_OLD");
+        when(orderMapper.selectByOrderNo("BO_RF_DIFF")).thenReturn(refundingDiff);
+        assertEquals(BillingOrderTxService.PaymentApplyOutcome.REFUND_REQUIRED,
+                txService.applySyncPaidTx("BO_RF_DIFF", PaymentProviderType.ALIPAY,
+                        new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_NEW", 29900L, "CNY", nowShanghai(), "")).outcome());
+
+        BillingOrderDO refundedSame = sampleOrder("BO_RFD_SAME", 100L, BillingOrderStatus.REFUNDED);
+        refundedSame.setProviderTradeNo("TR_SAME");
+        when(orderMapper.selectByOrderNo("BO_RFD_SAME")).thenReturn(refundedSame);
+        assertEquals(BillingOrderTxService.PaymentApplyOutcome.NOOP,
+                txService.applySyncPaidTx("BO_RFD_SAME", PaymentProviderType.ALIPAY,
+                        new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_SAME", 29900L, "CNY", nowShanghai(), "")).outcome());
+
+        BillingOrderDO refundedDiff = sampleOrder("BO_RFD_DIFF", 100L, BillingOrderStatus.REFUNDED);
+        refundedDiff.setProviderTradeNo("TR_SAME");
+        when(orderMapper.selectByOrderNo("BO_RFD_DIFF")).thenReturn(refundedDiff);
+        assertEquals(BillingOrderTxService.PaymentApplyOutcome.REFUND_REQUIRED,
+                txService.applySyncPaidTx("BO_RFD_DIFF", PaymentProviderType.ALIPAY,
+                        new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_OTHER", 29900L, "CNY", nowShanghai(), "")).outcome());
+
+        BillingOrderDO refReqSame = sampleOrder("BO_RR_SAME", 100L, BillingOrderStatus.REFUND_REQUIRED);
+        refReqSame.setProviderTradeNo("TR_RR");
+        when(orderMapper.selectByOrderNo("BO_RR_SAME")).thenReturn(refReqSame);
+        assertEquals(BillingOrderTxService.PaymentApplyOutcome.REFUND_REQUIRED,
+                txService.applySyncPaidTx("BO_RR_SAME", PaymentProviderType.ALIPAY,
+                        new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_RR", 29900L, "CNY", nowShanghai(), "")).outcome());
+
+        BillingOrderDO refReqDiff = sampleOrder("BO_RR_DIFF", 100L, BillingOrderStatus.REFUND_REQUIRED);
+        refReqDiff.setProviderTradeNo("TR_RR1");
+        when(orderMapper.selectByOrderNo("BO_RR_DIFF")).thenReturn(refReqDiff);
+        assertEquals(BillingOrderTxService.PaymentApplyOutcome.REFUND_REQUIRED,
+                txService.applySyncPaidTx("BO_RR_DIFF", PaymentProviderType.ALIPAY,
+                        new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_RR2", 29900L, "CNY", nowShanghai(), "")).outcome());
+
+        // casMarkPaid 并发版本冲突耗尽抛 ServerException
+        BillingOrderDO casFail = sampleOrder("BO_CAS_FAIL", 100L, BillingOrderStatus.PENDING);
+        when(orderMapper.selectByOrderNo("BO_CAS_FAIL")).thenReturn(casFail);
+        when(orderMapper.casMarkPaid(eq("BO_CAS_FAIL"), anyString(), anyLong(), any(), any(), any(), any()))
+                .thenReturn(0);
+        assertThrows(ServerException.class, () -> txService.applySyncPaidTx("BO_CAS_FAIL", PaymentProviderType.ALIPAY,
+                new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_CF", 29900L, "CNY", nowShanghai(), "")));
+
+        // 退款入队遇并发 DuplicateKeyException 时回查既有退款单
+        BillingOrderDO dupRefOrder = sampleOrder("BO_DUP_REF", 100L, BillingOrderStatus.CANCELED);
+        when(orderMapper.selectByOrderNo("BO_DUP_REF")).thenReturn(dupRefOrder);
+        when(refundMapper.selectByProviderAndTradeNo("ALIPAY", "TR_DUP_R")).thenReturn(null, existingRef);
+        when(refundMapper.insert(any(BillingRefundDO.class))).thenThrow(new DuplicateKeyException("uk_provider_trade"));
+        BillingOrderTxService.PaymentApplyResult dupRefRes = txService.applySyncPaidTx("BO_DUP_REF",
+                PaymentProviderType.ALIPAY,
+                new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_DUP_R", 29900L, "CNY", nowShanghai(), ""));
+        assertEquals(777L, dupRefRes.refundId());
+
+        // markClosedTx 无 probe 重载与 markInitFailedTx
+        txService.markClosedTx("BO_CLOSE_1", BillingOrderStatus.PENDING, 0L, BillingOrderStatus.FAILED, "CLOSED");
+        txService.markInitFailedTx("BO_INIT_F", 0L, "GATEWAY_REJECTED");
+        verify(orderMapper).casMarkClosed(eq("BO_INIT_F"), eq("INIT"), eq(0L), eq("FAILED"), eq("GATEWAY_REJECTED"), any(), isNull());
+    }
+
+    @Test
+    void orderServiceCoversRuntimeWrapRefundDedupLockDegradationAndValidationEdges() throws Exception {
+        UserContext actor = adminContext(1L, 100L);
+        when(tenantAccess.requireContext(actor, 100L)).thenReturn(teamSnapshot(100L, TenantPlanTier.FREE, 0L));
+
+        // 1. parsePlanVersion 空白 / 负数 / 非数字、blank orderNo、null actor 校验
+        BillingOrderCreateReqDTO badVer1 = createReq("req-bv1");
+        badVer1.setExpectedPlanVersion(" ");
+        assertEquals(BillingErrorCodeEnum.BILLING_INVALID_REQUEST.code(),
+                assertThrows(ClientException.class, () -> orderService.createOrder(actor, badVer1)).getErrorCode());
+        BillingOrderCreateReqDTO badVer2 = createReq("req-bv2");
+        badVer2.setExpectedPlanVersion("-1");
+        assertEquals(BillingErrorCodeEnum.BILLING_INVALID_REQUEST.code(),
+                assertThrows(ClientException.class, () -> orderService.createOrder(actor, badVer2)).getErrorCode());
+        BillingOrderCreateReqDTO badVer3 = createReq("req-bv3");
+        badVer3.setExpectedPlanVersion("abc");
+        assertEquals(BillingErrorCodeEnum.BILLING_INVALID_REQUEST.code(),
+                assertThrows(ClientException.class, () -> orderService.createOrder(actor, badVer3)).getErrorCode());
+        assertEquals(BillingErrorCodeEnum.BILLING_INVALID_REQUEST.code(),
+                assertThrows(ClientException.class, () -> orderService.createOrder(null, createReq("req-na"))).getErrorCode());
+        assertEquals(BillingErrorCodeEnum.BILLING_ORDER_NOT_FOUND.code(),
+                assertThrows(ClientException.class, () -> orderService.getOrderDetail(actor, "   ")).getErrorCode());
+
+        // 2. listOrders 同单多笔退款摘要按最新一条去重（putIfAbsent）
+        BillingOrderDO row1 = sampleOrder("BO_DEDUP_1", 100L, BillingOrderStatus.REFUNDED);
+        when(orderMapper.countByTenant(100L)).thenReturn(1L);
+        when(orderMapper.selectPageByTenant(100L, 0, 20)).thenReturn(List.of(row1));
+        BillingRefundDO newerRef = new BillingRefundDO();
+        newerRef.setId(20L);
+        newerRef.setOrderNo("BO_DEDUP_1");
+        newerRef.setRefundNo("BR_NEW");
+        newerRef.setStatus("SUCCEEDED");
+        newerRef.setRefundAmountMinor(29900L);
+        BillingRefundDO olderRef = new BillingRefundDO();
+        olderRef.setId(10L);
+        olderRef.setOrderNo("BO_DEDUP_1");
+        olderRef.setRefundNo("BR_OLD");
+        olderRef.setStatus("FAILED");
+        olderRef.setRefundAmountMinor(29900L);
+        when(refundMapper.selectByOrderNos(List.of("BO_DEDUP_1"))).thenReturn(List.of(newerRef, olderRef));
+        var pageResp = orderService.listOrders(actor, 0, 0);
+        assertEquals(1, pageResp.getItems().size());
+        assertEquals("BR_NEW", pageResp.getItems().get(0).getRefundNo());
+
+        // 3. createCheckout 抛出非 ServerException RuntimeException 时包装为 ServerException(BILLING_GATEWAY_ERROR)且保留 INIT
+        when(tenantAccess.lockActiveTenantForUpdate(100L)).thenReturn(teamSnapshot(100L, TenantPlanTier.FREE, 0L));
+        when(orderMapper.selectByTenantAndClientRequestId(eq(100L), anyString())).thenReturn(null);
+        when(orderMapper.selectActiveByTenant(100L)).thenReturn(null);
+        when(orderMapper.insert(any(BillingOrderDO.class))).thenReturn(1);
+        doThrow(new IllegalStateException("unexpected sdk npe")).when(alipayGateway).createCheckout(any());
+        ServerException wrapped = assertThrows(ServerException.class,
+                () -> orderService.createOrder(actor, createReq("req-wrap-rt")));
+        assertEquals(BillingErrorCodeEnum.BILLING_GATEWAY_ERROR.code(), wrapped.getErrorCode());
+
+        // 4. redissonClient.getLock 抛异常时降级直走 DB；lock.tryLock 被中断时抛 ServerException；unlock 异常被吞并
+        doReturn(new GatewayCheckoutResult("S_DEG", CheckoutType.REDIRECT_URL, "https://pay.example.com/deg"))
+                .when(alipayGateway).createCheckout(any());
+        when(orderMapper.casMarkPending(anyString(), eq(0L), anyString(), anyString(), anyString(), any())).thenReturn(1);
+        when(orderMapper.selectByOrderNo(anyString())).thenAnswer(inv -> {
+            BillingOrderDO o = sampleOrder(inv.getArgument(0), 100L, BillingOrderStatus.PENDING);
+            o.setProviderSessionId("S_DEG");
+            return o;
+        });
+        doThrow(new RuntimeException("redis unavailable")).when(redissonClient).getLock(anyString());
+        assertEquals("PENDING", orderService.createOrder(actor, createReq("req-getlock-deg")).getStatus());
+
+        RLock customLock = mock(RLock.class);
+        doReturn(customLock).when(redissonClient).getLock(anyString());
+        doThrow(new InterruptedException("stop")).when(customLock).tryLock(2L, java.util.concurrent.TimeUnit.SECONDS);
+        assertThrows(ServerException.class, () -> orderService.createOrder(actor, createReq("req-intr")));
+        assertTrue(Thread.interrupted());
+
+        doReturn(true).when(customLock).tryLock(2L, java.util.concurrent.TimeUnit.SECONDS);
+        doThrow(new RuntimeException("unlock fail")).when(customLock).unlock();
+        assertEquals("PENDING", orderService.createOrder(actor, createReq("req-unlock-err")).getStatus());
+    }
+
     private BillingOrderCreateReqDTO createReq(String clientReqId) {
         BillingOrderCreateReqDTO req = new BillingOrderCreateReqDTO();
         req.setOrderType("UPGRADE");

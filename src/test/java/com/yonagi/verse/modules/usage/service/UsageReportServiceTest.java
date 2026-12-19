@@ -275,6 +275,70 @@ class UsageReportServiceTest {
         assertEquals("A000951",assertThrows(ClientException.class,()->service.query(context,20L,UsageGranularity.DAY,from,from.plusDays(367),null,null,null)).getErrorCode());
     }
 
+    @Test
+    void planPolicyClampsDefaultWindowsGatesExportsAndAllowsDashboardHourForFree() {
+        var tenantAccess = mock(com.yonagi.verse.modules.tenant.api.TenantAccessPort.class);
+        var props = new UsageReportingProperties();
+        var gatedPolicy = new UsageReportAccessPolicy(
+                userTenantService, props, mock(ApiKeyLookupPort.class),
+                mock(com.yonagi.verse.modules.usage.api.UsageModelCatalogPort.class), tenantAccess);
+        var gatedService = new UsageReportService(
+                aggregateMapper, userTenantService, props, mock(ApiKeyLookupPort.class),
+                mock(com.yonagi.verse.modules.usage.api.UsageModelCatalogPort.class),
+                mock(com.yonagi.verse.modules.identity.api.UserDirectoryPort.class), gatedPolicy);
+
+        when(userTenantService.getRoleByUserIdAndTenantId(10L, 20L)).thenReturn("ADMIN");
+        when(aggregateMapper.summarizeHours(anyLong(), any(), any(), any(), any(), any())).thenReturn(List.of());
+        UserContext ctx = new UserContext().setUserId(10L);
+
+        // 1. FREE 租户：工作台 dashboard 内建 HOUR 聚合放行；自定义 HOUR 与导出被拦截；DAY 超过 7 天被拦截
+        var freeSnap = new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                20L, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.FREE,
+                0L, 1L, 1, null, null, 0, 1, 0);
+        when(tenantAccess.requireActiveTenant(20L)).thenReturn(freeSnap);
+
+        var dash = gatedService.dashboard(ctx, 20L);
+        assertEquals(24, dash.getRecent24Hours().getPoints().size());
+        assertEquals(7, dash.getRecent7Days().getPoints().size());
+
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_USAGE_WINDOW_EXCEEDED.code(),
+                assertThrows(ClientException.class, () -> gatedPolicy.resolveFilter(
+                        ctx, 20L, UsageGranularity.HOUR, null, null, null, null, null)).getErrorCode());
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_EXPORT_NOT_ALLOWED.code(),
+                assertThrows(ClientException.class, () -> gatedPolicy.resolveExportFilter(
+                        ctx, 20L, UsageGranularity.DAY, null, null, null, null, null,
+                        com.yonagi.verse.modules.usage.api.UsageExportType.TIMESERIES)).getErrorCode());
+
+        // 省略 from 时 DAY 默认窗口收敛在 7 天内不触发越窗
+        UsageReportFilter freeDefaultDay = gatedPolicy.resolveFilter(
+                ctx, 20L, UsageGranularity.DAY, null, null, null, null, null);
+        assertTrue(freeDefaultDay.from().isBefore(freeDefaultDay.to()));
+
+        // 2. STANDARD 租户（90 天窗口，支持 TIMESERIES，禁止 RAW）：MONTH / WEEK / HOUR / DAY 默认起点自动收敛到套餐窗口内
+        var stdSnap = new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                20L, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.STANDARD,
+                0L, 1L, 1, null, null, 0, 1, 0);
+        when(tenantAccess.requireActiveTenant(20L)).thenReturn(stdSnap);
+
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_EXPORT_NOT_ALLOWED.code(),
+                assertThrows(ClientException.class, () -> gatedPolicy.resolveExportFilter(
+                        ctx, 20L, UsageGranularity.DAY, null, null, null, null, null,
+                        com.yonagi.verse.modules.usage.api.UsageExportType.RAW)).getErrorCode());
+        assertNotNull(gatedPolicy.resolveExportFilter(
+                ctx, 20L, UsageGranularity.DAY, null, null, null, null, null,
+                com.yonagi.verse.modules.usage.api.UsageExportType.TIMESERIES));
+
+        for (UsageGranularity g : UsageGranularity.values()) {
+            UsageReportFilter f = gatedPolicy.resolveFilter(ctx, 20L, g, null, null, null, null, null);
+            assertTrue(f.from().isBefore(f.to()));
+        }
+        // STANDARD 显式指定超出 90 天的历史起点被拒绝
+        LocalDateTime now = LocalDateTime.now(java.time.ZoneId.of("Asia/Shanghai"));
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_USAGE_WINDOW_EXCEEDED.code(),
+                assertThrows(ClientException.class, () -> gatedPolicy.resolveFilter(
+                        ctx, 20L, UsageGranularity.DAY, now.minusDays(120), now, null, null, null)).getErrorCode());
+    }
+
     private UsageBreakdownRow row(Long id, String model, long tokens, long requests, String cost) {
         UsageBreakdownRow row = new UsageBreakdownRow();
         row.setDimensionId(id);

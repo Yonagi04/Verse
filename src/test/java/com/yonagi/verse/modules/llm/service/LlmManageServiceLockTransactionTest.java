@@ -363,6 +363,70 @@ class LlmManageServiceLockTransactionTest {
         assertEquals(TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(), ex.getErrorCode());
     }
 
+    @Test
+    void addAndUpdateEnforceModelCountLimitRateLimitAndFallbackPlanGates() {
+        TenantAccessPort.TenantSnapshot freeSnap = new TenantAccessPort.TenantSnapshot(
+                2L, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.FREE,
+                0L, 1L, 1, null, null, 0, 0, 0);
+        when(tenantAccess.lockActiveTenantForUpdate(2L)).thenReturn(freeSnap);
+
+        // 1. 新增模型达到免费版上限（5）拒绝
+        when(llmServiceMapper.selectCount(any())).thenReturn(5L);
+        ClientException countEx = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, validAddRequest("m-cap")));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_LLM_SERVICE_LIMIT_EXCEEDED.code(), countEx.getErrorCode());
+
+        // 2. 免费版新增模型开启模型级限流被拒绝；新增分时段定价被拒绝
+        when(llmServiceMapper.selectCount(any())).thenReturn(1L);
+        LlmServiceAddReqDTO withRpm = validAddRequest("m-rpm");
+        withRpm.setRpm(10);
+        ClientException freeRpm = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, withRpm));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(), freeRpm.getErrorCode());
+
+        LlmServiceAddReqDTO withPeak = validAddRequest("m-peak");
+        PricingConfigReqDTO peakCfg = new PricingConfigReqDTO();
+        peakCfg.setEnabled(true);
+        peakCfg.setBillingMode("TOKEN");
+        PricingConfigReqDTO.PeakPeriodReqDTO period = new PricingConfigReqDTO.PeakPeriodReqDTO();
+        period.setWeekdays(java.util.List.of(1));
+        period.setStartTime("09:00");
+        period.setEndTime("18:00");
+        peakCfg.setPeakPeriods(java.util.List.of(period));
+        withPeak.setPricing(peakCfg);
+        ClientException freePeak = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, withPeak));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(), freePeak.getErrorCode());
+
+        // 3. 标准版模型级 RPM/TPM 超过上限拒绝
+        TenantAccessPort.TenantSnapshot stdSnap = new TenantAccessPort.TenantSnapshot(
+                2L, "team", "TEAM", com.yonagi.verse.modules.tenant.api.TenantPlanTier.STANDARD,
+                0L, 1L, 1, null, null, 0, 0, 0);
+        when(tenantAccess.lockActiveTenantForUpdate(2L)).thenReturn(stdSnap);
+        LlmServiceAddReqDTO overRpm = validAddRequest("m-over-rpm");
+        overRpm.setRpm(1000);
+        ClientException overRpmEx = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, overRpm));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP.code(), overRpmEx.getErrorCode());
+
+        LlmServiceAddReqDTO overTpm = validAddRequest("m-over-tpm");
+        overTpm.setTpm(2_000_000);
+        ClientException overTpmEx = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, overTpm));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP.code(), overTpmEx.getErrorCode());
+
+        // 4. 免费版编辑模型尝试新增 Fallback 被拒绝
+        when(tenantAccess.lockActiveTenantForUpdate(2L)).thenReturn(freeSnap);
+        when(tenantAccess.lockActiveTenantForShare(2L)).thenReturn(freeSnap);
+        when(llmServiceMapper.selectOne(any())).thenReturn(existingService("GPT-4o"));
+        when(capabilityMapper.selectList(any())).thenReturn(java.util.List.of());
+        LlmServiceUpdateReqDTO addFallback = new LlmServiceUpdateReqDTO();
+        addFallback.setFallbackServiceId(99L);
+        ClientException fbEx = assertThrows(ClientException.class,
+                () -> service.updateLlmService(1L, 2L, 3L, addFallback));
+        assertEquals(TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(), fbEx.getErrorCode());
+    }
+
     private LlmServiceAddReqDTO validAddRequest(String name) {
         LlmServiceAddReqDTO request = new LlmServiceAddReqDTO();
         request.setName(name);

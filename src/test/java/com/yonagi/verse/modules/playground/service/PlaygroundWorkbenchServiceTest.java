@@ -485,4 +485,58 @@ class PlaygroundWorkbenchServiceTest {
         assertNull(branch.getPayload().getSource().getRoundNo());
         assertEquals(id.toString(), branch.getPayload().getSource().getGroupId());
     }
+
+    @Test
+    void enforcesPlanPresetLimitLaneLimitAndForkRestoreGates() {
+        // 先在 PREMIUM 下创建 2 栏分组与预设（留作降级后的存量场景）
+        Long legacyGroupId = group();
+        Long legacyPresetId = Long.valueOf(service.create(actor, 2L, "PRESET",
+                new CreateReqDTO("存量预设", null, config())).getId());
+
+        // 切为 FREE 方案（maxPresets=2, maxLanes=1, versionRestore=false）
+        com.yonagi.verse.modules.tenant.infra.entity.TenantDO freeTenant =
+                new com.yonagi.verse.modules.tenant.infra.entity.TenantDO();
+        freeTenant.setTenantId(2L);
+        freeTenant.setType("TEAM");
+        freeTenant.setPlaygroundEnabled(1);
+        freeTenant.setPlanTier("FREE");
+        when(tenants.selectOne(any())).thenReturn(freeTenant);
+        when(tenants.selectActiveTenantForUpdate(2L)).thenReturn(freeTenant);
+
+        // 1. 达到预设上限（FREE 上限为 3）拒绝
+        when(workspaces.selectCount(any())).thenReturn(3L);
+        ClientException presetCap = assertThrows(ClientException.class, () -> service.create(
+                actor, 2L, "PRESET", new CreateReqDTO("超额预设", null,
+                        new ConfigDTO(List.of(config().getLanes().getFirst()), false, null, null))));
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_PLAYGROUND_PRESET_LIMIT_EXCEEDED.code(),
+                presetCap.getErrorCode());
+
+        // 2. 存量 2 栏分组尝试扩容至 3 栏被拒绝；直接发起对话轮次因超出当前方案 1 栏上限被拒绝
+        ConfigDTO threeLanes = new ConfigDTO(List.of(
+                new LaneDTO("00000000-0000-0000-0000-000000000001", "9", new RunConfigDTO("a", new BigDecimal("0.2"), null, null)),
+                new LaneDTO("00000000-0000-0000-0000-000000000002", "9", new RunConfigDTO("b", new BigDecimal("0.4"), null, null)),
+                new LaneDTO("00000000-0000-0000-0000-000000000003", "9", new RunConfigDTO("c", new BigDecimal("0.6"), null, null))
+        ), false, null, null);
+        ClientException laneGrow = assertThrows(ClientException.class, () -> service.update(
+                actor, 2L, legacyGroupId, new UpdateReqDTO(null, null, threeLanes,
+                        BigDecimal.ONE, Set.of("revision", "config"))));
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_PLAYGROUND_LANE_LIMIT_EXCEEDED.code(),
+                laneGrow.getErrorCode());
+
+        ClientException roundBlocked = assertThrows(ClientException.class, () -> service.round(
+                actor, 2L, legacyGroupId, "你好", UUID.randomUUID().toString()));
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_PLAYGROUND_LANE_LIMIT_EXCEEDED.code(),
+                roundBlocked.getErrorCode());
+
+        // 3. FREE 方案禁止 Fork 与预设版本恢复
+        ClientException forkBlocked = assertThrows(ClientException.class, () -> service.fork(
+                actor, 2L, legacyGroupId, new ForkReqDTO(null, config().getLanes().getFirst().getLaneId(), null, null, null)));
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                forkBlocked.getErrorCode());
+
+        ClientException restoreBlocked = assertThrows(ClientException.class, () -> service.restore(
+                actor, 2L, legacyPresetId, 1));
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                restoreBlocked.getErrorCode());
+    }
 }

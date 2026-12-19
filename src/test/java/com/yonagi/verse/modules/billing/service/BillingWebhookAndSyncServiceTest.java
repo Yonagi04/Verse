@@ -380,6 +380,314 @@ class BillingWebhookAndSyncServiceTest {
         verify(lock, never()).isHeldByCurrentThread();
     }
 
+    @Test
+    void syncServiceCoversAllOrderStatesDebounceCancelErrorsAndExpireCompensation() {
+        UserContext actor = new UserContext().setUserId(1L).setCurrentTenantId(100L).setRole("ADMIN");
+        when(tenantAccess.requireContext(actor, 100L)).thenReturn(new TenantAccessPort.TenantSnapshot(
+                100L, "Team", "TEAM", TenantPlanTier.FREE, 0L, 1L, 1, null, null, 0, 0, 0));
+
+        // 1. 终态直接返回不触发防抖；5 秒防抖拒绝返 BILLING_RATE_LIMITED；Redis 故障平滑降级
+        BillingOrderDO fulfilled = order("BO_S_DONE", BillingOrderStatus.FULFILLED);
+        when(orderMapper.selectByOrderNoAndTenant("BO_S_DONE", 100L)).thenReturn(fulfilled);
+        assertEquals("FULFILLED", syncService.syncOrder(actor, "BO_S_DONE").getStatus());
+
+        BillingOrderDO paid = order("BO_S_PAID", BillingOrderStatus.PAID);
+        when(orderMapper.selectByOrderNoAndTenant("BO_S_PAID", 100L)).thenReturn(paid);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> valueOps = redisTemplate.opsForValue();
+        when(valueOps.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(false);
+        ClientException rateEx = assertThrows(ClientException.class, () -> syncService.syncOrder(actor, "BO_S_PAID"));
+        assertEquals(BillingErrorCodeEnum.BILLING_RATE_LIMITED.code(), rateEx.getErrorCode());
+
+        // Redis 防抖异常降级后继续履约 PAID 单
+        when(valueOps.setIfAbsent(anyString(), anyString(), any(Duration.class)))
+                .thenThrow(new RuntimeException("redis down"));
+        when(fulfillmentPort.fulfillPaidOrder(any())).thenReturn(TenantPlanFulfillmentResult.fulfilled(
+                TenantPlanTier.FREE, TenantPlanTier.STANDARD, 1L, nowShanghai().plusMonths(1)));
+        when(txService.markFulfilledTx("BO_S_PAID", 0L, null)).thenReturn(order("BO_S_PAID", BillingOrderStatus.FULFILLED));
+        assertEquals("FULFILLED", syncService.syncOrder(actor, "BO_S_PAID").getStatus());
+        when(valueOps.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
+
+        // 2. REFUNDING / 超过 24h 的 CANCELED / PENDING 查单 CLOSED 与 APPROVED_READY_TO_CAPTURE
+        BillingOrderDO refunding = order("BO_S_REF", BillingOrderStatus.REFUNDING);
+        when(orderMapper.selectByOrderNoAndTenant("BO_S_REF", 100L)).thenReturn(refunding);
+        BillingRefundDO ref = new BillingRefundDO();
+        ref.setId(301L);
+        ref.setStatus("PROCESSING");
+        when(refundMapper.selectLatestByOrderNo("BO_S_REF")).thenReturn(ref);
+        when(orderMapper.selectByOrderNo("BO_S_REF")).thenReturn(refunding);
+        assertEquals("REFUNDING", syncService.syncOrder(actor, "BO_S_REF").getStatus());
+        verify(refundCoordinator).syncOrExecuteRefund(301L);
+
+        BillingOrderDO oldCanceled = order("BO_S_OLD_C", BillingOrderStatus.CANCELED);
+        oldCanceled.setCreateTime(nowShanghai().minusHours(30));
+        when(orderMapper.selectByOrderNoAndTenant("BO_S_OLD_C", 100L)).thenReturn(oldCanceled);
+        assertEquals("CANCELED", syncService.syncOrder(actor, "BO_S_OLD_C").getStatus());
+        verify(gateway, never()).queryOrder(eq("BO_S_OLD_C"), any(), any());
+
+        BillingOrderDO activeClosed = order("BO_S_CLS", BillingOrderStatus.PENDING);
+        when(orderMapper.selectByOrderNoAndTenant("BO_S_CLS", 100L)).thenReturn(activeClosed);
+        when(gateway.queryOrder("BO_S_CLS", "S1", null))
+                .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.CLOSED, null, null, null, null, "CLOSED"));
+        when(txService.markClosedTx("BO_S_CLS", BillingOrderStatus.PENDING, 0L,
+                BillingOrderStatus.FAILED, "PROVIDER_CLOSED", null))
+                .thenReturn(order("BO_S_CLS", BillingOrderStatus.FAILED));
+        assertEquals("FAILED", syncService.syncOrder(actor, "BO_S_CLS").getStatus());
+
+        BillingOrderDO captureOrder = order("BO_S_CAP", BillingOrderStatus.PENDING);
+        when(orderMapper.selectByOrderNoAndTenant("BO_S_CAP", 100L)).thenReturn(captureOrder);
+        when(gateway.queryOrder("BO_S_CAP", "S1", null))
+                .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.APPROVED_READY_TO_CAPTURE, null, null, null, null, "APPROVED"));
+        GatewayOrderQueryResult capturedPaid = new GatewayOrderQueryResult(
+                GatewayPaymentState.PAID, "TR_CAP", 29900L, "CNY", nowShanghai(), "CAPTURED");
+        when(gateway.captureOrder("BO_S_CAP", "S1", "capture-BO_S_CAP")).thenReturn(capturedPaid);
+        when(txService.applySyncPaidTx("BO_S_CAP", PaymentProviderType.ALIPAY, capturedPaid))
+                .thenReturn(new BillingOrderTxService.PaymentApplyResult(
+                        BillingOrderTxService.PaymentApplyOutcome.READY_FOR_FULFILLMENT,
+                        order("BO_S_CAP", BillingOrderStatus.PAID), null, null));
+        when(txService.markFulfilledTx("BO_S_CAP", 0L, null)).thenReturn(order("BO_S_CAP", BillingOrderStatus.FULFILLED));
+        assertEquals("FULFILLED", syncService.syncOrder(actor, "BO_S_CAP").getStatus());
+
+        // 3. cancelOrder：已取消幂等返回 / 非 PENDING 拒绝 / 首次查单已支付 / 关单失败且二次查单仍 PENDING 抛 500
+        BillingOrderDO alreadyCanceled = order("BO_C_DONE", BillingOrderStatus.CANCELED);
+        when(orderMapper.selectByOrderNoAndTenant("BO_C_DONE", 100L)).thenReturn(alreadyCanceled);
+        assertEquals("CANCELED", syncService.cancelOrder(actor, "BO_C_DONE").getStatus());
+
+        when(orderMapper.selectByOrderNoAndTenant("BO_C_BAD", 100L))
+                .thenReturn(order("BO_C_BAD", BillingOrderStatus.FULFILLED));
+        assertEquals(BillingErrorCodeEnum.BILLING_ORDER_STATE_INVALID.code(),
+                assertThrows(ClientException.class, () -> syncService.cancelOrder(actor, "BO_C_BAD")).getErrorCode());
+
+        BillingOrderDO firstPaid = order("BO_C_PAID", BillingOrderStatus.PENDING);
+        when(orderMapper.selectByOrderNoAndTenant("BO_C_PAID", 100L)).thenReturn(firstPaid);
+        GatewayOrderQueryResult paidCheck = new GatewayOrderQueryResult(
+                GatewayPaymentState.PAID, "TR_CP", 29900L, "CNY", nowShanghai(), "PAID");
+        when(gateway.queryOrder("BO_C_PAID", "S1", null)).thenReturn(paidCheck);
+        when(txService.applySyncPaidTx("BO_C_PAID", PaymentProviderType.ALIPAY, paidCheck))
+                .thenReturn(new BillingOrderTxService.PaymentApplyResult(
+                        BillingOrderTxService.PaymentApplyOutcome.READY_FOR_FULFILLMENT,
+                        order("BO_C_PAID", BillingOrderStatus.PAID), null, null));
+        when(txService.markFulfilledTx("BO_C_PAID", 0L, null)).thenReturn(order("BO_C_PAID", BillingOrderStatus.FULFILLED));
+        assertEquals("FULFILLED", syncService.cancelOrder(actor, "BO_C_PAID").getStatus());
+
+        BillingOrderDO closeFailPending = order("BO_C_FAIL", BillingOrderStatus.PENDING);
+        when(orderMapper.selectByOrderNoAndTenant("BO_C_FAIL", 100L)).thenReturn(closeFailPending);
+        when(gateway.queryOrder("BO_C_FAIL", "S1", null))
+                .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.PENDING, null, null, null, null, "WAIT"));
+        when(gateway.closeOrder("BO_C_FAIL", "S1")).thenReturn(GatewayCloseOutcome.FAILED);
+        assertThrows(ServerException.class, () -> syncService.cancelOrder(actor, "BO_C_FAIL"));
+
+        // 4. compensateOrder：INIT 未建单置 FAILED、未过期 PENDING 跳过、已过期 PENDING 关单置 EXPIRED、终态跳过
+        syncService.compensateOrder(null);
+        syncService.compensateOrder(order("BO_COMP_TERM", BillingOrderStatus.FULFILLED));
+
+        BillingOrderDO initMissing = order("BO_COMP_INIT", BillingOrderStatus.INIT);
+        when(gateway.queryOrder("BO_COMP_INIT", "S1", null))
+                .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.NOT_FOUND, null, null, null, null, "404"));
+        syncService.compensateOrder(initMissing);
+        verify(txService).markClosedTx("BO_COMP_INIT", BillingOrderStatus.INIT, 0L,
+                BillingOrderStatus.FAILED, "INIT_NOT_FOUND_ON_PROVIDER", null);
+
+        BillingOrderDO unexpiredPending = order("BO_COMP_UNEXP", BillingOrderStatus.PENDING);
+        syncService.compensateOrder(unexpiredPending);
+        verify(gateway, never()).queryOrder(eq("BO_COMP_UNEXP"), any(), any());
+
+        BillingOrderDO expiredPending = order("BO_COMP_EXP", BillingOrderStatus.PENDING);
+        expiredPending.setExpiresAt(nowShanghai().minusMinutes(5));
+        when(gateway.queryOrder("BO_COMP_EXP", "S1", null))
+                .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.PENDING, null, null, null, null, "WAIT"));
+        when(gateway.closeOrder("BO_COMP_EXP", "S1")).thenReturn(GatewayCloseOutcome.NOT_FOUND_ON_PROVIDER);
+        syncService.compensateOrder(expiredPending);
+        verify(txService).markClosedTx(eq("BO_COMP_EXP"), eq(BillingOrderStatus.PENDING), eq(0L),
+                eq(BillingOrderStatus.EXPIRED), eq("ORDER_EXPIRED"), any());
+
+        // 过期 PENDING 查单发现已支付直接走履约而不关单
+        BillingOrderDO expiredPaid = order("BO_COMP_EXPP", BillingOrderStatus.PENDING);
+        expiredPaid.setExpiresAt(nowShanghai().minusMinutes(5));
+        when(gateway.queryOrder("BO_COMP_EXPP", "S1", null)).thenReturn(paidCheck);
+        when(txService.applySyncPaidTx("BO_COMP_EXPP", PaymentProviderType.ALIPAY, paidCheck))
+                .thenReturn(new BillingOrderTxService.PaymentApplyResult(
+                        BillingOrderTxService.PaymentApplyOutcome.ALREADY_FULFILLED,
+                        order("BO_COMP_EXPP", BillingOrderStatus.FULFILLED), null, null));
+        syncService.compensateOrder(expiredPaid);
+        verify(txService, never()).markClosedTx(eq("BO_COMP_EXPP"), any(), anyLong(), any(), any(), any());
+
+        // 参数非法与个人租户拦截
+        assertThrows(ClientException.class, () -> syncService.syncOrder(null, "BO_1"));
+        assertThrows(ClientException.class, () -> syncService.syncOrder(actor, "  "));
+        when(tenantAccess.requireContext(actor, 100L)).thenReturn(new TenantAccessPort.TenantSnapshot(
+                100L, "Me", "PERSONAL", TenantPlanTier.FREE, 0L, 1L, 1, null, null, 0, 0, 0));
+        assertThrows(ClientException.class, () -> syncService.syncOrder(actor, "BO_1"));
+    }
+
+    @Test
+    void webhookNeedsCaptureAndJobsEdgeBranches() throws Exception {
+        // 1. Webhook NEEDS_CAPTURE -> captureOrder -> fulfill & unconfigured provider
+        GatewayWebhookRequest unconfigured = new GatewayWebhookRequest(
+                "stripe", "{}".getBytes(StandardCharsets.UTF_8), "application/json", "UTF-8", Map.of());
+        assertEquals(400, webhookService.handleWebhook(unconfigured).httpStatus());
+
+        GatewayWebhookRequest req = new GatewayWebhookRequest(
+                "alipay", "sign=ok".getBytes(StandardCharsets.UTF_8),
+                "application/x-www-form-urlencoded", "UTF-8", Map.of());
+        GatewayWebhookEvent capEvt = new GatewayWebhookEvent(
+                "notify-cap", "APPROVED", GatewayWebhookAction.APPROVED_READY_TO_CAPTURE,
+                "BO_CAP", "S1", null, null, null, null, "{}");
+        doReturn(capEvt).when(gateway).parseAndVerifyWebhook(req);
+        BillingOrderDO active = order("BO_CAP", BillingOrderStatus.PENDING);
+        when(txService.recordWebhookAndApplyTx(eq(PaymentProviderType.ALIPAY), eq(capEvt), anyString()))
+                .thenReturn(BillingOrderTxService.WebhookTxResult.needsCapture(9L, active));
+        GatewayOrderQueryResult captured = new GatewayOrderQueryResult(
+                GatewayPaymentState.PAID, "TR_CAP_1", 29900L, "CNY", nowShanghai(), "OK");
+        when(gateway.captureOrder("BO_CAP", "S1", "capture-BO_CAP")).thenReturn(captured);
+        when(txService.applySyncPaidTx("BO_CAP", PaymentProviderType.ALIPAY, captured))
+                .thenReturn(new BillingOrderTxService.PaymentApplyResult(
+                        BillingOrderTxService.PaymentApplyOutcome.REFUND_ENQUEUED,
+                        order("BO_CAP", BillingOrderStatus.REFUNDING), 701L, "LATE_PAID"));
+
+        assertEquals(200, webhookService.handleWebhook(req).httpStatus());
+        verify(refundCoordinator).executeRefundIfEnabled(701L);
+
+        // 2. CompensationJob：关闭开关、锁异常、高重试告警、probe 失败退避、解锁异常不逃逸
+        BillingProperties compProps = new BillingProperties();
+        RedissonClient redisson = mock(RedissonClient.class);
+        RLock lock = mock(RLock.class);
+        when(redisson.getLock(anyString())).thenReturn(lock);
+        BillingOrderCompensationJob compJob = new BillingOrderCompensationJob(
+                compProps, orderMapper, refundMapper, syncService, refundCoordinator, txService,
+                redisson, new SimpleMeterRegistry());
+
+        compProps.getCompensation().setEnabled(false);
+        compJob.runCompensationCycle();
+        verify(redisson, never()).getLock(anyString());
+        compProps.getCompensation().setEnabled(true);
+
+        doThrow(new RuntimeException("redis down")).when(lock).tryLock(0L, java.util.concurrent.TimeUnit.SECONDS);
+        compJob.runCompensationCycle();
+        verify(lock, never()).unlock();
+
+        doReturn(true).when(lock).tryLock(0L, java.util.concurrent.TimeUnit.SECONDS);
+        doThrow(new RuntimeException("unlock err")).when(lock).unlock();
+        BillingOrderDO highRetry = order("BO_HI", BillingOrderStatus.PAID);
+        highRetry.setRetryCount(5);
+        BillingOrderDO probeErr = order("BO_PE", BillingOrderStatus.CANCELED);
+        when(orderMapper.selectDueForCompensation(eq("PAID"), any(), anyInt())).thenReturn(List.of(highRetry));
+        when(refundMapper.selectDueForRetry(anyString(), any(), anyInt())).thenReturn(List.of());
+        when(orderMapper.selectDueForCompensation(eq("INIT"), any(), anyInt())).thenReturn(List.of());
+        when(orderMapper.selectDueForCompensation(eq("PENDING"), any(), anyInt())).thenReturn(List.of());
+        when(orderMapper.selectDueForCompensation(eq("CANCELED"), any(), eq(5))).thenReturn(List.of(probeErr));
+        when(orderMapper.selectDueForCompensation(eq("EXPIRED"), any(), eq(5))).thenReturn(List.of());
+        when(fulfillmentPort.fulfillPaidOrder(any())).thenThrow(new ServerException("db err"));
+        when(gateway.queryOrder("BO_PE", "S1", null)).thenThrow(new ServerException("net err"));
+        compJob.runCompensationCycle();
+        verify(txService).scheduleNextRetryTx("BO_HI", BillingOrderStatus.PAID, 0L, 5);
+        verify(txService).advancePostCloseProbeTx(probeErr, true);
+
+        // 3. CleanupJob：锁异常、清理异常与解锁异常均不抛出
+        BillingWebhookEventMapper cleanupMapper = mock(BillingWebhookEventMapper.class);
+        BillingWebhookCleanupJob cleanupJob = new BillingWebhookCleanupJob(compProps, cleanupMapper, redisson);
+        doThrow(new RuntimeException("redis err")).when(lock).tryLock(0L, java.util.concurrent.TimeUnit.SECONDS);
+        cleanupJob.cleanupExpiredEvents();
+        doReturn(true).when(lock).tryLock(0L, java.util.concurrent.TimeUnit.SECONDS);
+        when(cleanupMapper.selectExpiredIdsByStatus(anyString(), any(), anyInt()))
+                .thenThrow(new RuntimeException("sql err"));
+        cleanupJob.cleanupExpiredEvents();
+    }
+
+    @Test
+    void syncServiceCoversRemainingCompensationProbeAndExpiryErrorBranches() {
+        UserContext actor = new UserContext().setUserId(1L).setCurrentTenantId(100L).setRole("SUPER_ADMIN");
+        when(tenantAccess.requireContext(actor, 100L)).thenReturn(new TenantAccessPort.TenantSnapshot(
+                100L, "Team", "TEAM", TenantPlanTier.FREE, 0L, 1L, 1, null, null, 0, 0, 0));
+
+        // 1. requireOwnedOrder 订单不存在；isWithinClosedManualSyncWindow 缺时间戳也允许探查
+        when(orderMapper.selectByOrderNoAndTenant("BO_404", 100L)).thenReturn(null);
+        assertEquals(BillingErrorCodeEnum.BILLING_ORDER_NOT_FOUND.code(),
+                assertThrows(ClientException.class, () -> syncService.syncOrder(actor, "BO_404")).getErrorCode());
+
+        BillingOrderDO closedNoTs = order("BO_NO_TS", BillingOrderStatus.CANCELED);
+        closedNoTs.setCreateTime(null);
+        closedNoTs.setExpiresAt(null);
+        when(orderMapper.selectByOrderNoAndTenant("BO_NO_TS", 100L)).thenReturn(closedNoTs);
+        when(gateway.queryOrder("BO_NO_TS", "S1", null))
+                .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.CLOSED, null, null, null, null, "CLOSED"));
+        assertEquals("CANCELED", syncService.syncOrder(actor, "BO_NO_TS").getStatus());
+
+        // 2. compensateOrder(PAID) 触发履约；probeClosedOrderForLatePayment(null / non-closed) 直接返回
+        BillingOrderDO paidComp = order("BO_COMP_PAID", BillingOrderStatus.PAID);
+        when(fulfillmentPort.fulfillPaidOrder(any())).thenReturn(TenantPlanFulfillmentResult.fulfilled(
+                TenantPlanTier.FREE, TenantPlanTier.STANDARD, 1L, nowShanghai().plusMonths(1)));
+        when(txService.markFulfilledTx("BO_COMP_PAID", 0L, null)).thenReturn(order("BO_COMP_PAID", BillingOrderStatus.FULFILLED));
+        syncService.compensateOrder(paidComp);
+        verify(txService).markFulfilledTx("BO_COMP_PAID", 0L, null);
+
+        org.junit.jupiter.api.Assertions.assertNull(syncService.probeClosedOrderForLatePayment(null, true));
+        BillingOrderDO pendingOrder = order("BO_NOT_CLS", BillingOrderStatus.PENDING);
+        assertEquals(pendingOrder, syncService.probeClosedOrderForLatePayment(pendingOrder, true));
+
+        // 3. queryAndReconcileOrder：APPROVED_READY_TO_CAPTURE 但已过期不捕获；PENDING 保持查库返回
+        BillingOrderDO expiredApproved = order("BO_EXP_APP", BillingOrderStatus.PENDING);
+        expiredApproved.setExpiresAt(nowShanghai().minusMinutes(5));
+        when(orderMapper.selectByOrderNoAndTenant("BO_EXP_APP", 100L)).thenReturn(expiredApproved);
+        when(gateway.queryOrder("BO_EXP_APP", "S1", null))
+                .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.APPROVED_READY_TO_CAPTURE, null, null, null, null, "APP"));
+        assertEquals("PENDING", syncService.syncOrder(actor, "BO_EXP_APP").getStatus());
+        verify(gateway, never()).captureOrder(eq("BO_EXP_APP"), any(), any());
+
+        BillingOrderDO stillPending = order("BO_STILL_P", BillingOrderStatus.PENDING);
+        when(orderMapper.selectByOrderNoAndTenant("BO_STILL_P", 100L)).thenReturn(stillPending);
+        when(gateway.queryOrder("BO_STILL_P", "S1", null))
+                .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.PENDING, null, null, null, null, "WAIT"));
+        when(orderMapper.selectByOrderNo("BO_STILL_P")).thenReturn(stillPending);
+        assertEquals("PENDING", syncService.syncOrder(actor, "BO_STILL_P").getStatus());
+
+        // 4. expirePendingOrder：closeOrder 失败后二次查单命中 PAID（走结算）或仍 PENDING（抛 ServerException）；NOT_FOUND 安排过期后补探
+        BillingOrderDO expCloseFailPaid = order("BO_EX_PAID", BillingOrderStatus.PENDING);
+        expCloseFailPaid.setExpiresAt(nowShanghai().minusSeconds(10));
+        when(gateway.queryOrder("BO_EX_PAID", "S1", null)).thenReturn(
+                new GatewayOrderQueryResult(GatewayPaymentState.PENDING, null, null, null, null, "WAIT"),
+                new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_EX", 29900L, "CNY", nowShanghai(), "PAID"));
+        when(gateway.closeOrder("BO_EX_PAID", "S1")).thenReturn(GatewayCloseOutcome.FAILED);
+        when(txService.applySyncPaidTx(eq("BO_EX_PAID"), eq(PaymentProviderType.ALIPAY), any()))
+                .thenReturn(new BillingOrderTxService.PaymentApplyResult(
+                        BillingOrderTxService.PaymentApplyOutcome.READY_FOR_FULFILLMENT,
+                        order("BO_EX_PAID", BillingOrderStatus.PAID), null, null));
+        when(txService.markFulfilledTx("BO_EX_PAID", 0L, null)).thenReturn(order("BO_EX_PAID", BillingOrderStatus.FULFILLED));
+        syncService.compensateOrder(expCloseFailPaid);
+        verify(txService).markFulfilledTx("BO_EX_PAID", 0L, null);
+
+        BillingOrderDO expCloseFailStill = order("BO_EX_FAIL", BillingOrderStatus.PENDING);
+        expCloseFailStill.setExpiresAt(nowShanghai().minusSeconds(10));
+        when(gateway.queryOrder("BO_EX_FAIL", "S1", null)).thenReturn(
+                new GatewayOrderQueryResult(GatewayPaymentState.PENDING, null, null, null, null, "WAIT"),
+                new GatewayOrderQueryResult(GatewayPaymentState.PENDING, null, null, null, null, "WAIT"));
+        when(gateway.closeOrder("BO_EX_FAIL", "S1")).thenReturn(GatewayCloseOutcome.FAILED);
+        assertThrows(ServerException.class, () -> syncService.compensateOrder(expCloseFailStill));
+
+        BillingOrderDO expNotFoundProbe = order("BO_EX_NF", BillingOrderStatus.PENDING);
+        expNotFoundProbe.setExpiresAt(nowShanghai().minusSeconds(5));
+        when(gateway.queryOrder("BO_EX_NF", "S1", null))
+                .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.NOT_FOUND, null, null, null, null, "NF"));
+        syncService.compensateOrder(expNotFoundProbe);
+        verify(txService).markClosedTx(eq("BO_EX_NF"), eq(BillingOrderStatus.PENDING), eq(0L),
+                eq(BillingOrderStatus.EXPIRED), eq("ORDER_EXPIRED"), org.mockito.ArgumentMatchers.notNull());
+
+        // 5. 结算渠道未配置时：cancelOrder 抛 ClientException；probeClosedOrderForLatePayment(fromJob=true/false)；query/expire 抛 ServerException
+        when(gateway.isSettlementConfigured()).thenReturn(false);
+        BillingOrderDO noGwPending = order("BO_NOGW_P", BillingOrderStatus.PENDING);
+        noGwPending.setExpiresAt(nowShanghai().minusSeconds(5));
+        when(orderMapper.selectByOrderNoAndTenant("BO_NOGW_P", 100L)).thenReturn(noGwPending);
+        assertEquals(BillingErrorCodeEnum.BILLING_PROVIDER_UNAVAILABLE.code(),
+                assertThrows(ClientException.class, () -> syncService.cancelOrder(actor, "BO_NOGW_P")).getErrorCode());
+        assertThrows(ServerException.class, () -> syncService.syncOrder(actor, "BO_NOGW_P"));
+        assertThrows(ServerException.class, () -> syncService.compensateOrder(noGwPending));
+
+        BillingOrderDO noGwClosed = order("BO_NOGW_C", BillingOrderStatus.CANCELED);
+        assertEquals(noGwClosed, syncService.probeClosedOrderForLatePayment(noGwClosed, false));
+        assertThrows(ServerException.class, () -> syncService.probeClosedOrderForLatePayment(noGwClosed, true));
+        when(gateway.isSettlementConfigured()).thenReturn(true);
+    }
+
     private BillingOrderDO order(String orderNo, BillingOrderStatus status) {
         BillingOrderDO o = new BillingOrderDO();
         o.setOrderNo(orderNo);

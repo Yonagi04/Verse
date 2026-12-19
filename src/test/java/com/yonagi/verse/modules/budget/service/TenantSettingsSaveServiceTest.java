@@ -121,4 +121,33 @@ class TenantSettingsSaveServiceTest {
         var refreshed = service.save(1L,2L,req); assertEquals(List.of(hit),refreshed.immediateLimits()); assertTrue(refreshed.warningMessage().contains("立即限制"));
         verify(settings,never()).updateSettings(any(),any(),any());
     }
+
+    @Test void planDeltaBlocksUnsupportedPeriodsAndChannelsWhileAllowingLegacyRetention() throws Exception {
+        tenant.setPlanTier("FREE");
+        var enableOnFree = request(target);
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                assertThrows(ClientException.class, () -> service.save(1L, 2L, enableOnFree)).getErrorCode());
+
+        tenant.setPlanTier("STANDARD");
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                assertThrows(ClientException.class, () -> service.save(1L, 2L, request(target))).getErrorCode());
+
+        var weekOnStandard = request(",\"costLimit\":{\"expectedVersion\":\"4\",\"enabled\":true,\"weeklyLimitFen\":\"500\"}");
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                assertThrows(ClientException.class, () -> service.save(1L, 2L, weekOnStandard)).getErrorCode());
+
+        cost.setCostLimitEnabled(true);
+        cost.setMonthlyLimitFen(new BigDecimal("1000"));
+        var smsOnStandard = request(",\"costLimit\":{\"expectedVersion\":\"4\"},\"costWarning\":{\"enabled\":true,\"thresholdPercent\":80,\"channels\":[\"SMS\"]}");
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                assertThrows(ClientException.class, () -> service.save(1L, 2L, smsOnStandard)).getErrorCode());
+
+        tenant.setPlanTier("FREE");
+        var warnOnFree = request(",\"costLimit\":{\"expectedVersion\":\"4\"},\"costWarning\":{\"enabled\":true,\"thresholdPercent\":80,\"channels\":[\"IN_APP\"]}");
+        assertEquals(com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(),
+                assertThrows(ClientException.class, () -> service.save(1L, 2L, warnOnFree)).getErrorCode());
+
+        var disableOnFree = request(",\"costLimit\":{\"expectedVersion\":\"4\",\"enabled\":false}");
+        assertEquals("SAVED", service.save(1L, 2L, disableOnFree).status());
+    }
 }
