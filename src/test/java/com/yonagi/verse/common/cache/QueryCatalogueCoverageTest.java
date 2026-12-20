@@ -128,10 +128,11 @@ class QueryCatalogueCoverageTest {
                     "/api/v1/tenants/{tenantId}/invites",
                     // 租户套餐、跨模块实时配额及软锁定状态按当前权益实时聚合，不走查询缓存。
                     "/api/v1/tenants/{tenantId}/plan",
-                    // 支付渠道目录仅读内存配置，订单状态与列表要求强实时 0 陈旧，显式不缓存。
+                    // 支付渠道目录仅读内存配置，订单状态、列表与自动续费订阅实时态要求强实时 0 陈旧，显式不缓存。
                     "/api/v1/billing/providers",
                     "/api/v1/billing/orders/list",
                     "/api/v1/billing/orders/{orderNo}/info",
+                    "/api/v1/billing/subscriptions/current",
                     // 实时成本快照参与熔断判断，不允许通过查询缓存返回旧状态。
                     "/api/v1/api-keys/{tenantId}/{apiKeyId}/cost-status",
                     "/api/v1/llm-services/{serviceId}/cost-status",

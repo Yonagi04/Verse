@@ -50,6 +50,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -398,6 +399,11 @@ class BillingOrderServiceAndTxTest {
         BillingOrderPageRespDTO outOfRange = orderService.listOrders(actor, 5, 10);
         assertTrue(outOfRange.getItems().isEmpty());
 
+        // Nit 1：超大页码按 long 判定越界，严禁 int 溢出绕过短路返回第 1 页
+        BillingOrderPageRespDTO overflowPage = orderService.listOrders(actor, 100_000_000, 50);
+        assertTrue(overflowPage.getItems().isEmpty());
+        verify(orderMapper, never()).selectPageByTenant(eq(100L), anyInt(), eq(50));
+
         // 列表接口隐藏 checkoutPayload，详情接口在未过期 PENDING 时返回 checkoutPayload
         BillingOrderDO pending = sampleOrder("BO_LIST_1", 100L, BillingOrderStatus.PENDING);
         pending.setCheckoutType("REDIRECT_URL");
@@ -568,6 +574,46 @@ class BillingOrderServiceAndTxTest {
                 new GatewayOrderQueryResult(GatewayPaymentState.PAID, null, 0L, "CNY", nowShanghai(), ""));
         assertEquals(BillingOrderTxService.PaymentApplyOutcome.REFUND_REQUIRED, noTradeRes.outcome());
         assertNull(noTradeRes.refundId());
+
+        // 4. B-14：币种不符进入退款 CAS=0 并发重试时必须透传实际 paidCurrency（EUR），严禁用 order.currency 覆盖导致误履约
+        BillingOrderDO curMis1 = sampleOrder("BO_CUR_RACE", 100L, BillingOrderStatus.PENDING);
+        curMis1.setVersion(0L);
+        BillingOrderDO curMis2 = sampleOrder("BO_CUR_RACE", 100L, BillingOrderStatus.PENDING);
+        curMis2.setVersion(1L);
+        when(orderMapper.selectByOrderNo("BO_CUR_RACE")).thenReturn(curMis1, curMis2);
+        when(orderMapper.casMarkRefundState(eq("BO_CUR_RACE"), eq("PENDING"), eq(0L),
+                anyString(), anyString(), any(), any(), any())).thenReturn(0);
+        when(orderMapper.casMarkRefundState(eq("BO_CUR_RACE"), eq("PENDING"), eq(1L),
+                anyString(), eq("AMOUNT_OR_CURRENCY_MISMATCH"), eq("TR_EUR"), eq(29900L), any())).thenReturn(1);
+        BillingOrderTxService.PaymentApplyResult curRaceRes = txService.applySyncPaidTx(
+                "BO_CUR_RACE", PaymentProviderType.ALIPAY,
+                new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_EUR", 29900L, "EUR", nowShanghai(), "OK"));
+        assertEquals(BillingOrderTxService.PaymentApplyOutcome.REFUND_ENQUEUED, curRaceRes.outcome());
+        assertEquals("AMOUNT_OR_CURRENCY_MISMATCH", curRaceRes.reason());
+        verify(orderMapper, never()).casMarkPaid(eq("BO_CUR_RACE"), any(), anyLong(), any(), any(), any(), any());
+
+        // 5. B-06：已关闭的 AUTO_RENEW_INITIAL 经同步查单发现迟到付款且查单不含 providerSubId 时，兜底回读本地订阅协议并排队解约
+        com.yonagi.verse.modules.billing.infra.mapper.BillingSubscriptionMapper subMapper =
+                mock(com.yonagi.verse.modules.billing.infra.mapper.BillingSubscriptionMapper.class);
+        BillingOrderTxService subAwareTx = new BillingOrderTxService(
+                tenantAccess, orderMapper, webhookEventMapper, refundMapper, properties,
+                new SimpleMeterRegistry(), subMapper, null, null, null);
+        BillingOrderDO lateSubInit = sampleOrder("BO_LATE_SUB", 100L, BillingOrderStatus.EXPIRED);
+        lateSubInit.setOrderSource("AUTO_RENEW_INITIAL");
+        lateSubInit.setSubscriptionNo("SUB_ZOMBIE_1");
+        com.yonagi.verse.modules.billing.infra.entity.BillingSubscriptionDO localSub =
+                new com.yonagi.verse.modules.billing.infra.entity.BillingSubscriptionDO();
+        localSub.setSubscriptionNo("SUB_ZOMBIE_1");
+        localSub.setProviderSubscriptionId("AGR_LOCAL_1");
+        localSub.setVersion(2L);
+        when(orderMapper.selectByOrderNo("BO_LATE_SUB")).thenReturn(lateSubInit);
+        when(subMapper.selectBySubscriptionNo("SUB_ZOMBIE_1")).thenReturn(localSub);
+        BillingOrderTxService.PaymentApplyResult lateSubRes = subAwareTx.applySyncPaidTx(
+                "BO_LATE_SUB", PaymentProviderType.ALIPAY,
+                new GatewayOrderQueryResult(GatewayPaymentState.PAID, "TR_LATE_S", 29900L, "CNY", nowShanghai(), "OK"));
+        assertEquals(BillingOrderTxService.PaymentApplyOutcome.REFUND_ENQUEUED, lateSubRes.outcome());
+        assertEquals("SUB_ZOMBIE_1", lateSubRes.unbindSubscriptionNo());
+        verify(subMapper).casEnqueueRemoteUnbind(eq("SUB_ZOMBIE_1"), eq(2L), eq("AGR_LOCAL_1"), any());
     }
 
     @Test

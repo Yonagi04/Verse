@@ -301,6 +301,38 @@ class TenantPlanFulfillmentServiceTest {
                         "BO_BR_RACE", 303L, null, null, null, null, null, "LATE")));
     }
 
+    @Test
+    void updatePlanGraceUntilGuardsNonNullWritesAgainstDowngradedOrNonPastDueTenants() {
+        com.yonagi.verse.modules.tenant.api.TenantPlanSubscriptionReadPort readPort =
+                mock(com.yonagi.verse.modules.tenant.api.TenantPlanSubscriptionReadPort.class);
+        TenantPlanFulfillmentService guarded = new TenantPlanFulfillmentService(
+                tenantMapper, fulfillmentMapper, activityRecorder, rateLimitInvalidator,
+                new SimpleMeterRegistry(), readPort);
+        LocalDateTime grace = LocalDateTime.of(2026, 3, 4, 10, 0);
+
+        // 1. 已降级为 FREE 的租户禁止被迟到 webhook 写回非空 plan_grace_until（B-11）
+        when(tenantMapper.selectTenantForFulfillmentUpdate(401L))
+                .thenReturn(activeTeamTenant(401L, "FREE", 5L, null));
+        guarded.updatePlanGraceUntil(401L, grace);
+        verify(tenantMapper, never()).updatePlanGraceUntil(eq(401L), any());
+
+        // 2. 仍为付费租户但当前订阅已非 PAST_DUE（如已恢复 ACTIVE 或解约）禁止写回宽限期
+        when(tenantMapper.selectTenantForFulfillmentUpdate(402L))
+                .thenReturn(activeTeamTenant(402L, "STANDARD", 3L, LocalDateTime.of(2026, 3, 1, 10, 0)));
+        when(readPort.hasPastDueAutoRenewal(402L)).thenReturn(false);
+        guarded.updatePlanGraceUntil(402L, grace);
+        verify(tenantMapper, never()).updatePlanGraceUntil(eq(402L), any());
+
+        // 3. 活跃付费团队租户且存在 PAST_DUE 自动续费 -> 持锁正常写入
+        when(readPort.hasPastDueAutoRenewal(402L)).thenReturn(true);
+        guarded.updatePlanGraceUntil(402L, grace);
+        verify(tenantMapper).updatePlanGraceUntil(402L, grace);
+
+        // 4. 清空宽限期（graceUntil == null）直接执行不依赖 PAST_DUE 状态
+        guarded.updatePlanGraceUntil(403L, null);
+        verify(tenantMapper).updatePlanGraceUntil(403L, null);
+    }
+
     private TenantDO activeTeamTenant(Long tenantId, String planTier, Long version, LocalDateTime expireAt) {
         TenantDO tenant = new TenantDO();
         tenant.setTenantId(tenantId);
