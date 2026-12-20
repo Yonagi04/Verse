@@ -12,6 +12,14 @@ public enum TenantActivityType {
             Set.of("oldPlan", "newPlan", "billingCycle", "orderNo", "planExpireAt")),
     TENANT_PLAN_RENEWED(TenantActivityCategory.TENANT,
             Set.of("plan", "billingCycle", "orderNo", "planExpireAt")),
+    TENANT_PLAN_DOWNGRADED(TenantActivityCategory.TENANT,
+            Set.of("oldPlan", "newPlan", "planExpireAt", "reason")),
+    TENANT_AUTO_RENEW_ENABLED(TenantActivityCategory.TENANT,
+            Set.of("plan", "provider", "subscriptionNo", "planExpireAt")),
+    TENANT_AUTO_RENEW_DISABLED(TenantActivityCategory.TENANT,
+            Set.of("plan", "provider", "subscriptionNo", "reason")),
+    TENANT_AUTO_RENEW_PAYMENT_FAILED(TenantActivityCategory.TENANT,
+            Set.of("plan", "provider", "subscriptionNo", "reason", "retryAt")),
     TENANT_DISABLED(TenantActivityCategory.TENANT, Set.of()),
     MEMBER_JOINED(TenantActivityCategory.MEMBER, Set.of("joinSource")),
     MEMBER_LEFT(TenantActivityCategory.MEMBER, Set.of()),
@@ -38,4 +46,18 @@ public enum TenantActivityType {
 
     public TenantActivityCategory category() { return category; }
     public Set<String> allowedDetailKeys() { return allowedDetailKeys; }
+
+    /** 系统态动态事件白名单（发布端与消费端共享，防止非法类型进入 Outbox 后反复死信）。 */
+    public static final Set<TenantActivityType> ALLOWED_SYSTEM_TYPES = Set.of(
+            LLM_COST_LIMIT_REACHED,
+            TENANT_COST_LIMIT_REACHED,
+            TENANT_PLAN_DOWNGRADED,
+            TENANT_AUTO_RENEW_ENABLED,
+            TENANT_AUTO_RENEW_DISABLED,
+            TENANT_AUTO_RENEW_PAYMENT_FAILED);
+
+    /** 判断当前动态类型是否允许以系统身份（SYSTEM）发布与落库。 */
+    public boolean isAllowedSystemActivity() {
+        return ALLOWED_SYSTEM_TYPES.contains(this);
+    }
 }

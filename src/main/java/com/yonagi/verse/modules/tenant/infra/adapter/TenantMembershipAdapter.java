@@ -46,6 +46,15 @@ public class TenantMembershipAdapter implements TenantMembershipPort {
     }
 
     @Override
+    public List<Long> listActiveAdminUserIds(Long tenantId) {
+        if (tenantId == null) {
+            return List.of();
+        }
+        List<Long> ids = tenantMapper.selectActiveAdminUserIds(tenantId);
+        return ids == null ? List.of() : ids;
+    }
+
+    @Override
     public Optional<TenantAccessPort.TenantMembershipSnapshot> findActiveMembership(Long userId, Long tenantId) {
         UserTenantDO membership = userTenantMapper.selectActiveMembership(userId, tenantId);
         return Optional.ofNullable(membership).map(TenantAccessPolicy::toMembershipSnapshot);

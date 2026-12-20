@@ -38,11 +38,13 @@ import com.yonagi.verse.common.security.JwtUtil;
 import com.yonagi.verse.common.util.SnowflakeIdUtil;
 import com.yonagi.verse.modules.tenant.api.TenantBudgetInitializer;
 import com.yonagi.verse.modules.tenant.api.TenantNotificationPort;
-import lombok.RequiredArgsConstructor;
+import com.yonagi.verse.modules.tenant.api.TenantSubscriptionLifecyclePort;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
@@ -58,7 +60,6 @@ import static com.yonagi.verse.common.cache.QueryCacheTtl.*;
 import static com.yonagi.verse.common.constant.RedisKeyConstant.*;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class TenantCrudService {
 
@@ -83,6 +84,56 @@ public class TenantCrudService {
     private final TenantMediaService tenantMediaService;
     private final CurrentTenantStateService currentTenantStateService;
     private final TenantActivityRecorder activityRecorder;
+    private final List<TenantSubscriptionLifecyclePort> subscriptionLifecycleListeners;
+
+    /** 兼容既有 12 参单测构造器。 */
+    public TenantCrudService(TenantAccessPolicy tenantAccess,
+                             TenantMapper tenantMapper,
+                             TenantBudgetInitializer tenantBudgets,
+                             UserTenantService userTenantService,
+                             UserDirectoryPort userDirectory,
+                             StringRedisTemplate stringRedisTemplate,
+                             JwtUtil jwtUtil,
+                             TenantNotificationPort notificationPort,
+                             TenantValidationHelper validationHelper,
+                             TenantMediaService tenantMediaService,
+                             CurrentTenantStateService currentTenantStateService,
+                             TenantActivityRecorder activityRecorder) {
+        this(tenantAccess, tenantMapper, tenantBudgets, userTenantService, userDirectory, stringRedisTemplate,
+                jwtUtil, notificationPort, validationHelper, tenantMediaService, currentTenantStateService,
+                activityRecorder, List.of());
+    }
+
+    /** Spring 主构造器，自动装配订阅生命周期同步监听。 */
+    @Autowired
+    public TenantCrudService(TenantAccessPolicy tenantAccess,
+                             TenantMapper tenantMapper,
+                             TenantBudgetInitializer tenantBudgets,
+                             UserTenantService userTenantService,
+                             UserDirectoryPort userDirectory,
+                             StringRedisTemplate stringRedisTemplate,
+                             JwtUtil jwtUtil,
+                             TenantNotificationPort notificationPort,
+                             TenantValidationHelper validationHelper,
+                             TenantMediaService tenantMediaService,
+                             CurrentTenantStateService currentTenantStateService,
+                             TenantActivityRecorder activityRecorder,
+                             List<TenantSubscriptionLifecyclePort> subscriptionLifecycleListeners) {
+        this.tenantAccess = tenantAccess;
+        this.tenantMapper = tenantMapper;
+        this.tenantBudgets = tenantBudgets;
+        this.userTenantService = userTenantService;
+        this.userDirectory = userDirectory;
+        this.stringRedisTemplate = stringRedisTemplate;
+        this.jwtUtil = jwtUtil;
+        this.notificationPort = notificationPort;
+        this.validationHelper = validationHelper;
+        this.tenantMediaService = tenantMediaService;
+        this.currentTenantStateService = currentTenantStateService;
+        this.activityRecorder = activityRecorder;
+        this.subscriptionLifecycleListeners = subscriptionLifecycleListeners == null
+                ? List.of() : List.copyOf(subscriptionLifecycleListeners);
+    }
 
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
     public List<Long> lockOwnedTenantsForAccountClosure(Long userId) {
@@ -280,7 +331,7 @@ public class TenantCrudService {
         return respDTO;
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public Boolean closeTenant(Long userId, Long tenantId, TenantCloseReqDTO requestParam) {
         String disableToken = requestParam.getDisableToken();
         String cacheKey = RedisKeyConstant.TENANT_CLOSE_TOKEN_KEY + tenantId + "-" + userId;
@@ -301,6 +352,11 @@ public class TenantCrudService {
 
         // 状态服务在同一事务中执行目标租户角色复核、固定锁序停用和集合式回退。
         tenantDO = currentTenantStateService.closeTenantAndFallback(userId, tenantId);
+        for (TenantSubscriptionLifecyclePort listener : subscriptionLifecycleListeners) {
+            if (listener != null) {
+                listener.onTenantClosedInTx(tenantId);
+            }
+        }
         activityRecorder.record(tenantId,
                 TenantActivityDraft.of(TenantActivityType.TENANT_DISABLED).actor(userId)
                         .target(TenantActivityTargetType.TENANT, tenantId, tenantDO.getName()));

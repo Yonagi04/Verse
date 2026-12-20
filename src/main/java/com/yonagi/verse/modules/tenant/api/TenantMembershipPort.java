@@ -17,6 +17,11 @@ public interface TenantMembershipPort {
     /** 列出租户内全部未退出成员的用户 ID。 */
     List<Long> listActiveMemberUserIds(Long tenantId);
 
+    /** 列出租户内全部未退出且账号状态正常（未注销）的管理员及超级管理员用户 ID。 */
+    default List<Long> listActiveAdminUserIds(Long tenantId) {
+        return List.of();
+    }
+
     /** 读取指定用户的有效成员关系快照。 */
     Optional<TenantAccessPort.TenantMembershipSnapshot> findActiveMembership(Long userId, Long tenantId);
 

@@ -43,9 +43,9 @@ public class TenantActivityEventHandler implements DomainEventHandler<TenantActi
         if(e.getSchemaVersion()!=1 && e.getSchemaVersion()!=TenantActivityEvent.CURRENT_SCHEMA_VERSION) throw new IllegalArgumentException("不支持的租户动态事件版本");
         boolean system = e.getSchemaVersion() == 2 && "SYSTEM".equals(e.getActorType());
         if (system) {
+            boolean allowedSystemType = e.getActivityType().isAllowedSystemActivity();
             if (e.getActorUserId()!=null || !"system".equals(e.getActorUsername()) || !"系统".equals(e.getActorNickname())
-                    || (e.getActivityType()!=com.yonagi.verse.modules.tenant.api.TenantActivityType.LLM_COST_LIMIT_REACHED
-                        && e.getActivityType()!=com.yonagi.verse.modules.tenant.api.TenantActivityType.TENANT_COST_LIMIT_REACHED))
+                    || !allowedSystemType)
                 throw new IllegalArgumentException("系统动态身份非法");
         } else if (e.getActorUserId()==null || e.getSchemaVersion()==2 && !"USER".equals(e.getActorType()))
             throw new IllegalArgumentException("用户动态身份非法");

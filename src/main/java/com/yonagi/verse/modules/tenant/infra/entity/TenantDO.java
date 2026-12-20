@@ -60,6 +60,11 @@ public class TenantDO extends BaseDO {
     private LocalDateTime planExpireAt;
 
     /**
+     * 自动续费扣款失败宽限截止时间（上海时间，宽限期内禁止提前降级）
+     */
+    private LocalDateTime planGraceUntil;
+
+    /**
      * 租户所有者用户ID，团队租户随超级管理员交接更新
      */
     private Long ownerId;

@@ -4,6 +4,7 @@ import com.yonagi.verse.common.enums.RoleEnum;
 import com.yonagi.verse.modules.tenant.api.TenantPlanCheckoutCapabilityPort;
 import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
 import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
+import com.yonagi.verse.modules.tenant.api.TenantPlanSubscriptionReadPort;
 import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import com.yonagi.verse.modules.tenant.api.TenantQuotaResource;
 import com.yonagi.verse.modules.tenant.api.TenantQuotaUsageContributor;
@@ -36,27 +37,39 @@ public class TenantPlanQueryService {
     private final List<TenantQuotaUsageContributor> usageContributors;
     private final TenantPlanProperties planProperties;
     private final List<TenantPlanCheckoutCapabilityPort> checkoutCapabilities;
+    private final List<TenantPlanSubscriptionReadPort> subscriptionReaders;
 
     /** 兼容既有单测与无支付模块装配的 4 参构造器。 */
     public TenantPlanQueryService(TenantAccessPolicy tenantAccess,
                                   UserTenantService userTenantService,
                                   List<TenantQuotaUsageContributor> usageContributors,
                                   TenantPlanProperties planProperties) {
-        this(tenantAccess, userTenantService, usageContributors, planProperties, List.of());
+        this(tenantAccess, userTenantService, usageContributors, planProperties, List.of(), List.of());
     }
 
-    /** Spring 主构造器，自动发现支付收银可用性 SPI 实现。 */
-    @Autowired
+    /** 兼容既有 5 参单测构造器。 */
     public TenantPlanQueryService(TenantAccessPolicy tenantAccess,
                                   UserTenantService userTenantService,
                                   List<TenantQuotaUsageContributor> usageContributors,
                                   TenantPlanProperties planProperties,
                                   List<TenantPlanCheckoutCapabilityPort> checkoutCapabilities) {
+        this(tenantAccess, userTenantService, usageContributors, planProperties, checkoutCapabilities, List.of());
+    }
+
+    /** Spring 主构造器，自动发现支付收银与自动续费只读 SPI 实现。 */
+    @Autowired
+    public TenantPlanQueryService(TenantAccessPolicy tenantAccess,
+                                  UserTenantService userTenantService,
+                                  List<TenantQuotaUsageContributor> usageContributors,
+                                  TenantPlanProperties planProperties,
+                                  List<TenantPlanCheckoutCapabilityPort> checkoutCapabilities,
+                                  List<TenantPlanSubscriptionReadPort> subscriptionReaders) {
         this.tenantAccess = tenantAccess;
         this.userTenantService = userTenantService;
         this.usageContributors = usageContributors == null ? List.of() : usageContributors;
         this.planProperties = planProperties;
         this.checkoutCapabilities = checkoutCapabilities == null ? List.of() : checkoutCapabilities;
+        this.subscriptionReaders = subscriptionReaders == null ? List.of() : subscriptionReaders;
     }
 
     /** 查询指定租户当前方案、实时配额水位、软超限诊断与三档目录。 */
@@ -84,13 +97,17 @@ public class TenantPlanQueryService {
         resp.setPlanVersion(String.valueOf(tenant.getPlanVersion() == null ? 0L : tenant.getPlanVersion()));
         resp.setPlanUpdatedAt(tenant.getPlanUpdatedAt() == null ? null : tenant.getPlanUpdatedAt().toString());
         resp.setPlanExpireAt(tenant.getPlanExpireAt() == null ? null : tenant.getPlanExpireAt().toString());
+        resp.setPlanGraceUntil(tenant.getPlanGraceUntil() == null ? null : tenant.getPlanGraceUntil().toString());
+        boolean autoRenewActive = !"PERSONAL".equals(tenant.getType()) && tier != TenantPlanTier.FREE
+                && hasActiveAutoRenewal(tenant.getTenantId());
+        resp.setAutoRenewActive(autoRenewActive);
         resp.setPaymentCheckoutEnabled(paymentCheckoutEnabled);
         resp.setDirectUpgradeEnabled(directUpgradeEnabled);
 
         String disabledReason = resolveUpgradeDisabledReason(
                 tenant.getType(), role, tier, directUpgradeEnabled, paymentCheckoutEnabled);
         resp.setCanUpgrade(disabledReason == null);
-        resp.setCanRenew(isTeamAdmin && tier != TenantPlanTier.FREE && paymentCheckoutEnabled);
+        resp.setCanRenew(isTeamAdmin && tier != TenantPlanTier.FREE && paymentCheckoutEnabled && !autoRenewActive);
         resp.setUpgradeDisabledReason(disabledReason);
         resp.setEntitlement(toEntitlementDto(entitlement));
 
@@ -104,6 +121,15 @@ public class TenantPlanQueryService {
     private boolean isPaymentCheckoutEnabled() {
         for (TenantPlanCheckoutCapabilityPort port : checkoutCapabilities) {
             if (port != null && port.isPaymentCheckoutEnabled()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasActiveAutoRenewal(Long tenantId) {
+        for (TenantPlanSubscriptionReadPort reader : subscriptionReaders) {
+            if (reader != null && reader.hasActiveAutoRenewal(tenantId)) {
                 return true;
             }
         }
