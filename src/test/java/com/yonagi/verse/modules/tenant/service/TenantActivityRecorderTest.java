@@ -96,4 +96,61 @@ class TenantActivityRecorderTest {
                 .anyMatch(type -> type.name().startsWith("API_KEY")));
         assertFalse(activityTypes.contains("INVITE_CREATED"));
     }
+
+    @Test
+    void recordSystemPlanActivityCoversWhitelistFilteringEventIdFallbackAndSizeLimit() {
+        TenantMapper tenants = mock(TenantMapper.class);
+        ActorSnapshotResolver actors = mock(ActorSnapshotResolver.class);
+        ReliableDomainEventPublisher publisher = mock(ReliableDomainEventPublisher.class);
+        DomainOutboxProperties props = new DomainOutboxProperties();
+        props.setDetailsMaxBytes(256);
+        TenantActivityRecorder recorder = new TenantActivityRecorder(tenants, actors, publisher, props);
+
+        // 1. 非法入参及非系统白名单事件直接忽略
+        recorder.recordSystemPlanActivity(null, "e1", TenantActivityType.TENANT_PLAN_DOWNGRADED, "T", null);
+        recorder.recordSystemPlanActivity(10L, "e1", null, "T", null);
+        recorder.recordSystemPlanActivity(10L, "e1", TenantActivityType.TENANT_PROFILE_UPDATED, "T", null);
+        verifyNoInteractions(publisher);
+
+        // 2. 携带 eventId 与混合详情（含白名单、非白名单、null key/value）仅保留允许字段
+        java.util.Map<String, Object> mixed = new java.util.LinkedHashMap<>();
+        mixed.put("oldPlan", "STANDARD");
+        mixed.put("newPlan", "FREE");
+        mixed.put("secretKey", "drop-me");
+        mixed.put("reason", null);
+        mixed.put(null, "drop-null-key");
+        recorder.recordSystemPlanActivity(10L, "  evt-down-1  ",
+                TenantActivityType.TENANT_PLAN_DOWNGRADED, "TeamAlpha", mixed);
+
+        ArgumentCaptor<com.yonagi.verse.common.async.api.DomainEvent> cap =
+                ArgumentCaptor.forClass(com.yonagi.verse.common.async.api.DomainEvent.class);
+        verify(publisher).publish(cap.capture(), eq(10L));
+        TenantActivityEvent ev1 = (TenantActivityEvent) cap.getValue();
+        assertEquals("evt-down-1", ev1.getEventId());
+        assertEquals("evt-down-1", ev1.getKey());
+        assertEquals("SYSTEM", ev1.getActorType());
+        assertNull(ev1.getActorUserId());
+        assertEquals("TeamAlpha", ev1.getTargetName());
+        assertEquals(2, ev1.getDetails().size());
+        assertEquals("STANDARD", ev1.getDetails().get("oldPlan"));
+        assertEquals("FREE", ev1.getDetails().get("newPlan"));
+
+        // 3. 空白 eventId / null tenantName / null details 走兜底逻辑
+        recorder.recordSystemPlanActivity(11L, "   ", TenantActivityType.TENANT_AUTO_RENEW_ENABLED, null, null);
+        recorder.recordSystemPlanActivity(12L, null, TenantActivityType.TENANT_AUTO_RENEW_DISABLED, null, null);
+        ArgumentCaptor<com.yonagi.verse.common.async.api.DomainEvent> cap2 =
+                ArgumentCaptor.forClass(com.yonagi.verse.common.async.api.DomainEvent.class);
+        verify(publisher).publish(cap2.capture(), eq(11L));
+        TenantActivityEvent ev2 = (TenantActivityEvent) cap2.getValue();
+        assertNotNull(ev2.getEventId());
+        assertFalse(ev2.getEventId().isBlank());
+        assertEquals("11", ev2.getKey());
+        assertEquals("11", ev2.getTargetName());
+        assertTrue(ev2.getDetails().isEmpty());
+
+        // 4. 详情超出上限抛出 IllegalArgumentException
+        java.util.Map<String, Object> huge = java.util.Map.of("reason", "x".repeat(400));
+        assertThrows(IllegalArgumentException.class, () -> recorder.recordSystemPlanActivity(
+                13L, "evt-huge", TenantActivityType.TENANT_PLAN_DOWNGRADED, "T", huge));
+    }
 }

@@ -12,7 +12,12 @@ import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -22,11 +27,14 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -138,6 +146,168 @@ class TenantPlanExpirationServiceTest {
         when(tenantMapper.selectTenantForFulfillmentUpdate(105L)).thenReturn(staleHeal);
         when(tenantMapper.updatePlanGraceUntil(105L, syncedGrace)).thenReturn(0);
         assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED, service.processExpiredCandidate(staleHeal));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void coversSpringConstructorsTxTemplateSyncExpireAtEdgeSkipsAfterCommitAndCacheFailures() {
+        TenantPlanProperties props = new TenantPlanProperties();
+        props.setExpirationBufferMinutes(15);
+
+        // 1. Spring ObjectProvider 构造器（provider 为空 / 非空返回 PlatformTransactionManager）与 null 列表/时钟兜底
+        PlatformTransactionManager txMgr = mock(PlatformTransactionManager.class);
+        when(txMgr.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        ObjectProvider<PlatformTransactionManager> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(txMgr);
+
+        TenantPlanExpirationService txService = new TenantPlanExpirationService(
+                tenantMapper, props, activityPort, notificationPort, rateLimitInvalidator, redis,
+                new SimpleMeterRegistry(), List.of(guard), List.of(lifecycleListener), provider);
+        TenantPlanExpirationService nullProviderSvc = new TenantPlanExpirationService(
+                tenantMapper, props, activityPort, notificationPort, rateLimitInvalidator, redis,
+                new SimpleMeterRegistry(), null, null, (ObjectProvider<PlatformTransactionManager>) null);
+        TenantPlanExpirationService nullClockSvc = new TenantPlanExpirationService(
+                tenantMapper, props, activityPort, notificationPort, rateLimitInvalidator, redis,
+                new SimpleMeterRegistry(), null, null, null, null);
+
+        // 2. computeEffectiveExpireAt 全分支
+        LocalDateTime exp = LocalDateTime.of(2026, 3, 1, 9, 0);
+        LocalDateTime laterGrace = LocalDateTime.of(2026, 3, 4, 9, 0);
+        LocalDateTime earlierGrace = LocalDateTime.of(2026, 2, 28, 9, 0);
+        assertNull(TenantPlanExpirationService.computeEffectiveExpireAt(null, laterGrace));
+        assertEquals(laterGrace, TenantPlanExpirationService.computeEffectiveExpireAt(exp, laterGrace));
+        assertEquals(exp, TenantPlanExpirationService.computeEffectiveExpireAt(exp, earlierGrace));
+        assertEquals(exp, TenantPlanExpirationService.computeEffectiveExpireAt(exp, null));
+
+        // 3. null 候选 / null tenantId / 未知 planTier DEFER 指标兜底
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED,
+                txService.processExpiredCandidate(null));
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED,
+                txService.processExpiredCandidate(new TenantDO()));
+
+        TenantDO nullTier = paidTeam(200L, null, null, exp, null);
+        doReturn(TenantPlanDowngradeGuardPort.DowngradeDecision.defer("WAIT"))
+                .when(guard).evaluateDowngrade(eq(200L), any(), any(), any());
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.DEFERRED,
+                txService.processExpiredCandidate(nullTier));
+
+        // 4. 事务模板执行：锁行缺失 / 停用 / 已删除 / PERSONAL / FREE 全部返回 SKIPPED
+        doReturn(TenantPlanDowngradeGuardPort.DowngradeDecision.allow("OK"))
+                .when(guard).evaluateDowngrade(anyLong(), any(), any(), any());
+        when(tenantMapper.selectTenantForFulfillmentUpdate(201L)).thenReturn(null);
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED,
+                txService.processExpiredCandidate(paidTeam(201L, "STANDARD", 1L, exp, null)));
+
+        TenantDO inactive = paidTeam(202L, "STANDARD", 1L, exp, null);
+        inactive.setStatus(0);
+        when(tenantMapper.selectTenantForFulfillmentUpdate(202L)).thenReturn(inactive);
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED,
+                txService.processExpiredCandidate(inactive));
+
+        TenantDO deleted = paidTeam(203L, "STANDARD", 1L, exp, null);
+        deleted.setDelFlag(1);
+        when(tenantMapper.selectTenantForFulfillmentUpdate(203L)).thenReturn(deleted);
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED,
+                txService.processExpiredCandidate(deleted));
+
+        TenantDO personal = paidTeam(204L, "STANDARD", 1L, exp, null);
+        personal.setType("PERSONAL");
+        when(tenantMapper.selectTenantForFulfillmentUpdate(204L)).thenReturn(personal);
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED,
+                txService.processExpiredCandidate(personal));
+
+        TenantDO freeTeam = paidTeam(205L, "FREE", 1L, exp, null);
+        when(tenantMapper.selectTenantForFulfillmentUpdate(205L)).thenReturn(freeTeam);
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED,
+                txService.processExpiredCandidate(freeTeam));
+
+        // 5. SYNC_EXPIRE_AT：成功自愈 / CAS=0 返回 SKIPPED / targetTime 不晚于当前 expireAt 走常规判断
+        LocalDateTime healedExp = LocalDateTime.of(2026, 4, 1, 9, 0);
+        TenantDO expDrift = paidTeam(206L, "STANDARD", null, exp, null);
+        doReturn(TenantPlanDowngradeGuardPort.DowngradeDecision.syncExpireAt(healedExp, "EXT"))
+                .when(guard).evaluateDowngrade(eq(206L), any(), any(), any());
+        when(tenantMapper.selectTenantForFulfillmentUpdate(206L)).thenReturn(expDrift);
+        when(tenantMapper.syncPlanExpireAt(206L, 0L, healedExp)).thenReturn(1, 0);
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.HEALED,
+                service.processExpiredCandidate(expDrift));
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED,
+                service.processExpiredCandidate(expDrift));
+
+        // targetTime <= currentExpireAt 或 targetTime == null 不自愈，落入后续逻辑
+        TenantDO notLater = paidTeam(207L, "STANDARD", 1L, exp, laterGrace);
+        doReturn(TenantPlanDowngradeGuardPort.DowngradeDecision.syncExpireAt(earlierGrace, "OLD"))
+                .when(guard).evaluateDowngrade(eq(207L), any(), any(), any());
+        when(tenantMapper.selectTenantForFulfillmentUpdate(207L)).thenReturn(notLater);
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED,
+                service.processExpiredCandidate(notLater));
+
+        // 6. SYNC_GRACE_UNTIL：已有更晚 planGraceUntil 不重复写 / 已有更早 planGraceUntil 覆盖写
+        TenantDO hasLaterGrace = paidTeam(208L, "STANDARD", 1L, exp, LocalDateTime.of(2026, 3, 10, 0, 0));
+        doReturn(TenantPlanDowngradeGuardPort.DowngradeDecision.syncGraceUntil(laterGrace, "G"))
+                .when(guard).evaluateDowngrade(eq(208L), any(), any(), any());
+        when(tenantMapper.selectTenantForFulfillmentUpdate(208L)).thenReturn(hasLaterGrace);
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED,
+                service.processExpiredCandidate(hasLaterGrace));
+
+        TenantDO hasEarlierGrace = paidTeam(209L, "STANDARD", 1L, exp, earlierGrace);
+        doReturn(TenantPlanDowngradeGuardPort.DowngradeDecision.syncGraceUntil(laterGrace, "G2"))
+                .when(guard).evaluateDowngrade(eq(209L), any(), any(), any());
+        when(tenantMapper.selectTenantForFulfillmentUpdate(209L)).thenReturn(hasEarlierGrace);
+        when(tenantMapper.updatePlanGraceUntil(209L, laterGrace)).thenReturn(1);
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.HEALED,
+                service.processExpiredCandidate(hasEarlierGrace));
+
+        // 7. 降级 CAS=0 返回 SKIPPED；多守卫（返回 null / 空白原因 / 第二个守卫）；无管理员不发通知；afterCommit 缓存异常安全消化
+        TenantPlanDowngradeGuardPort nullDecGuard = mock(TenantPlanDowngradeGuardPort.class);
+        TenantPlanDowngradeGuardPort blankAllowGuard = mock(TenantPlanDowngradeGuardPort.class);
+        TenantPlanDowngradeGuardPort secondAllowGuard = mock(TenantPlanDowngradeGuardPort.class);
+        when(nullDecGuard.evaluateDowngrade(anyLong(), any(), any(), any())).thenReturn(null);
+        when(blankAllowGuard.evaluateDowngrade(anyLong(), any(), any(), any()))
+                .thenReturn(TenantPlanDowngradeGuardPort.DowngradeDecision.allow("  "));
+        when(secondAllowGuard.evaluateDowngrade(anyLong(), any(), any(), any()))
+                .thenReturn(TenantPlanDowngradeGuardPort.DowngradeDecision.allow("G2"));
+
+        TenantPlanExpirationService multiGuardSvc = new TenantPlanExpirationService(
+                tenantMapper, props, activityPort, notificationPort, rateLimitInvalidator, redis,
+                new SimpleMeterRegistry(), List.of(nullDecGuard, blankAllowGuard, secondAllowGuard),
+                List.of(lifecycleListener), FIXED_CLOCK);
+
+        TenantDO casZero = paidTeam(210L, "PREMIUM", 2L, exp, null);
+        when(tenantMapper.selectTenantForFulfillmentUpdate(210L)).thenReturn(casZero);
+        when(tenantMapper.downgradeExpiredTenant(eq(210L), eq(2L), eq(3L), any(), any())).thenReturn(0);
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.SKIPPED,
+                multiGuardSvc.processExpiredCandidate(casZero));
+
+        // 活跃事务下注册 afterCommit 回调 + adminIds 为空 + Redis/RateLimit 失效异常均被消化
+        TenantDO okNoAdmins = paidTeam(211L, "PREMIUM", 2L, exp, null);
+        when(tenantMapper.selectTenantForFulfillmentUpdate(211L)).thenReturn(okNoAdmins);
+        when(tenantMapper.downgradeExpiredTenant(eq(211L), eq(2L), eq(3L), any(), any())).thenReturn(1);
+        when(tenantMapper.selectActiveAdminUserIds(211L)).thenReturn(List.of());
+        doThrow(new RuntimeException("redis err")).when(redis).delete(anyString());
+        doThrow(new RuntimeException("rl err")).when(rateLimitInvalidator).invalidateTenantRpm(211L);
+
+        TransactionSynchronizationManager.initSynchronization();
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            assertEquals(TenantPlanExpirationService.ExpirationOutcome.DOWNGRADED,
+                    nullProviderSvc.processExpiredCandidate(okNoAdmins));
+            for (TransactionSynchronization sync : TransactionSynchronizationManager.getSynchronizations()) {
+                sync.afterCommit();
+            }
+            verify(rateLimitInvalidator).invalidateTenantRpm(211L);
+            verify(notificationPort, never()).publishNotification(
+                    eq(211L), anyString(), anyString(), anyString(), anyString(), any(), anyList());
+        } finally {
+            TransactionSynchronizationManager.clear();
+        }
+
+        // 无管理员为 null 列表分支（nullClockSvc）
+        when(tenantMapper.selectActiveAdminUserIds(212L)).thenReturn(null);
+        TenantDO nullAdmins = paidTeam(212L, "STANDARD", 1L, LocalDateTime.of(2020, 1, 1, 0, 0), null);
+        when(tenantMapper.selectTenantForFulfillmentUpdate(212L)).thenReturn(nullAdmins);
+        when(tenantMapper.downgradeExpiredTenant(eq(212L), eq(1L), eq(2L), any(), any())).thenReturn(1);
+        assertEquals(TenantPlanExpirationService.ExpirationOutcome.DOWNGRADED,
+                nullClockSvc.processExpiredCandidate(nullAdmins));
     }
 
     private static TenantDO paidTeam(Long id, String tier, Long version,

@@ -142,6 +142,64 @@ class BillingSubscriptionSchedulePolicyTest {
         assertTrue(BillingSubscriptionSchedulePolicy.isWithinAutoRenewEarlyWindow(null, now, 7));
 
         assertEquals("2月1日", BillingSubscriptionSchedulePolicy.formatChineseMonthDay(now));
+        assertEquals("", BillingSubscriptionSchedulePolicy.formatChineseMonthDay(null));
         assertNull(BillingSubscriptionSchedulePolicy.computeInitialNoticeSchedule(now, now).stage());
+        assertNull(BillingSubscriptionSchedulePolicy.computeInitialNoticeSchedule(null, now).stage());
+        assertNull(BillingSubscriptionSchedulePolicy.computeNextNoticeAfterT7(null, now).stage());
+        assertNull(BillingSubscriptionSchedulePolicy.computeNextNoticeAfterT7(now, now).stage());
+
+        // 跳过 T-7 仅剩 T-3 窗口以及都已过窗口
+        BillingSubscriptionSchedulePolicy.NoticeSchedule onlyT3 =
+                BillingSubscriptionSchedulePolicy.computeInitialNoticeSchedule(
+                        LocalDateTime.of(2026, 3, 10, 9, 0), LocalDateTime.of(2026, 3, 5, 10, 0));
+        assertEquals("T3", onlyT3.stage());
+        assertNull(BillingSubscriptionSchedulePolicy.computeInitialNoticeSchedule(
+                LocalDateTime.of(2026, 3, 10, 9, 0), LocalDateTime.of(2026, 3, 8, 10, 0)).stage());
+
+        // 白天窗与顺延边界
+        assertTrue(BillingSubscriptionSchedulePolicy.isWithinAlipayDaytimeWindow(LocalDateTime.of(2026, 2, 1, 8, 0)));
+        assertFalse(BillingSubscriptionSchedulePolicy.isWithinAlipayDaytimeWindow(LocalDateTime.of(2026, 2, 1, 7, 59)));
+        assertFalse(BillingSubscriptionSchedulePolicy.isWithinAlipayDaytimeWindow(
+                LocalDateTime.of(2026, 2, 1, 21, 31)));
+        assertTrue(BillingSubscriptionSchedulePolicy.isWithinT3DaytimeWindow(LocalDateTime.of(2026, 2, 1, 10, 0)));
+        assertEquals(LocalDateTime.of(2026, 2, 1, 10, 0),
+                BillingSubscriptionSchedulePolicy.deferT3ToDaytime(LocalDateTime.of(2026, 2, 1, 10, 0)));
+        assertEquals(LocalDateTime.of(2026, 2, 2, 9, 0),
+                BillingSubscriptionSchedulePolicy.computeNextRetryAt(
+                        PaymentProviderType.ALIPAY, LocalDateTime.of(2026, 2, 1, 15, 0), 12));
+        assertEquals(LocalDateTime.of(2026, 2, 15, 10, 0),
+                BillingSubscriptionSchedulePolicy.resolveAlipayAuthoritativeExpireAt(
+                        LocalDateTime.of(2026, 2, 15, 10, 0), null));
+        assertEquals(LocalDateTime.of(2026, 2, 15, 9, 0),
+                BillingSubscriptionSchedulePolicy.resolveAlipayAuthoritativeExpireAt(
+                        null, LocalDateTime.of(2026, 2, 15, 9, 0)));
+        assertEquals(LocalDateTime.of(2026, 2, 15, 12, 0),
+                BillingSubscriptionSchedulePolicy.resolveAlipayAuthoritativeExpireAt(
+                        LocalDateTime.of(2026, 2, 15, 12, 0), LocalDateTime.of(2026, 2, 15, 9, 0)));
+        assertFalse(BillingSubscriptionSchedulePolicy.isGracePeriodExhausted(1, 6, null, now));
+
+        // 领域枚举与定价兼容分支
+        assertTrue(BillingPricingPolicy.buildAutoRenewOrderSubject(
+                BillingOrderSource.AUTO_RENEW_INITIAL, BillingOrderType.RENEW,
+                TenantPlanTier.STANDARD, false).contains("续费"));
+        BillingPricingPolicy.PriceQuote compatQuote = new BillingPricingPolicy.PriceQuote(
+                TenantPlanTier.STANDARD, BillingCurrency.USD, 4200L, 39900L);
+        assertEquals(3696L, compatQuote.firstMonthAutoRenewMinor());
+        assertNull(BillingSubscriptionStatus.fromCode(null));
+        assertNull(BillingSubscriptionStatus.fromCode("UNKNOWN"));
+        assertTrue(BillingSubscriptionStatus.ACTIVE.occupiesActiveTenantSlot());
+        assertTrue(BillingSubscriptionStatus.PAST_DUE.occupiesActiveTenantSlot());
+        assertFalse(BillingSubscriptionStatus.EXPIRED.occupiesActiveTenantSlot());
+        assertFalse(BillingSubscriptionStatus.PENDING_SIGN.isTerminal());
+        assertTrue(BillingSubscriptionStatus.EXPIRED.isTerminal());
+        assertEquals(BillingRemoteUnbindMode.IMMEDIATE, BillingRemoteUnbindMode.fromCodeOrImmediate(null));
+        assertEquals(BillingRemoteUnbindMode.IMMEDIATE, BillingRemoteUnbindMode.fromCodeOrImmediate("BAD"));
+        assertEquals(BillingRemoteUnbindMode.AT_PERIOD_END,
+                BillingRemoteUnbindMode.fromCodeOrImmediate("at_period_end"));
+        assertNull(BillingSubscriptionCancelSource.fromCode(null));
+        assertNull(BillingSubscriptionCancelSource.fromCode("BAD"));
+        assertEquals(BillingOrderSource.MANUAL, BillingOrderSource.fromCodeOrManual(null));
+        assertNull(BillingOrderSource.fromCodeOrManual("UNKNOWN"));
+        assertEquals(BillingOrderSource.AUTO_RENEW_CYCLE, BillingOrderSource.fromCodeOrManual("auto_renew_cycle"));
     }
 }
