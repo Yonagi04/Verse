@@ -18,6 +18,15 @@ public class BillingOrderDetailRespDTO {
     /** 订单类型：UPGRADE / RENEW。 */
     private String orderType;
 
+    /** 订单来源：MANUAL / AUTO_RENEW_INITIAL / AUTO_RENEW_CYCLE。 */
+    private String orderSource;
+
+    /** 关联自动续费订阅号（普通单次订单为空）。 */
+    private String subscriptionNo;
+
+    /** 关联自动续费计费周期序号（首月=1，次月自动续费=2+，普通单次订单为空）。 */
+    private Integer cycleSeq;
+
     /** 下单时租户原套餐等级。 */
     private String fromPlanTier;
 
@@ -38,6 +47,15 @@ public class BillingOrderDetailRespDTO {
 
     /** 应付展示金额文本（如 299.00）。 */
     private String displayAmount;
+
+    /** 折前原价（最小货币单位整数，无优惠或历史订单等于应付金额）。 */
+    private Long originalAmountMinor;
+
+    /** 折前原价展示文本（如 299.00）。 */
+    private String originalDisplayAmount;
+
+    /** 命中的优惠码（如 AUTO_RENEW_FIRST_MONTH_88，无优惠为空）。 */
+    private String discountCode;
 
     /** 实付金额（最小货币单位整数，未支付时为空）。 */
     private Long paidAmountMinor;

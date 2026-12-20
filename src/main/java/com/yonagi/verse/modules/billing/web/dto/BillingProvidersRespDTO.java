@@ -32,6 +32,10 @@ public class BillingProvidersRespDTO {
         private String currencySymbol;
         /** 前端收银交互方式：REDIRECT_URL / QR_CODE。 */
         private String checkoutType;
+        /** 该渠道当前是否开放月付自动续费签约。 */
+        private Boolean autoRenewSupported;
+        /** 该渠道自动续费签约模式：CHECKOUT_SUBSCRIPTION / SIGN_THEN_PAY（不支持时为空）。 */
+        private String autoRenewSignMode;
     }
 
     /** 单个币种的各付费档位标价 DTO。 */
@@ -58,5 +62,9 @@ public class BillingProvidersRespDTO {
         private String monthlyDisplayAmount;
         /** 按年展示金额文本（如 2868.00）。 */
         private String yearlyDisplayAmount;
+        /** 开启月付自动续费时的首月 88 折金额（最小货币单位整数）。 */
+        private Long firstMonthAutoRenewAmountMinor;
+        /** 开启月付自动续费时的首月 88 折展示金额文本（如 263.12）。 */
+        private String firstMonthAutoRenewDisplayAmount;
     }
 }

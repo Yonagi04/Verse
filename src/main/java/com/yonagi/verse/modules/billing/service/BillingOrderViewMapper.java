@@ -32,6 +32,9 @@ public final class BillingOrderViewMapper {
         dto.setOrderNo(order.getOrderNo());
         dto.setTenantId(String.valueOf(order.getTenantId()));
         dto.setOrderType(order.getOrderType());
+        dto.setOrderSource(order.getOrderSource() == null ? "MANUAL" : order.getOrderSource());
+        dto.setSubscriptionNo(order.getSubscriptionNo());
+        dto.setCycleSeq(order.getCycleSeq());
         dto.setFromPlanTier(order.getFromPlanTier());
         dto.setTargetPlanTier(order.getTargetPlanTier());
         dto.setBillingCycle(order.getBillingCycle());
@@ -40,6 +43,12 @@ public final class BillingOrderViewMapper {
         dto.setAmountMinor(order.getAmountMinor());
         dto.setDisplayAmount(order.getAmountMinor() == null || order.getAmountMinor() <= 0L
                 ? "0.00" : BillingMoneyConverter.minorToMajorString(order.getAmountMinor()));
+        Long effectiveOriginal = order.getOriginalAmountMinor() != null
+                ? order.getOriginalAmountMinor() : order.getAmountMinor();
+        dto.setOriginalAmountMinor(effectiveOriginal);
+        dto.setOriginalDisplayAmount(effectiveOriginal == null || effectiveOriginal <= 0L
+                ? "0.00" : BillingMoneyConverter.minorToMajorString(effectiveOriginal));
+        dto.setDiscountCode(order.getDiscountCode());
         dto.setPaidAmountMinor(order.getPaidAmountMinor());
         dto.setStatus(order.getStatus());
         dto.setCheckoutType(order.getCheckoutType());

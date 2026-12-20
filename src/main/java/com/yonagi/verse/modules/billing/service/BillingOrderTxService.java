@@ -7,11 +7,16 @@ import com.yonagi.verse.modules.billing.domain.BillingCurrency;
 import com.yonagi.verse.modules.billing.domain.BillingCycle;
 import com.yonagi.verse.modules.billing.domain.BillingErrorCodeEnum;
 import com.yonagi.verse.modules.billing.domain.BillingOrderNoGenerator;
+import com.yonagi.verse.modules.billing.domain.BillingOrderSource;
 import com.yonagi.verse.modules.billing.domain.BillingOrderStatus;
 import com.yonagi.verse.modules.billing.domain.BillingOrderType;
 import com.yonagi.verse.modules.billing.domain.BillingPricingPolicy;
 import com.yonagi.verse.modules.billing.domain.BillingRefundNoGenerator;
 import com.yonagi.verse.modules.billing.domain.BillingRefundStatus;
+import com.yonagi.verse.modules.billing.domain.BillingSubscriptionCancelSource;
+import com.yonagi.verse.modules.billing.domain.BillingSubscriptionNoGenerator;
+import com.yonagi.verse.modules.billing.domain.BillingSubscriptionSchedulePolicy;
+import com.yonagi.verse.modules.billing.domain.BillingSubscriptionStatus;
 import com.yonagi.verse.modules.billing.domain.CheckoutType;
 import com.yonagi.verse.modules.billing.domain.PaymentProviderType;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayOrderQueryResult;
@@ -21,16 +26,21 @@ import com.yonagi.verse.modules.billing.domain.gateway.GatewayWebhookEvent;
 import com.yonagi.verse.modules.billing.infra.config.BillingProperties;
 import com.yonagi.verse.modules.billing.infra.entity.BillingOrderDO;
 import com.yonagi.verse.modules.billing.infra.entity.BillingRefundDO;
+import com.yonagi.verse.modules.billing.infra.entity.BillingSubscriptionDO;
 import com.yonagi.verse.modules.billing.infra.entity.BillingWebhookEventDO;
 import com.yonagi.verse.modules.billing.infra.mapper.BillingOrderMapper;
+import com.yonagi.verse.modules.billing.infra.mapper.BillingPromoUsageMapper;
 import com.yonagi.verse.modules.billing.infra.mapper.BillingRefundMapper;
+import com.yonagi.verse.modules.billing.infra.mapper.BillingSubscriptionMapper;
 import com.yonagi.verse.modules.billing.infra.mapper.BillingWebhookEventMapper;
+import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantPlanFulfillmentPort;
 import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import io.micrometer.core.instrument.MeterRegistry;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -46,7 +56,6 @@ import java.util.Objects;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class BillingOrderTxService {
 
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
@@ -66,11 +75,47 @@ public class BillingOrderTxService {
     private final BillingRefundMapper refundMapper;
     private final BillingProperties properties;
     private final MeterRegistry meterRegistry;
+    private final BillingSubscriptionMapper subscriptionMapper;
+    private final BillingPromoUsageMapper promoUsageMapper;
+    private final TenantPlanFulfillmentPort tenantFulfillmentPort;
+    private final UserDirectoryPort userDirectory;
     private final Clock clock = Clock.system(SHANGHAI);
 
-    /**
-     * TX-A：校验团队管理员权限、先判客户端幂等、再校版本与资格、落库 INIT 并依赖 {@code uk_active_tenant} 强互斥。
-     */
+    @Autowired
+    public BillingOrderTxService(TenantAccessPort tenantAccess,
+                                 BillingOrderMapper orderMapper,
+                                 BillingWebhookEventMapper webhookEventMapper,
+                                 BillingRefundMapper refundMapper,
+                                 BillingProperties properties,
+                                 MeterRegistry meterRegistry,
+                                 BillingSubscriptionMapper subscriptionMapper,
+                                 BillingPromoUsageMapper promoUsageMapper,
+                                 TenantPlanFulfillmentPort tenantFulfillmentPort,
+                                 UserDirectoryPort userDirectory) {
+        this.tenantAccess = tenantAccess;
+        this.orderMapper = orderMapper;
+        this.webhookEventMapper = webhookEventMapper;
+        this.refundMapper = refundMapper;
+        this.properties = properties;
+        this.meterRegistry = meterRegistry;
+        this.subscriptionMapper = subscriptionMapper;
+        this.promoUsageMapper = promoUsageMapper;
+        this.tenantFulfillmentPort = tenantFulfillmentPort;
+        this.userDirectory = userDirectory;
+    }
+
+    /** 兼容既有 6 参单测构造器。 */
+    public BillingOrderTxService(TenantAccessPort tenantAccess,
+                                 BillingOrderMapper orderMapper,
+                                 BillingWebhookEventMapper webhookEventMapper,
+                                 BillingRefundMapper refundMapper,
+                                 BillingProperties properties,
+                                 MeterRegistry meterRegistry) {
+        this(tenantAccess, orderMapper, webhookEventMapper, refundMapper, properties, meterRegistry,
+                null, null, null, null);
+    }
+
+    /** 兼容既有单次支付 9 参入口（默认 {@code autoRenew = false}）。 */
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public CreateInitResult createInitOrderTx(UserContext actor,
                                               Long tenantId,
@@ -81,21 +126,56 @@ public class BillingOrderTxService {
                                               BillingCurrency currency,
                                               Long expectedPlanVersion,
                                               String clientRequestId) {
+        return createInitOrderTx(actor, tenantId, orderType, targetPlan, billingCycle, provider,
+                currency, expectedPlanVersion, clientRequestId, false);
+    }
+
+    /**
+     * TX-A：校验团队管理员权限、先判客户端幂等、再校版本/订阅互斥/7天续费窗/88折资格、落库 INIT（及可选 PENDING_SIGN 订阅）。
+     * 严格维持全局锁序：{@code t_tenant (FOR SHARE) -> t_user (FOR SHARE) -> insert t_billing_order & t_billing_subscription}。
+     */
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+    public CreateInitResult createInitOrderTx(UserContext actor,
+                                              Long tenantId,
+                                              BillingOrderType orderType,
+                                              TenantPlanTier targetPlan,
+                                              BillingCycle billingCycle,
+                                              PaymentProviderType provider,
+                                              BillingCurrency currency,
+                                              Long expectedPlanVersion,
+                                              String clientRequestId,
+                                              boolean autoRenew) {
         TenantAccessPort.TenantSnapshot tenant = tenantAccess.requireContext(actor, tenantId);
         tenantAccess.requireAdmin(actor.getUserId(), tenantId);
         if (TENANT_TYPE_PERSONAL.equals(tenant.type())) {
             throw new ClientException(TenantPlanErrorCodeEnum.PLAN_PERSONAL_UPGRADE_FORBIDDEN);
         }
 
+        if (autoRenew && billingCycle != BillingCycle.MONTHLY) {
+            throw new ClientException(BillingErrorCodeEnum.BILLING_AUTO_RENEW_CYCLE_UNSUPPORTED);
+        }
+
         LocalDateTime now = LocalDateTime.now(clock);
+        BillingOrderSource expectedSource = autoRenew
+                ? BillingOrderSource.AUTO_RENEW_INITIAL : BillingOrderSource.MANUAL;
+
         // 1. 先按 uk_tenant_client_req 判客户端幂等（防止已终态重放误报版本冲突）。
         BillingOrderDO existing = orderMapper.selectByTenantAndClientRequestId(tenantId, clientRequestId);
         if (existing != null) {
             return handleExistingIdempotentOrder(
-                    existing, orderType, targetPlan, billingCycle, provider, expectedPlanVersion, now);
+                    existing, orderType, expectedSource, targetPlan, billingCycle, provider, expectedPlanVersion, now);
         }
 
-        // 2. 校验租户实时方案版本与升级/续费资格。
+        // 2. 自动续费路径按全局锁序先加 t_tenant (FOR SHARE) 再复核管理员权限并加 t_user (FOR SHARE)，阻止并发降权/注销/关租户竞态。
+        if (autoRenew) {
+            tenant = tenantAccess.lockActiveTenantForShare(tenantId);
+            tenantAccess.requireAdmin(actor.getUserId(), tenantId);
+            if (userDirectory != null && userDirectory.lockActiveUserForShare(actor.getUserId()).isEmpty()) {
+                throw new ClientException(BillingErrorCodeEnum.BILLING_INVALID_REQUEST);
+            }
+        }
+
+        // 3. 校验租户实时方案版本与升级/续费资格。
         long currentVersion = tenant.planVersion() == null ? 0L : tenant.planVersion();
         if (!Objects.equals(currentVersion, expectedPlanVersion)) {
             throw new ClientException(TenantPlanErrorCodeEnum.PLAN_VERSION_CONFLICT);
@@ -109,18 +189,63 @@ public class BillingOrderTxService {
             throw new ClientException(BillingErrorCodeEnum.BILLING_RENEW_PLAN_MISMATCH);
         }
 
-        long amountMinor = BillingPricingPolicy.resolveAmountMinor(targetPlan, billingCycle, currency);
+        // 4. 校验自动续费订阅互斥与续费 7 天提前窗。
+        BillingSubscriptionDO activeSub = subscriptionMapper == null
+                ? null : subscriptionMapper.selectActiveByTenant(tenantId);
+        if (autoRenew) {
+            if (activeSub != null && targetPlan.name().equals(activeSub.getPlanTier())) {
+                throw new ClientException(BillingErrorCodeEnum.BILLING_SUBSCRIPTION_ALREADY_ACTIVE);
+            }
+            if (orderType == BillingOrderType.RENEW && tenantFulfillmentPort != null) {
+                LocalDateTime currentExpireAt = tenantFulfillmentPort.findPlanExpireAt(tenantId);
+                int earlyWindowDays = properties.getAutoRenew().getRenewEarlyWindowDays();
+                if (!BillingSubscriptionSchedulePolicy.isWithinAutoRenewEarlyWindow(
+                        currentExpireAt, now, earlyWindowDays)) {
+                    throw new ClientException(BillingErrorCodeEnum.BILLING_AUTO_RENEW_RENEW_TOO_EARLY);
+                }
+            }
+        } else if (orderType == BillingOrderType.RENEW
+                && activeSub != null
+                && BillingSubscriptionStatus.ACTIVE.name().equals(activeSub.getStatus())) {
+            // ACTIVE 自动续费生效期间，禁止发起任何单次手工续费（无论按月还是按年）；PAST_DUE 允许手工续费替代。
+            throw new ClientException(BillingErrorCodeEnum.BILLING_MANUAL_RENEW_BLOCKED_BY_AUTO_RENEW);
+        }
+
+        // 5. 计算应付金额与首月 88 折资格（每团队租户每套餐档位限 1 次，以 t_billing_promo_usage 核销为准）。
+        long originalAmountMinor = BillingPricingPolicy.resolveAmountMinor(targetPlan, billingCycle, currency);
+        long amountMinor = originalAmountMinor;
+        String discountCode = null;
+        boolean firstMonthDiscounted = false;
+        if (autoRenew) {
+            boolean eligible = promoUsageMapper == null
+                    || promoUsageMapper.countByTenantTierPromo(
+                    tenantId, targetPlan.name(), BillingPricingPolicy.PROMO_AUTO_RENEW_FIRST_MONTH_88) == 0;
+            if (eligible) {
+                amountMinor = BillingPricingPolicy.resolveFirstMonthAutoRenewMinor(targetPlan, currency);
+                discountCode = BillingPricingPolicy.PROMO_AUTO_RENEW_FIRST_MONTH_88;
+                firstMonthDiscounted = true;
+            }
+        }
+
+        String reusableCustomerId = autoRenew && subscriptionMapper != null
+                ? subscriptionMapper.selectLatestCustomerIdByTenantAndSubscriber(
+                tenantId, actor.getUserId(), provider.name())
+                : null;
         LocalDateTime expiresAt = now.plusMinutes(Math.max(1, properties.getOrderExpireMinutes()));
         LocalDateTime initNextRetryAt = now.plusSeconds(
                 Math.max(30L, properties.getCompensation().getInitUnknownGraceSeconds()));
 
         for (int attempt = 0; attempt < MAX_ORDER_NO_RETRIES; attempt++) {
+            String subscriptionNo = autoRenew ? BillingSubscriptionNoGenerator.nextSubscriptionNo(clock) : null;
             BillingOrderDO order = new BillingOrderDO();
             order.setOrderNo(BillingOrderNoGenerator.nextOrderNo(clock));
             order.setTenantId(tenantId);
             order.setOperatorId(actor.getUserId());
             order.setClientRequestId(clientRequestId);
             order.setOrderType(orderType.name());
+            order.setOrderSource(expectedSource.name());
+            order.setSubscriptionNo(subscriptionNo);
+            order.setCycleSeq(autoRenew ? 1 : null);
             order.setFromPlanTier(currentPlan.name());
             order.setTargetPlanTier(targetPlan.name());
             order.setBillingCycle(billingCycle.name());
@@ -128,6 +253,8 @@ public class BillingOrderTxService {
             order.setProvider(provider.name());
             order.setCurrency(currency.name());
             order.setAmountMinor(amountMinor);
+            order.setOriginalAmountMinor(originalAmountMinor);
+            order.setDiscountCode(discountCode);
             order.setStatus(BillingOrderStatus.INIT.name());
             order.setExpiresAt(expiresAt);
             order.setRetryCount(0);
@@ -137,15 +264,18 @@ public class BillingOrderTxService {
             order.setUpdateTime(now);
             try {
                 orderMapper.insert(order);
-                return new CreateInitResult(order, true);
             } catch (DuplicateKeyException ex) {
                 BillingOrderDO sameClient = orderMapper.selectByTenantAndClientRequestId(tenantId, clientRequestId);
                 if (sameClient != null) {
                     return handleExistingIdempotentOrder(
-                            sameClient, orderType, targetPlan, billingCycle, provider, expectedPlanVersion, now);
+                            sameClient, orderType, expectedSource, targetPlan, billingCycle,
+                            provider, expectedPlanVersion, now);
                 }
                 BillingOrderDO active = orderMapper.selectActiveByTenant(tenantId);
                 if (active != null) {
+                    if (BillingOrderSource.AUTO_RENEW_CYCLE.name().equals(active.getOrderSource())) {
+                        throw new ClientException(BillingErrorCodeEnum.BILLING_AUTO_RENEW_IN_PROGRESS);
+                    }
                     throw new ClientException(BillingErrorCodeEnum.BILLING_PENDING_ORDER_EXISTS);
                 }
                 // 极小概率 order_no 碰撞，重试生成单号。
@@ -153,9 +283,56 @@ public class BillingOrderTxService {
                     throw new ServerException("创建支付订单号冲突，请稍后重试", ex,
                             BillingErrorCodeEnum.BILLING_GATEWAY_ERROR);
                 }
+                continue;
             }
+            // insertPendingSubscription 位于 orderMapper.insert 的 catch 之外：若发生任何唯一键异常直接抛出回滚整事务，杜绝孤儿 INIT 单。
+            BillingSubscriptionDO createdSub = null;
+            if (autoRenew && subscriptionMapper != null) {
+                try {
+                    createdSub = insertPendingSubscription(
+                            subscriptionNo, order, provider, originalAmountMinor, firstMonthDiscounted,
+                            reusableCustomerId, now);
+                } catch (DuplicateKeyException ex) {
+                    throw new ServerException("创建自动续费订阅记录冲突，请重试", ex,
+                            BillingErrorCodeEnum.BILLING_GATEWAY_ERROR);
+                }
+            }
+            return new CreateInitResult(order, true, createdSub, reusableCustomerId);
         }
         throw new ServerException(BillingErrorCodeEnum.BILLING_GATEWAY_ERROR);
+    }
+
+    private BillingSubscriptionDO insertPendingSubscription(String subscriptionNo,
+                                                            BillingOrderDO initialOrder,
+                                                            PaymentProviderType provider,
+                                                            long recurringAmountMinor,
+                                                            boolean firstMonthDiscounted,
+                                                            String reusableCustomerId,
+                                                            LocalDateTime now) {
+        BillingSubscriptionDO sub = new BillingSubscriptionDO();
+        sub.setSubscriptionNo(subscriptionNo);
+        sub.setTenantId(initialOrder.getTenantId());
+        sub.setSubscriberUserId(initialOrder.getOperatorId());
+        sub.setProvider(provider.name());
+        sub.setCurrency(initialOrder.getCurrency());
+        sub.setPlanTier(initialOrder.getTargetPlanTier());
+        sub.setBillingCycle(BillingCycle.MONTHLY.name());
+        sub.setRecurringAmountMinor(recurringAmountMinor);
+        sub.setFirstMonthDiscounted(firstMonthDiscounted ? 1 : 0);
+        sub.setStatus(BillingSubscriptionStatus.PENDING_SIGN.name());
+        sub.setProviderCustomerId(reusableCustomerId);
+        sub.setBillingAnchorDay(BillingSubscriptionSchedulePolicy.resolveAnchorDay(provider, now.toLocalDate()));
+        sub.setCycleSeq(1);
+        sub.setRenewalAttemptCount(0);
+        sub.setNextRetryAt(now.plusMinutes(2));
+        sub.setPendingRemoteUnbind(0);
+        sub.setRemoteUnbindRetryCount(0);
+        sub.setInitialOrderNo(initialOrder.getOrderNo());
+        sub.setVersion(0L);
+        sub.setCreateTime(now);
+        sub.setUpdateTime(now);
+        subscriptionMapper.insert(sub);
+        return sub;
     }
 
     /** TX-B（成功）：将 INIT 推进为 PENDING 并写入收银台会话载荷。 */
@@ -182,9 +359,19 @@ public class BillingOrderTxService {
         return orderMapper.selectByOrderNo(orderNo);
     }
 
+    /** 将非订单类订阅回调事件标记为 PROCESSED。 */
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+    public void markWebhookEventProcessedTx(Long eventId, String orderNo, String note) {
+        if (eventId == null) {
+            return;
+        }
+        webhookEventMapper.updateProcessStatus(eventId, EVENT_PROCESSED, orderNo, truncate(note, 64),
+                LocalDateTime.now(clock));
+    }
+
     /**
      * TX1（Webhook 路径）：同事务落库回调事件并核验金额/币种/流水号推进订单入账；
-     * 若遇 {@code uk_provider_event} 重复投递，仅在事件已终态且订单已终态时短路，保证 TX2 失败后可继续重试。
+     * 若为订阅协议事件（签约、周期续费成功/失败、渠道更新/解约），返回 {@code SUBSCRIPTION_EVENT} 交编排器分流处理。
      */
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public WebhookTxResult recordWebhookAndApplyTx(PaymentProviderType provider,
@@ -194,6 +381,15 @@ public class BillingOrderTxService {
         String incomingTradeNo = blankToNull(event.providerTradeNo());
 
         BillingWebhookEventDO eventRow = upsertOrLoadWebhookEvent(provider, event, payloadDigest, incomingTradeNo, now);
+
+        if (isSubscriptionProtocolAction(event.action())) {
+            if (EVENT_PROCESSED.equals(eventRow.getProcessStatus())
+                    || EVENT_IGNORED.equals(eventRow.getProcessStatus())) {
+                return WebhookTxResult.duplicateDone(eventRow.getId(), null);
+            }
+            return WebhookTxResult.subscriptionEvent(eventRow.getId());
+        }
+
         BillingOrderDO order = locateOrder(provider, event.orderNo(), event.providerSessionId());
 
         // 若该回调事件此前已处理完且订单已终态或进入退款流转，直接幂等返回避免重复触发同步退款外呼。
@@ -225,30 +421,53 @@ public class BillingOrderTxService {
 
         if (event.action() == GatewayWebhookAction.CLOSED) {
             BillingOrderStatus status = BillingOrderStatus.fromCode(order.getStatus());
+            boolean closedTransitioned = false;
             if (status == BillingOrderStatus.PENDING || status == BillingOrderStatus.INIT) {
-                orderMapper.casMarkClosed(
+                int updated = orderMapper.casMarkClosed(
                         order.getOrderNo(), status.name(), order.getVersion(),
                         BillingOrderStatus.FAILED.name(), truncate(event.eventType(), 64), now, null);
+                closedTransitioned = updated == 1;
                 order = orderMapper.selectByOrderNo(order.getOrderNo());
             }
+            String unbindSubNo = closedTransitioned
+                    ? markPendingSignFailedIfInitialOrder(
+                    order, event.subscriptionData() == null ? null : event.subscriptionData().providerSubscriptionId(),
+                    BillingSubscriptionCancelSource.INITIAL_SIGN_FAILED, now)
+                    : null;
             webhookEventMapper.updateProcessStatus(eventRow.getId(), EVENT_PROCESSED, order.getOrderNo(), null, now);
-            return WebhookTxResult.completedNoFulfill(eventRow.getId(), order);
+            return WebhookTxResult.completedNoFulfill(eventRow.getId(), order, unbindSubNo, closedTransitioned);
         }
 
         // event.action() == PAID
+        String incomingProviderSubId = event.subscriptionData() == null
+                ? null : blankToNull(event.subscriptionData().providerSubscriptionId());
+        String incomingProviderCustomerId = event.subscriptionData() == null
+                ? null : blankToNull(event.subscriptionData().providerCustomerId());
+        if (event.subscriptionData() != null && blankToNull(event.subscriptionData().providerInvoiceId()) != null) {
+            orderMapper.fillProviderInvoiceIdIfAbsent(
+                    order.getOrderNo(), event.subscriptionData().providerInvoiceId().trim());
+        }
         PaymentApplyResult applied = applyPaidToOrder(
                 order, provider, incomingTradeNo, event.paidAmountMinor(), event.currency(), event.paidAt(), now, 0);
         if (applied.outcome() == PaymentApplyOutcome.READY_FOR_FULFILLMENT) {
+            // TX1 落库 PAID 同时回写渠道订阅 ID，杜绝 TX2 故障后补偿恢复时丢失 provider_subscription_id 产生僵尸订阅。
+            bindProviderAgreementOnOrderPaidInTx(applied.order(), incomingProviderSubId, incomingProviderCustomerId);
             return WebhookTxResult.readyForFulfillment(eventRow.getId(), applied.order());
+        }
+        String unbindSubNo = null;
+        if (applied.outcome() == PaymentApplyOutcome.REFUND_ENQUEUED
+                || applied.outcome() == PaymentApplyOutcome.REFUND_REQUIRED) {
+            // 迟到付款/金额异常进入退款时同步封杀关联订阅/免密协议（支付宝交易回调无 subscriptionData 时回退本地已绑协议 ID）。
+            unbindSubNo = enqueueZombieSubscriptionUnbindIfNeeded(applied.order(), incomingProviderSubId, now);
         }
         webhookEventMapper.updateProcessStatus(
                 eventRow.getId(), EVENT_PROCESSED, applied.order().getOrderNo(), applied.reason(), now);
         if (applied.outcome() == PaymentApplyOutcome.REFUND_ENQUEUED
                 || applied.outcome() == PaymentApplyOutcome.REFUND_REQUIRED) {
             return WebhookTxResult.refundAction(
-                    eventRow.getId(), applied.order(), applied.refundId(), applied.reason());
+                    eventRow.getId(), applied.order(), applied.refundId(), applied.reason(), unbindSubNo);
         }
-        return WebhookTxResult.completedNoFulfill(eventRow.getId(), applied.order());
+        return WebhookTxResult.completedNoFulfill(eventRow.getId(), applied.order(), unbindSubNo);
     }
 
     /** TX1（主动查单/Capture 路径）：核验渠道查单结果并推进订单入账。 */
@@ -264,10 +483,26 @@ public class BillingOrderTxService {
         if (order == null) {
             return new PaymentApplyResult(PaymentApplyOutcome.NOOP, null, null, "ORDER_NOT_FOUND");
         }
+        if (blankToNull(queryResult.providerInvoiceId()) != null) {
+            orderMapper.fillProviderInvoiceIdIfAbsent(orderNo, queryResult.providerInvoiceId().trim());
+        }
         LocalDateTime now = LocalDateTime.now(clock);
-        return applyPaidToOrder(
+        PaymentApplyResult applied = applyPaidToOrder(
                 order, provider, blankToNull(queryResult.providerTradeNo()),
                 queryResult.paidAmountMinor(), queryResult.currency(), queryResult.paidAt(), now, 0);
+        String querySubId = blankToNull(queryResult.providerSubscriptionId());
+        String queryCustomerId = blankToNull(queryResult.providerCustomerId());
+        if (applied.outcome() == PaymentApplyOutcome.READY_FOR_FULFILLMENT) {
+            bindProviderAgreementOnOrderPaidInTx(applied.order(), querySubId, queryCustomerId);
+            return applied;
+        }
+        if (applied.outcome() == PaymentApplyOutcome.REFUND_ENQUEUED
+                || applied.outcome() == PaymentApplyOutcome.REFUND_REQUIRED) {
+            String unbindSubNo = enqueueZombieSubscriptionUnbindIfNeeded(applied.order(), querySubId, now);
+            return new PaymentApplyResult(
+                    applied.outcome(), applied.order(), applied.refundId(), applied.reason(), unbindSubNo);
+        }
+        return applied;
     }
 
     /** TX3（成功）：将 PAID 推进至 FULFILLED 并完结关联回调事件；CAS 返 0 时回查幂等收口。 */
@@ -365,11 +600,24 @@ public class BillingOrderTxService {
                                        BillingOrderStatus targetStatus,
                                        String failureCode,
                                        LocalDateTime postCloseProbeAt) {
+        return markClosedWithResultTx(orderNo, expectedStatus, expectedVersion, targetStatus, failureCode, postCloseProbeAt)
+                .order();
+    }
+
+    /** 将 INIT/PENDING 推进至 CANCELED / EXPIRED / FAILED，并返回本次 CAS 是否实际生效，防并发支付误杀订阅。 */
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+    public MarkClosedResult markClosedWithResultTx(String orderNo,
+                                                   BillingOrderStatus expectedStatus,
+                                                   Long expectedVersion,
+                                                   BillingOrderStatus targetStatus,
+                                                   String failureCode,
+                                                   LocalDateTime postCloseProbeAt) {
         LocalDateTime now = LocalDateTime.now(clock);
-        orderMapper.casMarkClosed(
+        int updated = orderMapper.casMarkClosed(
                 orderNo, expectedStatus.name(), expectedVersion,
                 targetStatus.name(), truncate(failureCode, 64), now, postCloseProbeAt);
-        return orderMapper.selectByOrderNo(orderNo);
+        BillingOrderDO latest = orderMapper.selectByOrderNo(orderNo);
+        return new MarkClosedResult(latest, updated == 1);
     }
 
     /** 推进已关闭订单的有限阶梯迟到付款巡检时间；超过过期宽限窗或硬截止后置空退出扫描。 */
@@ -427,14 +675,128 @@ public class BillingOrderTxService {
         orderMapper.casScheduleNextRetry(orderNo, expectedStatus.name(), expectedVersion, nextRetryAt);
     }
 
+    private String markPendingSignFailedIfInitialOrder(BillingOrderDO order,
+                                                       String providerSubId,
+                                                       BillingSubscriptionCancelSource cancelSource,
+                                                       LocalDateTime now) {
+        if (subscriptionMapper == null || order == null
+                || !BillingOrderSource.AUTO_RENEW_INITIAL.name().equals(order.getOrderSource())
+                || blankToNull(order.getSubscriptionNo()) == null) {
+            return null;
+        }
+        BillingSubscriptionDO sub = subscriptionMapper.selectBySubscriptionNo(order.getSubscriptionNo());
+        if (sub == null || !BillingSubscriptionStatus.PENDING_SIGN.name().equals(sub.getStatus())) {
+            return null;
+        }
+        String resolvedSubId = blankToNull(providerSubId) != null
+                ? providerSubId.trim() : blankToNull(sub.getProviderSubscriptionId());
+        boolean hasRemote = resolvedSubId != null;
+        int updated = subscriptionMapper.casTransitionToStopped(
+                sub.getSubscriptionNo(),
+                BillingSubscriptionStatus.PENDING_SIGN.name(),
+                sub.getVersion(),
+                BillingSubscriptionStatus.SIGN_FAILED.name(),
+                resolvedSubId,
+                cancelSource.name(),
+                now,
+                hasRemote ? 1 : 0,
+                hasRemote ? "IMMEDIATE" : null,
+                hasRemote ? now : null);
+        return updated == 1 && hasRemote ? sub.getSubscriptionNo() : null;
+    }
+
+    private void bindProviderAgreementOnOrderPaidInTx(BillingOrderDO order,
+                                                      String providerSubId,
+                                                      String providerCustomerId) {
+        if (subscriptionMapper == null || order == null || blankToNull(order.getSubscriptionNo()) == null) {
+            return;
+        }
+        if (blankToNull(providerSubId) == null && blankToNull(providerCustomerId) == null) {
+            return;
+        }
+        BillingSubscriptionDO sub = subscriptionMapper.selectBySubscriptionNoForUpdate(order.getSubscriptionNo());
+        if (sub == null) {
+            sub = subscriptionMapper.selectBySubscriptionNo(order.getSubscriptionNo());
+        }
+        if (sub == null) {
+            return;
+        }
+        if (blankToNull(sub.getProviderSubscriptionId()) == null && blankToNull(providerSubId) != null
+                || blankToNull(sub.getProviderCustomerId()) == null && blankToNull(providerCustomerId) != null) {
+            subscriptionMapper.casBindProviderAgreement(
+                    sub.getSubscriptionNo(), sub.getVersion(),
+                    blankToNull(providerSubId), blankToNull(providerCustomerId));
+        }
+    }
+
+    private String enqueueZombieSubscriptionUnbindIfNeeded(BillingOrderDO order,
+                                                           String providerSubId,
+                                                           LocalDateTime now) {
+        if (subscriptionMapper == null || order == null || blankToNull(order.getSubscriptionNo()) == null) {
+            return null;
+        }
+        boolean isAutoRenew = BillingOrderSource.AUTO_RENEW_INITIAL.name().equals(order.getOrderSource())
+                || BillingOrderSource.AUTO_RENEW_CYCLE.name().equals(order.getOrderSource());
+        if (!isAutoRenew) {
+            return null;
+        }
+        BillingSubscriptionDO sub = subscriptionMapper.selectBySubscriptionNoForUpdate(order.getSubscriptionNo());
+        if (sub == null) {
+            sub = subscriptionMapper.selectBySubscriptionNo(order.getSubscriptionNo());
+        }
+        if (sub == null) {
+            return null;
+        }
+        String resolvedSubId = blankToNull(providerSubId) != null
+                ? providerSubId.trim() : blankToNull(sub.getProviderSubscriptionId());
+        if (resolvedSubId == null) {
+            return null;
+        }
+        if (BillingSubscriptionStatus.PENDING_SIGN.name().equals(sub.getStatus())) {
+            subscriptionMapper.casTransitionToStopped(
+                    sub.getSubscriptionNo(),
+                    BillingSubscriptionStatus.PENDING_SIGN.name(),
+                    sub.getVersion(),
+                    BillingSubscriptionStatus.SIGN_FAILED.name(),
+                    resolvedSubId,
+                    BillingSubscriptionCancelSource.INITIAL_SIGN_FAILED.name(),
+                    now,
+                    1,
+                    "IMMEDIATE",
+                    now);
+            return sub.getSubscriptionNo();
+        }
+        if (BillingSubscriptionStatus.ACTIVE.name().equals(sub.getStatus())
+                || BillingSubscriptionStatus.PAST_DUE.name().equals(sub.getStatus())) {
+            subscriptionMapper.casTransitionToStopped(
+                    sub.getSubscriptionNo(),
+                    sub.getStatus(),
+                    sub.getVersion(),
+                    BillingSubscriptionStatus.EXPIRED.name(),
+                    resolvedSubId,
+                    BillingSubscriptionCancelSource.INITIAL_SIGN_FAILED.name(),
+                    now,
+                    1,
+                    "IMMEDIATE",
+                    now);
+            return sub.getSubscriptionNo();
+        }
+        subscriptionMapper.casEnqueueRemoteUnbind(sub.getSubscriptionNo(), sub.getVersion(), resolvedSubId, now);
+        return sub.getSubscriptionNo();
+    }
+
     private CreateInitResult handleExistingIdempotentOrder(BillingOrderDO existing,
                                                            BillingOrderType orderType,
+                                                           BillingOrderSource expectedSource,
                                                            TenantPlanTier targetPlan,
                                                            BillingCycle billingCycle,
                                                            PaymentProviderType provider,
                                                            Long expectedPlanVersion,
                                                            LocalDateTime now) {
+        String existingSource = existing.getOrderSource() == null
+                ? BillingOrderSource.MANUAL.name() : existing.getOrderSource();
         boolean sameRequest = Objects.equals(existing.getOrderType(), orderType.name())
+                && Objects.equals(existingSource, expectedSource.name())
                 && Objects.equals(existing.getTargetPlanTier(), targetPlan.name())
                 && Objects.equals(existing.getBillingCycle(), billingCycle.name())
                 && Objects.equals(existing.getProvider(), provider.name())
@@ -515,8 +877,8 @@ public class BillingOrderTxService {
                 return new PaymentApplyResult(PaymentApplyOutcome.READY_FOR_FULFILLMENT, order, null, null);
             }
             return transitionOrderToRefund(
-                    order, status, REASON_DUPLICATE_TRADE, incomingTradeNo, paidAmountMinor, effectivePaidAt,
-                    false, now, depth);
+                    order, status, REASON_DUPLICATE_TRADE, incomingTradeNo, paidAmountMinor, paidCurrency,
+                    effectivePaidAt, false, now, depth);
         }
 
         if (status == BillingOrderStatus.REFUNDING) {
@@ -550,8 +912,8 @@ public class BillingOrderTxService {
         if (status == BillingOrderStatus.CANCELED || status == BillingOrderStatus.EXPIRED
                 || status == BillingOrderStatus.FAILED) {
             return transitionOrderToRefund(
-                    order, status, "LATE_PAID_AFTER_CLOSED", incomingTradeNo, paidAmountMinor, effectivePaidAt,
-                    true, now, depth);
+                    order, status, "LATE_PAID_AFTER_CLOSED", incomingTradeNo, paidAmountMinor, paidCurrency,
+                    effectivePaidAt, true, now, depth);
         }
 
         // 硬白名单守卫：严禁任何非 INIT/PENDING 状态跌落至 casMarkPaid 触发履约。
@@ -563,15 +925,26 @@ public class BillingOrderTxService {
         boolean currencyMatches = paidCurrency != null && order.getCurrency().equalsIgnoreCase(paidCurrency.trim());
         if (!amountMatches || !currencyMatches) {
             return transitionOrderToRefund(
-                    order, status, "AMOUNT_OR_CURRENCY_MISMATCH", incomingTradeNo, paidAmountMinor, effectivePaidAt,
-                    true, now, depth);
+                    order, status, "AMOUNT_OR_CURRENCY_MISMATCH", incomingTradeNo, paidAmountMinor, paidCurrency,
+                    effectivePaidAt, true, now, depth);
         }
 
         LocalDateTime nextRetryAt = now.plusSeconds(
                 Math.max(5L, properties.getCompensation().getPaidRetryGraceSeconds()));
-        int updated = orderMapper.casMarkPaid(
-                order.getOrderNo(), status.name(), order.getVersion(),
-                incomingTradeNo, paidAmountMinor, effectivePaidAt, nextRetryAt);
+        int updated;
+        try {
+            updated = orderMapper.casMarkPaid(
+                    order.getOrderNo(), status.name(), order.getVersion(),
+                    incomingTradeNo, paidAmountMinor, effectivePaidAt, nextRetryAt);
+        } catch (DuplicateKeyException ex) {
+            // 命中 uk_sub_cycle_settled 或 uk_provider_trade_no 唯一冲突：禁止 500 死循环，安全转退款审计。
+            log.error("billing_cas_mark_paid_duplicate_key orderNo={} provider={} tradeNo={} subNo={} cycleSeq={}",
+                    order.getOrderNo(), provider.name(), incomingTradeNo, order.getSubscriptionNo(),
+                    order.getCycleSeq(), ex);
+            return transitionOrderToRefund(
+                    order, status, "DUPLICATE_CYCLE_OR_TRADE", incomingTradeNo, paidAmountMinor, paidCurrency,
+                    effectivePaidAt, true, now, depth);
+        }
         BillingOrderDO latest = orderMapper.selectByOrderNo(order.getOrderNo());
         if (updated == 1 && latest != null) {
             log.info("billing_order_paid orderNo={} tenantId={} provider={} providerTradeNo={} paidAmountMinor={}",
@@ -590,6 +963,7 @@ public class BillingOrderTxService {
                                                        String failureCode,
                                                        String incomingTradeNo,
                                                        Long paidAmountMinor,
+                                                       String paidCurrency,
                                                        LocalDateTime paidAt,
                                                        boolean autoRefundEligible,
                                                        LocalDateTime now,
@@ -608,11 +982,10 @@ public class BillingOrderTxService {
                 targetStatus, recordedCode, incomingTradeNo, paidAmountMinor, paidAt);
         BillingOrderDO latest = orderMapper.selectByOrderNo(order.getOrderNo());
         if (updated != 1) {
-            // 并发版本号冲突（如关闭后延迟巡检刚推进 next_retry_at），重读最新订单有限次重入，绝不漏退或插脏退款单。
             if (latest != null && depth < MAX_REFUND_CAS_RETRIES) {
                 return applyPaidToOrder(
                         latest, PaymentProviderType.fromCode(order.getProvider()),
-                        incomingTradeNo, paidAmountMinor, order.getCurrency(), paidAt, now, depth + 1);
+                        incomingTradeNo, paidAmountMinor, paidCurrency, paidAt, now, depth + 1);
             }
             throw new ServerException(BillingErrorCodeEnum.BILLING_SYNC_FAILED);
         }
@@ -635,9 +1008,6 @@ public class BillingOrderTxService {
         return new PaymentApplyResult(outcome, latest == null ? order : latest, refundId, recordedCode);
     }
 
-    /**
-     * 已履约或已退款订单收到异流水号双付：绝不覆盖原单状态与原首付流水号，按新流水号落 MANUAL_REQUIRED 人工审计单。
-     */
     private PaymentApplyResult handleDuplicateTradeOnSettledOrder(BillingOrderDO order,
                                                                   BillingOrderStatus currentStatus,
                                                                   String incomingTradeNo,
@@ -650,12 +1020,7 @@ public class BillingOrderTxService {
                     order, incomingTradeNo, paidAmountMinor, REASON_DUPLICATE_TRADE, false, now);
             refundId = manualRefund == null ? null : manualRefund.getId();
         }
-        if (currentStatus == BillingOrderStatus.FULFILLED) {
-            // 仅告警并记录人工退款单，保持已履约原单 status 与 provider_trade_no 完整不可篡改。
-            recordRefundRequiredMetric(order.getProvider(), REASON_DUPLICATE_TRADE);
-        } else {
-            recordRefundRequiredMetric(order.getProvider(), REASON_DUPLICATE_TRADE);
-        }
+        recordRefundRequiredMetric(order.getProvider(), REASON_DUPLICATE_TRADE);
         log.error("billing_order_duplicate_trade_manual_required orderNo={} tenantId={} provider={} "
                         + "status={} existingTradeNo={} incomingTradeNo={} paidAmountMinor={} paidAt={} refundId={}",
                 order.getOrderNo(), order.getTenantId(), order.getProvider(), currentStatus.name(),
@@ -725,6 +1090,14 @@ public class BillingOrderTxService {
                 "reason", reason == null ? "UNKNOWN" : reason).increment();
     }
 
+    private static boolean isSubscriptionProtocolAction(GatewayWebhookAction action) {
+        return action == GatewayWebhookAction.SUBSCRIPTION_SIGNED
+                || action == GatewayWebhookAction.SUBSCRIPTION_RENEWAL_PAID
+                || action == GatewayWebhookAction.SUBSCRIPTION_RENEWAL_FAILED
+                || action == GatewayWebhookAction.SUBSCRIPTION_UPDATED
+                || action == GatewayWebhookAction.SUBSCRIPTION_DELETED;
+    }
+
     private static boolean sameTradeNo(String existingTradeNo, String incomingTradeNo) {
         if (existingTradeNo == null || incomingTradeNo == null) {
             return true;
@@ -751,8 +1124,16 @@ public class BillingOrderTxService {
         return value.length() <= maxLen ? value : value.substring(0, maxLen);
     }
 
-    /** 创单预占结果。 */
-    public record CreateInitResult(BillingOrderDO order, boolean newlyCreated) {
+    /** 创单预占结果（自动续费单附带新建的 PENDING_SIGN 订阅及可复用的渠道客户 ID）。 */
+    public record CreateInitResult(BillingOrderDO order,
+                                   boolean newlyCreated,
+                                   BillingSubscriptionDO subscription,
+                                   String reusableCustomerId) {
+
+        /** 兼容单次支付 2 参构造。 */
+        public CreateInitResult(BillingOrderDO order, boolean newlyCreated) {
+            this(order, newlyCreated, null, null);
+        }
     }
 
     /** 支付入账结果枚举。 */
@@ -773,7 +1154,17 @@ public class BillingOrderTxService {
     public record PaymentApplyResult(PaymentApplyOutcome outcome,
                                      BillingOrderDO order,
                                      Long refundId,
-                                     String reason) {
+                                     String reason,
+                                     String unbindSubscriptionNo) {
+
+        /** 兼容 4 参构造。 */
+        public PaymentApplyResult(PaymentApplyOutcome outcome, BillingOrderDO order, Long refundId, String reason) {
+            this(outcome, order, refundId, reason, null);
+        }
+    }
+
+    /** 关单 CAS 事务结果（携带本次是否实际完成状态跃迁）。 */
+    public record MarkClosedResult(BillingOrderDO order, boolean transitioned) {
     }
 
     /** TX3 永久履约冲突结果。 */
@@ -793,7 +1184,9 @@ public class BillingOrderTxService {
         /** 已在 TX1 内完结（如关闭单或已履约同号重复）。 */
         COMPLETED_NO_FULFILL,
         /** 异常冲突已标记退款（若带 refundId 且开启自动退则在事务外非阻塞执行），返回成功应答止损重试。 */
-        REFUND_REQUIRED
+        REFUND_REQUIRED,
+        /** 订阅协议专用回调（签约、周期扣款成功/失败、订阅变更/解约），交由订阅编排服务处理。 */
+        SUBSCRIPTION_EVENT
     }
 
     /** Webhook 事务结果。 */
@@ -801,30 +1194,64 @@ public class BillingOrderTxService {
                                   Long eventId,
                                   BillingOrderDO order,
                                   Long refundId,
-                                  String reason) {
+                                  String reason,
+                                  String unbindSubscriptionNo,
+                                  boolean closedTransitioned) {
+
+        /** 兼容 5 参构造。 */
+        public WebhookTxResult(WebhookTxOutcome outcome, Long eventId, BillingOrderDO order,
+                               Long refundId, String reason) {
+            this(outcome, eventId, order, refundId, reason, null, false);
+        }
+
+        /** 兼容 6 参构造。 */
+        public WebhookTxResult(WebhookTxOutcome outcome, Long eventId, BillingOrderDO order,
+                               Long refundId, String reason, String unbindSubscriptionNo) {
+            this(outcome, eventId, order, refundId, reason, unbindSubscriptionNo, false);
+        }
 
         static WebhookTxResult duplicateDone(Long eventId, BillingOrderDO order) {
-            return new WebhookTxResult(WebhookTxOutcome.DUPLICATE_DONE, eventId, order, null, null);
+            return new WebhookTxResult(WebhookTxOutcome.DUPLICATE_DONE, eventId, order, null, null, null, false);
         }
 
         static WebhookTxResult ignored(Long eventId, BillingOrderDO order) {
-            return new WebhookTxResult(WebhookTxOutcome.IGNORED, eventId, order, null, null);
+            return new WebhookTxResult(WebhookTxOutcome.IGNORED, eventId, order, null, null, null, false);
         }
 
         static WebhookTxResult needsCapture(Long eventId, BillingOrderDO order) {
-            return new WebhookTxResult(WebhookTxOutcome.NEEDS_CAPTURE, eventId, order, null, null);
+            return new WebhookTxResult(WebhookTxOutcome.NEEDS_CAPTURE, eventId, order, null, null, null, false);
         }
 
         static WebhookTxResult readyForFulfillment(Long eventId, BillingOrderDO order) {
-            return new WebhookTxResult(WebhookTxOutcome.READY_FOR_FULFILLMENT, eventId, order, null, null);
+            return new WebhookTxResult(WebhookTxOutcome.READY_FOR_FULFILLMENT, eventId, order, null, null, null, false);
         }
 
         static WebhookTxResult completedNoFulfill(Long eventId, BillingOrderDO order) {
-            return new WebhookTxResult(WebhookTxOutcome.COMPLETED_NO_FULFILL, eventId, order, null, null);
+            return completedNoFulfill(eventId, order, null, false);
+        }
+
+        static WebhookTxResult completedNoFulfill(Long eventId, BillingOrderDO order, String unbindSubNo) {
+            return completedNoFulfill(eventId, order, unbindSubNo, false);
+        }
+
+        static WebhookTxResult completedNoFulfill(Long eventId, BillingOrderDO order,
+                                                  String unbindSubNo, boolean closedTransitioned) {
+            return new WebhookTxResult(
+                    WebhookTxOutcome.COMPLETED_NO_FULFILL, eventId, order, null, null, unbindSubNo, closedTransitioned);
         }
 
         static WebhookTxResult refundAction(Long eventId, BillingOrderDO order, Long refundId, String reason) {
-            return new WebhookTxResult(WebhookTxOutcome.REFUND_REQUIRED, eventId, order, refundId, reason);
+            return refundAction(eventId, order, refundId, reason, null);
+        }
+
+        static WebhookTxResult refundAction(Long eventId, BillingOrderDO order, Long refundId,
+                                            String reason, String unbindSubNo) {
+            return new WebhookTxResult(
+                    WebhookTxOutcome.REFUND_REQUIRED, eventId, order, refundId, reason, unbindSubNo, false);
+        }
+
+        static WebhookTxResult subscriptionEvent(Long eventId) {
+            return new WebhookTxResult(WebhookTxOutcome.SUBSCRIPTION_EVENT, eventId, null, null, null, null, false);
         }
     }
 }

@@ -5,7 +5,9 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.billing.domain.BillingErrorCodeEnum;
+import com.yonagi.verse.modules.billing.domain.BillingOrderSource;
 import com.yonagi.verse.modules.billing.domain.BillingOrderStatus;
+import com.yonagi.verse.modules.billing.domain.BillingSubscriptionCancelSource;
 import com.yonagi.verse.modules.billing.domain.PaymentProviderType;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayCloseOutcome;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayOrderQueryResult;
@@ -19,8 +21,8 @@ import com.yonagi.verse.modules.billing.infra.mapper.BillingRefundMapper;
 import com.yonagi.verse.modules.billing.web.dto.BillingOrderDetailRespDTO;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import io.micrometer.core.instrument.MeterRegistry;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
@@ -28,13 +30,13 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.List;
 
 /**
  * 支付订单主动同步查单、主动取消、关闭后迟到付款探查与后台滞留补偿编排服务。
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class BillingSyncService {
 
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
@@ -53,16 +55,56 @@ public class BillingSyncService {
     private final TenantAccessPort tenantAccess;
     private final StringRedisTemplate stringRedisTemplate;
     private final MeterRegistry meterRegistry;
+    private final BillingSubscriptionTxService subscriptionTxService;
+    private final BillingSubscriptionRenewalExecutor renewalExecutor;
+    private final BillingRemoteUnbindExecutor remoteUnbindExecutor;
     private final Clock clock = Clock.system(SHANGHAI);
 
-    /**
-     * 管理员显式触发单笔订单主动查单同步（5 秒防抖）。
-     *
-     * <p>支持：1）{@code FULFILLED}/{@code REFUNDED} 绝对终态直接返回；
-     * 2）{@code REFUNDING}/{@code REFUND_REQUIRED} 触发只读退款探测或自动退款推进；
-     * 3）24 小时内的 {@code CANCELED}/{@code EXPIRED}/{@code FAILED} 订单向渠道核查迟到扣款并自动退款；
-     * 4）{@code INIT}/{@code PENDING}/{@code PAID} 正常对账与履约。</p>
-     */
+    @Autowired
+    public BillingSyncService(BillingOrderMapper orderMapper,
+                              BillingRefundMapper refundMapper,
+                              BillingOrderTxService txService,
+                              BillingFulfillmentCoordinator fulfillmentCoordinator,
+                              BillingRefundCoordinator refundCoordinator,
+                              BillingGatewayRegistry gatewayRegistry,
+                              BillingProperties properties,
+                              TenantAccessPort tenantAccess,
+                              StringRedisTemplate stringRedisTemplate,
+                              MeterRegistry meterRegistry,
+                              BillingSubscriptionTxService subscriptionTxService,
+                              BillingSubscriptionRenewalExecutor renewalExecutor,
+                              BillingRemoteUnbindExecutor remoteUnbindExecutor) {
+        this.orderMapper = orderMapper;
+        this.refundMapper = refundMapper;
+        this.txService = txService;
+        this.fulfillmentCoordinator = fulfillmentCoordinator;
+        this.refundCoordinator = refundCoordinator;
+        this.gatewayRegistry = gatewayRegistry;
+        this.properties = properties;
+        this.tenantAccess = tenantAccess;
+        this.stringRedisTemplate = stringRedisTemplate;
+        this.meterRegistry = meterRegistry;
+        this.subscriptionTxService = subscriptionTxService;
+        this.renewalExecutor = renewalExecutor;
+        this.remoteUnbindExecutor = remoteUnbindExecutor;
+    }
+
+    /** 兼容既有 10 参单测构造器。 */
+    public BillingSyncService(BillingOrderMapper orderMapper,
+                              BillingRefundMapper refundMapper,
+                              BillingOrderTxService txService,
+                              BillingFulfillmentCoordinator fulfillmentCoordinator,
+                              BillingRefundCoordinator refundCoordinator,
+                              BillingGatewayRegistry gatewayRegistry,
+                              BillingProperties properties,
+                              TenantAccessPort tenantAccess,
+                              StringRedisTemplate stringRedisTemplate,
+                              MeterRegistry meterRegistry) {
+        this(orderMapper, refundMapper, txService, fulfillmentCoordinator, refundCoordinator, gatewayRegistry,
+                properties, tenantAccess, stringRedisTemplate, meterRegistry, null, null, null);
+    }
+
+    /** 管理员显式触发单笔订单主动查单同步（5 秒防抖）。 */
     public BillingOrderDetailRespDTO syncOrder(UserContext actor, String orderNo) {
         BillingOrderDO order = requireOwnedOrder(actor, orderNo);
         BillingOrderStatus status = BillingOrderStatus.fromCode(order.getStatus());
@@ -98,13 +140,7 @@ public class BillingSyncService {
         return toDetailWithRefund(synced, true);
     }
 
-    /**
-     * 管理员主动取消仍处于 {@code PENDING} 的订单：
-     * 先查单确认未支付（遇 {@code APPROVED_READY_TO_CAPTURE} 视为未扣款绝不 capture）；
-     * 若渠道支持关单则先关单，关单冲突时二次查单防并发付款被误关；
-     * 若渠道不保证认证前作废且关单时渠道尚未建单，写入关闭后延迟迟到付款巡检时间；
-     * 若 {@code markClosedTx} CAS 遭遇并发 {@code PAID}，自动衔接履约绝不误报已取消。
-     */
+    /** 管理员主动取消仍处于 {@code PENDING} 的订单。 */
     public BillingOrderDetailRespDTO cancelOrder(UserContext actor, String orderNo) {
         BillingOrderDO order = requireOwnedOrder(actor, orderNo);
         BillingOrderStatus status = BillingOrderStatus.fromCode(order.getStatus());
@@ -130,7 +166,6 @@ public class BillingSyncService {
 
         GatewayCloseOutcome closeOutcome = GatewayCloseOutcome.CLOSED_CONFIRMED;
         GatewayOrderQueryResult secondCheck = null;
-        // APPROVED_READY_TO_CAPTURE 尚未真正扣款，严禁调用 captureOrder，直接按未付取消。
         if (gateway.supportsRemoteClose()) {
             closeOutcome = gateway.closeOrder(order.getOrderNo(), order.getProviderSessionId());
             if (closeOutcome == GatewayCloseOutcome.FAILED) {
@@ -152,12 +187,15 @@ public class BillingSyncService {
                 || (secondCheck != null && secondCheck.state() == GatewayPaymentState.NOT_FOUND);
         LocalDateTime postCloseProbeAt = computeInitialPostCloseProbeAt(gateway, order, remoteNotCreated, false);
 
-        BillingOrderDO afterClose = txService.markClosedTx(
+        BillingOrderTxService.MarkClosedResult closedResult = txService.markClosedWithResultTx(
                 order.getOrderNo(), BillingOrderStatus.PENDING, order.getVersion(),
                 BillingOrderStatus.CANCELED, "USER_CANCELED", postCloseProbeAt);
-        // 并发收口：若 markClosedTx CAS 期间另一线程已推进至 PAID，则直接履行套餐生效而非误报取消。
+        BillingOrderDO afterClose = closedResult == null ? null : closedResult.order();
         if (afterClose != null && BillingOrderStatus.PAID.name().equals(afterClose.getStatus())) {
             afterClose = fulfillmentCoordinator.fulfillPaidOrder(afterClose, null);
+        } else if (closedResult != null && closedResult.transitioned()) {
+            // B-09：仅当本次关单 CAS 实际生效时关闭关联 PENDING_SIGN 订阅，防止并发已 PAID/FULFILLED 时误杀合法订阅。
+            notifyInitialOrderClosedIfNeeded(order, BillingSubscriptionCancelSource.PLATFORM_ADMIN);
         }
         return toDetailWithRefund(afterClose == null ? order : afterClose, false);
     }
@@ -191,13 +229,7 @@ public class BillingSyncService {
         }
     }
 
-    /**
-     * 专用关闭后迟到付款探查方法（严禁复用 {@code queryAndReconcileOrder}，绝不覆盖 {@code CANCELED}/{@code EXPIRED} 为 {@code FAILED}）。
-     *
-     * @param order   已关闭的订单快照（CANCELED / EXPIRED / FAILED）
-     * @param fromJob 是否来自后台定时补偿巡检（控制是否推进/清空 {@code next_retry_at}）
-     * @return 探查后的最新订单快照
-     */
+    /** 专用关闭后迟到付款探查方法。 */
     public BillingOrderDO probeClosedOrderForLatePayment(BillingOrderDO order, boolean fromJob) {
         if (order == null) {
             return null;
@@ -260,15 +292,23 @@ public class BillingSyncService {
             return settlePaidFromQuery(order.getOrderNo(), providerType, query);
         }
         if (query.state() == GatewayPaymentState.CLOSED) {
-            return txService.markClosedTx(
+            BillingOrderTxService.MarkClosedResult closed = txService.markClosedWithResultTx(
                     order.getOrderNo(), currentStatus, order.getVersion(),
                     BillingOrderStatus.FAILED, "PROVIDER_CLOSED", null);
+            if (closed != null && closed.transitioned()) {
+                notifyOrderConfirmedFailed(order, providerType, "PROVIDER_CLOSED");
+            }
+            return closed == null ? null : closed.order();
         }
         if (query.state() == GatewayPaymentState.NOT_FOUND && markNotFoundFailed
                 && currentStatus == BillingOrderStatus.INIT) {
-            return txService.markClosedTx(
+            BillingOrderTxService.MarkClosedResult closed = txService.markClosedWithResultTx(
                     order.getOrderNo(), BillingOrderStatus.INIT, order.getVersion(),
                     BillingOrderStatus.FAILED, "INIT_NOT_FOUND_ON_PROVIDER", null);
+            if (closed != null && closed.transitioned()) {
+                notifyOrderConfirmedFailed(order, providerType, "INIT_NOT_FOUND_ON_PROVIDER");
+            }
+            return closed == null ? null : closed.order();
         }
         return orderMapper.selectByOrderNo(order.getOrderNo());
     }
@@ -308,9 +348,42 @@ public class BillingSyncService {
                 || closeOutcome == GatewayCloseOutcome.NOT_FOUND_ON_PROVIDER
                 || (recheck != null && recheck.state() == GatewayPaymentState.NOT_FOUND);
         LocalDateTime postCloseProbeAt = computeInitialPostCloseProbeAt(gateway, order, remoteNotCreated, true);
-        txService.markClosedTx(
+        BillingOrderTxService.MarkClosedResult closed = txService.markClosedWithResultTx(
                 order.getOrderNo(), BillingOrderStatus.PENDING, order.getVersion(),
                 BillingOrderStatus.EXPIRED, "ORDER_EXPIRED", postCloseProbeAt);
+        if (closed != null && closed.transitioned()) {
+            notifyInitialOrderClosedIfNeeded(order, BillingSubscriptionCancelSource.INITIAL_SIGN_FAILED);
+        }
+    }
+
+    private void notifyOrderConfirmedFailed(BillingOrderDO order,
+                                            PaymentProviderType providerType,
+                                            String failureCode) {
+        if (BillingOrderSource.AUTO_RENEW_INITIAL.name().equals(order.getOrderSource())) {
+            notifyInitialOrderClosedIfNeeded(order, BillingSubscriptionCancelSource.INITIAL_SIGN_FAILED);
+            return;
+        }
+        if (BillingOrderSource.AUTO_RENEW_CYCLE.name().equals(order.getOrderSource())
+                && providerType == PaymentProviderType.ALIPAY
+                && renewalExecutor != null
+                && order.getSubscriptionNo() != null) {
+            renewalExecutor.onAlipayCycleFailureConfirmed(
+                    order.getSubscriptionNo(), failureCode, "支付宝周期扣款确认失败");
+        }
+    }
+
+    private void notifyInitialOrderClosedIfNeeded(BillingOrderDO order,
+                                                  BillingSubscriptionCancelSource cancelSource) {
+        if (subscriptionTxService == null || order == null
+                || !BillingOrderSource.AUTO_RENEW_INITIAL.name().equals(order.getOrderSource())
+                || order.getSubscriptionNo() == null) {
+            return;
+        }
+        List<String> unbind = subscriptionTxService.markSignFailedIfPendingTx(
+                order.getSubscriptionNo(), cancelSource);
+        if (remoteUnbindExecutor != null && !unbind.isEmpty()) {
+            remoteUnbindExecutor.executeUnbindAll(unbind);
+        }
     }
 
     private LocalDateTime computeInitialPostCloseProbeAt(PaymentGateway gateway,
@@ -341,7 +414,16 @@ public class BillingSyncService {
                                                GatewayOrderQueryResult query) {
         BillingOrderTxService.PaymentApplyResult applied = txService.applySyncPaidTx(orderNo, providerType, query);
         if (applied.outcome() == BillingOrderTxService.PaymentApplyOutcome.READY_FOR_FULFILLMENT) {
-            return fulfillmentCoordinator.fulfillPaidOrder(applied.order(), null);
+            BillingFulfillmentCoordinator.SubscriptionFulfillmentContext subCtx =
+                    new BillingFulfillmentCoordinator.SubscriptionFulfillmentContext(
+                            query.providerSubscriptionId(),
+                            query.providerCustomerId(),
+                            query.periodStart(),
+                            query.periodEnd());
+            return fulfillmentCoordinator.fulfillPaidOrder(applied.order(), null, subCtx);
+        }
+        if (applied.unbindSubscriptionNo() != null && remoteUnbindExecutor != null) {
+            remoteUnbindExecutor.executeUnbindBySubscriptionNo(applied.unbindSubscriptionNo());
         }
         if (applied.outcome() == BillingOrderTxService.PaymentApplyOutcome.REFUND_ENQUEUED
                 && applied.refundId() != null) {
