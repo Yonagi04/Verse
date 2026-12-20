@@ -62,49 +62,52 @@ public class BillingSubscriptionJob {
         if (!properties.getAutoRenew().isJobEnabled()) {
             return;
         }
-        RLock lock = redissonClient.getLock(RedisKeyConstant.BILLING_SUBSCRIPTION_JOB_LOCK_KEY);
-        boolean locked = false;
-        long startNanos = System.nanoTime();
+        RLock lock;
         try {
-            try {
-                locked = lock.tryLock(0L, TimeUnit.SECONDS);
-            } catch (RuntimeException ex) {
-                log.warn("billing_subscription_job_lock_unavailable type={}", ex.getClass().getSimpleName());
-                return;
-            }
-            if (!locked) {
-                return;
-            }
-            long deadlineNanos = startNanos
-                    + TimeUnit.MILLISECONDS.toNanos(Math.max(1000L, properties.getAutoRenew().getRunBudgetMs()));
-            int batchSize = Math.max(1, properties.getAutoRenew().getBatchSize());
-            int noticeBatchSize = Math.max(1, properties.getAutoRenew().getNoticeBatchSize());
-            LocalDateTime now = LocalDateTime.now(clock);
-
-            runRemoteUnbindPhase(now, batchSize, deadlineNanos);
-            runStripePastDuePhase(now, batchSize, deadlineNanos);
-            // I-12：支付宝 PAST_DUE 全天扫描以便 72h 宽限期满即时终结（实际扣款调用由执行器限制在 08:00-21:30 白天窗）。
-            runAlipayPastDuePhase(now, batchSize, deadlineNanos);
-            if (BillingSubscriptionSchedulePolicy.isWithinAlipayDaytimeWindow(now)) {
-                runAlipayActiveDuePhase(now, batchSize, deadlineNanos);
-            }
-            runPendingSignReconcilePhase(now, batchSize, deadlineNanos);
-            runPreRenewalNoticePhase(now, noticeBatchSize, deadlineNanos);
-            if (System.nanoTime() < deadlineNanos) {
-                noticeService.retryPendingNotices(noticeBatchSize, deadlineNanos);
-            }
+            lock = redissonClient.getLock(RedisKeyConstant.BILLING_SUBSCRIPTION_JOB_LOCK_KEY);
+        } catch (RuntimeException ex) {
+            log.warn("billing_subscription_job_lock_unavailable type={}", ex.getClass().getSimpleName());
+            return;
+        }
+        long startNanos = System.nanoTime();
+        boolean locked;
+        try {
+            locked = lock.tryLock(0L, TimeUnit.SECONDS);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-        } finally {
-            // I-12：先安全释放锁再记录监控指标，避免监控异常泄漏锁及未获锁噪声样本。
-            if (locked && lock.isHeldByCurrentThread()) {
+            return;
+        } catch (RuntimeException ex) {
+            log.warn("billing_subscription_job_lock_unavailable type={}", ex.getClass().getSimpleName());
+            return;
+        }
+        if (locked) {
+            try {
+                long deadlineNanos = startNanos
+                        + TimeUnit.MILLISECONDS.toNanos(Math.max(1000L, properties.getAutoRenew().getRunBudgetMs()));
+                int batchSize = Math.max(1, properties.getAutoRenew().getBatchSize());
+                int noticeBatchSize = Math.max(1, properties.getAutoRenew().getNoticeBatchSize());
+                LocalDateTime now = LocalDateTime.now(clock);
+
+                runRemoteUnbindPhase(now, batchSize, deadlineNanos);
+                runStripePastDuePhase(now, batchSize, deadlineNanos);
+                // I-12：支付宝 PAST_DUE 全天扫描以便 72h 宽限期满即时终结（实际扣款调用由执行器限制在 08:00-21:30 白天窗）。
+                runAlipayPastDuePhase(now, batchSize, deadlineNanos);
+                if (BillingSubscriptionSchedulePolicy.isWithinAlipayDaytimeWindow(now)) {
+                    runAlipayActiveDuePhase(now, batchSize, deadlineNanos);
+                }
+                runPendingSignReconcilePhase(now, batchSize, deadlineNanos);
+                runPreRenewalNoticePhase(now, noticeBatchSize, deadlineNanos);
+                if (System.nanoTime() < deadlineNanos) {
+                    noticeService.retryPendingNotices(noticeBatchSize, deadlineNanos);
+                }
+            } finally {
+                // I-12：先安全释放锁再记录监控指标，避免监控异常泄漏锁及未获锁噪声样本；
+                // unlock 原子校验持锁线程，避免前置远程 isHeldByCurrentThread 异常逃逸 finally。
                 try {
                     lock.unlock();
                 } catch (RuntimeException ex) {
                     log.warn("billing_subscription_job_unlock_failed", ex);
                 }
-            }
-            if (locked) {
                 try {
                     Timer.builder("verse.billing.subscription.job.duration")
                             .register(meterRegistry)

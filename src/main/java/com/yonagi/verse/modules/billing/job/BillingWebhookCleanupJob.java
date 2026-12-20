@@ -55,57 +55,62 @@ public class BillingWebhookCleanupJob {
     /** 每日凌晨 03:30（北京时间）分批清理超过保留期的已完结回调事件及终态订阅提醒记录。 */
     @Scheduled(cron = "0 30 3 * * ?", zone = "Asia/Shanghai", scheduler = SchedulingConfig.MAINTENANCE_SCHEDULER)
     public void cleanupExpiredEvents() {
-        RLock lock = redissonClient.getLock(RedisKeyConstant.BILLING_WEBHOOK_CLEANUP_LOCK_KEY);
-        boolean locked = false;
+        RLock lock;
         try {
-            try {
-                locked = lock.tryLock(0L, TimeUnit.SECONDS);
-            } catch (RuntimeException ex) {
-                log.warn("billing_webhook_cleanup_lock_unavailable type={}", ex.getClass().getSimpleName());
-                return;
-            }
-            if (!locked) {
-                return;
-            }
-            int batchSize = Math.max(50, properties.getWebhookCleanup().getBatchSize());
-            int maxRows = Math.max(batchSize, properties.getWebhookCleanup().getMaxRowsPerRun());
-            try {
-                int retentionDays = Math.max(30, properties.getWebhookCleanup().getRetentionDays());
-                LocalDateTime cutoff = LocalDateTime.now(clock).minusDays(retentionDays);
-                int deletedTotal = 0;
-
-                for (String status : CLEANABLE_STATUSES) {
-                    while (deletedTotal < maxRows) {
-                        int remaining = Math.min(batchSize, maxRows - deletedTotal);
-                        List<Long> ids = webhookEventMapper.selectExpiredIdsByStatus(status, cutoff, remaining);
-                        if (ids == null || ids.isEmpty()) {
-                            break;
-                        }
-                        int deleted = webhookEventMapper.deleteByIds(ids);
-                        if (deleted <= 0) {
-                            break;
-                        }
-                        deletedTotal += deleted;
-                        if (ids.size() < remaining) {
-                            break;
-                        }
-                    }
-                }
-                if (deletedTotal > 0) {
-                    log.info("billing_webhook_cleanup_completed deleted={} cutoff={}", deletedTotal, cutoff);
-                }
-            } catch (RuntimeException ex) {
-                log.warn("billing_webhook_cleanup_failed type={}", ex.getClass().getSimpleName(), ex);
-            }
-            try {
-                cleanupExpiredSubscriptionNotices(batchSize, maxRows);
-            } catch (RuntimeException ex) {
-                log.warn("billing_subscription_notice_cleanup_failed type={}", ex.getClass().getSimpleName(), ex);
-            }
+            lock = redissonClient.getLock(RedisKeyConstant.BILLING_WEBHOOK_CLEANUP_LOCK_KEY);
+        } catch (RuntimeException ex) {
+            log.warn("billing_webhook_cleanup_lock_unavailable type={}", ex.getClass().getSimpleName());
+            return;
+        }
+        boolean locked;
+        try {
+            locked = lock.tryLock(0L, TimeUnit.SECONDS);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-        } finally {
-            if (locked && lock.isHeldByCurrentThread()) {
+            return;
+        } catch (RuntimeException ex) {
+            log.warn("billing_webhook_cleanup_lock_unavailable type={}", ex.getClass().getSimpleName());
+            return;
+        }
+        if (locked) {
+            try {
+                int batchSize = Math.max(50, properties.getWebhookCleanup().getBatchSize());
+                int maxRows = Math.max(batchSize, properties.getWebhookCleanup().getMaxRowsPerRun());
+                try {
+                    int retentionDays = Math.max(30, properties.getWebhookCleanup().getRetentionDays());
+                    LocalDateTime cutoff = LocalDateTime.now(clock).minusDays(retentionDays);
+                    int deletedTotal = 0;
+
+                    for (String status : CLEANABLE_STATUSES) {
+                        while (deletedTotal < maxRows) {
+                            int remaining = Math.min(batchSize, maxRows - deletedTotal);
+                            List<Long> ids = webhookEventMapper.selectExpiredIdsByStatus(status, cutoff, remaining);
+                            if (ids == null || ids.isEmpty()) {
+                                break;
+                            }
+                            int deleted = webhookEventMapper.deleteByIds(ids);
+                            if (deleted <= 0) {
+                                break;
+                            }
+                            deletedTotal += deleted;
+                            if (ids.size() < remaining) {
+                                break;
+                            }
+                        }
+                    }
+                    if (deletedTotal > 0) {
+                        log.info("billing_webhook_cleanup_completed deleted={} cutoff={}", deletedTotal, cutoff);
+                    }
+                } catch (RuntimeException ex) {
+                    log.warn("billing_webhook_cleanup_failed type={}", ex.getClass().getSimpleName(), ex);
+                }
+                try {
+                    cleanupExpiredSubscriptionNotices(batchSize, maxRows);
+                } catch (RuntimeException ex) {
+                    log.warn("billing_subscription_notice_cleanup_failed type={}", ex.getClass().getSimpleName(), ex);
+                }
+            } finally {
+                // unlock 原子校验持锁线程，避免前置远程 isHeldByCurrentThread 异常逃逸 finally。
                 try {
                     lock.unlock();
                 } catch (RuntimeException ex) {

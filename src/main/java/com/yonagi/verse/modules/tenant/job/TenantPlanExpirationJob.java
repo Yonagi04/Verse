@@ -47,23 +47,28 @@ public class TenantPlanExpirationJob {
         if (!planProperties.isExpirationEnabled()) {
             return;
         }
-        RLock lock = redissonClient.getLock(RedisKeyConstant.TENANT_PLAN_EXPIRATION_LOCK_KEY);
-        boolean locked = false;
+        RLock lock;
         try {
-            try {
-                locked = lock.tryLock(0L, TimeUnit.SECONDS);
-            } catch (RuntimeException ex) {
-                log.warn("tenant_plan_expiration_lock_unavailable type={}", ex.getClass().getSimpleName());
-                return;
-            }
-            if (!locked) {
-                return;
-            }
-            executeScanWithinBudget();
+            lock = redissonClient.getLock(RedisKeyConstant.TENANT_PLAN_EXPIRATION_LOCK_KEY);
+        } catch (RuntimeException ex) {
+            log.warn("tenant_plan_expiration_lock_unavailable type={}", ex.getClass().getSimpleName());
+            return;
+        }
+        boolean locked;
+        try {
+            locked = lock.tryLock(0L, TimeUnit.SECONDS);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-        } finally {
-            if (locked && lock.isHeldByCurrentThread()) {
+            return;
+        } catch (RuntimeException ex) {
+            log.warn("tenant_plan_expiration_lock_unavailable type={}", ex.getClass().getSimpleName());
+            return;
+        }
+        if (locked) {
+            try {
+                executeScanWithinBudget();
+            } finally {
+                // unlock 原子校验持锁线程，避免前置远程 isHeldByCurrentThread 异常逃逸 finally。
                 try {
                     lock.unlock();
                 } catch (RuntimeException ex) {
