@@ -34,6 +34,30 @@ public enum BillingErrorCodeEnum implements IErrorCode {
     /** 支付请求参数不合法。 */
     BILLING_INVALID_REQUEST("A002208", "支付请求参数不合法，请检查后重试"),
 
+    /** 仅按月套餐支持开启自动续费。 */
+    BILLING_AUTO_RENEW_CYCLE_UNSUPPORTED("A002209", "仅按月计费套餐支持开启自动续费"),
+
+    /** 所选支付渠道暂未开放自动续费。 */
+    BILLING_AUTO_RENEW_UNAVAILABLE("A002210", "所选支付渠道暂未开放自动续费，请选择其他支付方式或关闭自动续费"),
+
+    /** 同租户已存在同档位生效中的自动续费订阅。 */
+    BILLING_SUBSCRIPTION_ALREADY_ACTIVE("A002211", "当前租户已开启该方案的自动续费，无需重复开通"),
+
+    /** 当前租户暂无生效中的自动续费订阅。 */
+    BILLING_SUBSCRIPTION_NOT_FOUND("A002212", "当前租户暂无生效中的自动续费订阅"),
+
+    /** 自动续费生效期间禁止同档手工续费（月付或年付）。 */
+    BILLING_MANUAL_RENEW_BLOCKED_BY_AUTO_RENEW("A002213", "当前方案已开启自动续费，如需改为单次续费或年付请先关闭自动续费"),
+
+    /** 仅 Stripe 自动续费原签约本人可打开外部客户门户。 */
+    BILLING_PORTAL_UNSUPPORTED("A002214", "仅 Stripe 自动续费的原签约本人可打开外部客户门户管理支付方式"),
+
+    /** 系统正在执行该租户的自动续费扣款，请稍后再试。 */
+    BILLING_AUTO_RENEW_IN_PROGRESS("A002215", "系统正在执行当前租户的自动续费扣款，请稍后再试"),
+
+    /** 当前剩余有效期超过 7 天，暂不支持通过同档续费开启自动续费。 */
+    BILLING_AUTO_RENEW_RENEW_TOO_EARLY("A002216", "当前方案剩余有效期超过 7 天，为避免提前重复扣款，请在到期前 7 天内再开启续费自动续费"),
+
     /** 上游支付渠道调用失败或响应异常。 */
     BILLING_GATEWAY_ERROR("B002201", "支付渠道响应异常，请稍后重试"),
 

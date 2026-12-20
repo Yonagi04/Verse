@@ -34,6 +34,15 @@ public class BillingOrderDO {
     /** 订单类型：UPGRADE / RENEW。 */
     private String orderType;
 
+    /** 订单来源：MANUAL / AUTO_RENEW_INITIAL / AUTO_RENEW_CYCLE。 */
+    private String orderSource;
+
+    /** 关联自动续费订阅号（手工单为 NULL）。 */
+    private String subscriptionNo;
+
+    /** 关联订阅周期序号（首单=1，自动续费=2+，手工单为 NULL）。 */
+    private Integer cycleSeq;
+
     /** 下单时租户原套餐快照。 */
     private String fromPlanTier;
 
@@ -55,6 +64,12 @@ public class BillingOrderDO {
     /** 应付金额（最小货币单位整数）。 */
     private Long amountMinor;
 
+    /** 折前原价（最小货币单位整数，历史行 NULL 等价于 amountMinor）。 */
+    private Long originalAmountMinor;
+
+    /** 命中的优惠码（如 AUTO_RENEW_FIRST_MONTH_88）。 */
+    private String discountCode;
+
     /** 渠道实付金额（最小货币单位整数）。 */
     private Long paidAmountMinor;
 
@@ -66,6 +81,9 @@ public class BillingOrderDO {
 
     /** 渠道成交流水号（空白统一存 NULL）。 */
     private String providerTradeNo;
+
+    /** 渠道发票 ID（Stripe in_xxx，幂等防重复生单）。 */
+    private String providerInvoiceId;
 
     /** 收银交互类型：REDIRECT_URL / QR_CODE。 */
     private String checkoutType;

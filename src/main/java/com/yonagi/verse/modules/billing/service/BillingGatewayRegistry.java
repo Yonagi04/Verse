@@ -4,6 +4,7 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.billing.domain.BillingErrorCodeEnum;
 import com.yonagi.verse.modules.billing.domain.PaymentProviderType;
 import com.yonagi.verse.modules.billing.domain.gateway.PaymentGateway;
+import com.yonagi.verse.modules.billing.domain.gateway.RecurringPaymentGateway;
 import org.springframework.stereotype.Component;
 
 import java.util.EnumMap;
@@ -21,9 +22,10 @@ public class BillingGatewayRegistry {
 
     public BillingGatewayRegistry(List<PaymentGateway> gateways) {
         Map<PaymentProviderType, PaymentGateway> map = new EnumMap<>(PaymentProviderType.class);
-        List<PaymentGateway> safeList = gateways == null ? List.of() : List.copyOf(gateways);
+        List<PaymentGateway> safeList = gateways == null ? List.of()
+                : gateways.stream().filter(java.util.Objects::nonNull).toList();
         for (PaymentGateway gateway : safeList) {
-            if (gateway != null && gateway.provider() != null) {
+            if (gateway.provider() != null) {
                 map.put(gateway.provider(), gateway);
             }
         }
@@ -57,5 +59,23 @@ public class BillingGatewayRegistry {
             return null;
         }
         return gateway;
+    }
+
+    /** 查找用于发起新月付自动续费签约的渠道，未开放自动续费时抛出业务异常。 */
+    public RecurringPaymentGateway requireRecurringCheckoutGateway(PaymentProviderType provider) {
+        PaymentGateway gateway = requireCheckoutGateway(provider);
+        if (!(gateway instanceof RecurringPaymentGateway recurring) || !recurring.isAutoRenewEnabled()) {
+            throw new ClientException(BillingErrorCodeEnum.BILLING_AUTO_RENEW_UNAVAILABLE);
+        }
+        return recurring;
+    }
+
+    /** 查找可用于已有订阅解约、续费重试、对账或 Portal 跳转的渠道（不受停新签开关影响）。 */
+    public RecurringPaymentGateway findRecurringSettlementGateway(PaymentProviderType provider) {
+        PaymentGateway gateway = findSettlementGateway(provider);
+        if (gateway instanceof RecurringPaymentGateway recurring) {
+            return recurring;
+        }
+        return null;
     }
 }
