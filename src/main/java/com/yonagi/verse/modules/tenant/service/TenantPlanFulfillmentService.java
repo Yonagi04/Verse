@@ -11,6 +11,7 @@ import com.yonagi.verse.modules.tenant.api.TenantPlanFulfillmentResult;
 import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.api.TenantPlanRefundBarrierCommand;
 import com.yonagi.verse.modules.tenant.api.TenantPlanRefundBarrierResult;
+import com.yonagi.verse.modules.tenant.api.TenantPlanSubscriptionReadPort;
 import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import com.yonagi.verse.modules.tenant.api.TenantRateLimitInvalidator;
 import com.yonagi.verse.modules.tenant.infra.entity.TenantDO;
@@ -18,8 +19,9 @@ import com.yonagi.verse.modules.tenant.infra.entity.TenantPlanFulfillmentDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantMapper;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantPlanFulfillmentMapper;
 import io.micrometer.core.instrument.MeterRegistry;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -41,7 +43,6 @@ import java.util.Locale;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class TenantPlanFulfillmentService implements TenantPlanFulfillmentPort {
 
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
@@ -58,7 +59,44 @@ public class TenantPlanFulfillmentService implements TenantPlanFulfillmentPort {
     private final TenantActivityRecorder activityRecorder;
     private final TenantRateLimitInvalidator rateLimitInvalidator;
     private final MeterRegistry meterRegistry;
+    private final TenantPlanSubscriptionReadPort subscriptionReadPort;
     private final Clock clock = Clock.system(SHANGHAI);
+
+    @Autowired
+    public TenantPlanFulfillmentService(TenantMapper tenantMapper,
+                                        TenantPlanFulfillmentMapper fulfillmentMapper,
+                                        TenantActivityRecorder activityRecorder,
+                                        TenantRateLimitInvalidator rateLimitInvalidator,
+                                        MeterRegistry meterRegistry,
+                                        ObjectProvider<TenantPlanSubscriptionReadPort> subscriptionReadPortProvider) {
+        this(tenantMapper, fulfillmentMapper, activityRecorder, rateLimitInvalidator, meterRegistry,
+                subscriptionReadPortProvider == null ? null : subscriptionReadPortProvider.getIfAvailable());
+    }
+
+    /** 兼容 5 参既有单测构造器。 */
+    public TenantPlanFulfillmentService(TenantMapper tenantMapper,
+                                        TenantPlanFulfillmentMapper fulfillmentMapper,
+                                        TenantActivityRecorder activityRecorder,
+                                        TenantRateLimitInvalidator rateLimitInvalidator,
+                                        MeterRegistry meterRegistry) {
+        this(tenantMapper, fulfillmentMapper, activityRecorder, rateLimitInvalidator, meterRegistry,
+                (TenantPlanSubscriptionReadPort) null);
+    }
+
+    /** 支持显式注入订阅只读端口的单测构造器。 */
+    public TenantPlanFulfillmentService(TenantMapper tenantMapper,
+                                        TenantPlanFulfillmentMapper fulfillmentMapper,
+                                        TenantActivityRecorder activityRecorder,
+                                        TenantRateLimitInvalidator rateLimitInvalidator,
+                                        MeterRegistry meterRegistry,
+                                        TenantPlanSubscriptionReadPort subscriptionReadPort) {
+        this.tenantMapper = tenantMapper;
+        this.fulfillmentMapper = fulfillmentMapper;
+        this.activityRecorder = activityRecorder;
+        this.rateLimitInvalidator = rateLimitInvalidator;
+        this.meterRegistry = meterRegistry;
+        this.subscriptionReadPort = subscriptionReadPort;
+    }
 
     @Override
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
@@ -114,9 +152,10 @@ public class TenantPlanFulfillmentService implements TenantPlanFulfillmentPort {
             return TenantPlanFulfillmentResult.permanentConflict(currentPlan, "RENEW_PLAN_MISMATCH");
         }
 
-        // 4. 计算新到期时间（按已批准 OPEN-03：UPGRADE 从 now 重算周期；RENEW 从 max(now, currentExpire) 顺延）。
+        // 4. 计算新到期时间（UPGRADE 从 now 重算周期；RENEW 从 max(now, currentExpire) 顺延；自动续费再与渠道权威到期取较大值）。
         LocalDateTime now = LocalDateTime.now(clock);
-        LocalDateTime newExpireAt = computeNextExpireAt(orderType, billingCycle, tenant.getPlanExpireAt(), now);
+        LocalDateTime computedExpireAt = computeNextExpireAt(orderType, billingCycle, tenant.getPlanExpireAt(), now);
+        LocalDateTime newExpireAt = resolveEffectiveExpireAt(computedExpireAt, command.authoritativeExpireAt());
         long currentVersion = tenant.getPlanVersion() == null ? 0L : tenant.getPlanVersion();
         long nextVersion = Math.addExact(currentVersion, 1L);
 
@@ -231,6 +270,53 @@ public class TenantPlanFulfillmentService implements TenantPlanFulfillmentPort {
             return TenantPlanPolicy.effectiveTier(tenant.getType(), tenant.getPlanTier()).name();
         }
         return TenantPlanTier.FREE.name();
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+    public void updatePlanGraceUntil(Long tenantId, LocalDateTime graceUntil) {
+        if (tenantId == null) {
+            return;
+        }
+        if (graceUntil == null) {
+            tenantMapper.updatePlanGraceUntil(tenantId, null);
+            return;
+        }
+        // 非空宽限写入必须加租户排他锁并复核付费态与 PAST_DUE 事实，防止迟到扣款失败线程污染免费版或复活已取消订阅宽限期。
+        TenantDO locked = tenantMapper.selectTenantForFulfillmentUpdate(tenantId);
+        if (locked == null || !Integer.valueOf(1).equals(locked.getStatus())
+                || !Integer.valueOf(0).equals(locked.getDelFlag())
+                || !TENANT_TYPE_TEAM.equals(locked.getType())) {
+            return;
+        }
+        TenantPlanTier currentPlan = TenantPlanPolicy.effectiveTier(locked.getType(), locked.getPlanTier());
+        if (currentPlan == TenantPlanTier.FREE || locked.getPlanExpireAt() == null) {
+            return;
+        }
+        if (subscriptionReadPort != null && !subscriptionReadPort.hasPastDueAutoRenewal(tenantId)) {
+            return;
+        }
+        tenantMapper.updatePlanGraceUntil(tenantId, graceUntil);
+    }
+
+    @Override
+    public LocalDateTime findPlanExpireAt(Long tenantId) {
+        if (tenantId == null) {
+            return null;
+        }
+        return tenantMapper.selectPlanExpireAt(tenantId);
+    }
+
+    /** 合并自然月计算结果与渠道权威到期时间（取较大值，杜绝 Stripe 月末或支付宝凌晨/月底签约提前误降级）。 */
+    public static LocalDateTime resolveEffectiveExpireAt(LocalDateTime computedExpireAt,
+                                                         LocalDateTime authoritativeExpireAt) {
+        if (authoritativeExpireAt == null) {
+            return computedExpireAt;
+        }
+        if (computedExpireAt == null || authoritativeExpireAt.isAfter(computedExpireAt)) {
+            return authoritativeExpireAt;
+        }
+        return computedExpireAt;
     }
 
     /** 计算升级或续费后的新到期时间（使用 java.time 日历加月/加年，不硬编码 365 天）。 */

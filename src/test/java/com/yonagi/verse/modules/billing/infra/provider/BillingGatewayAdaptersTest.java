@@ -29,6 +29,7 @@ import com.stripe.net.RequestOptions;
 import com.stripe.param.RefundCreateParams;
 import com.stripe.param.RefundListParams;
 import com.stripe.param.checkout.SessionCreateParams;
+import com.stripe.param.checkout.SessionRetrieveParams;
 import com.stripe.service.CheckoutService;
 import com.stripe.service.RefundService;
 import com.stripe.service.checkout.SessionService;
@@ -658,18 +659,18 @@ class BillingGatewayAdaptersTest {
 
         // queryOrder
         assertEquals(GatewayPaymentState.NOT_FOUND, gateway.queryOrder("BO_STR_1", " ", null).state());
-        doReturn(null).when(sessionSvc).retrieve("cs_1");
+        doReturn(null).when(sessionSvc).retrieve(eq("cs_1"), any(SessionRetrieveParams.class));
         assertEquals(GatewayPaymentState.NOT_FOUND, gateway.queryOrder("BO_STR_1", "cs_1", null).state());
-        doReturn(expiredSession).when(sessionSvc).retrieve("cs_1");
+        doReturn(expiredSession).when(sessionSvc).retrieve(eq("cs_1"), any(SessionRetrieveParams.class));
         assertEquals(GatewayPaymentState.CLOSED, gateway.queryOrder("BO_STR_1", "cs_1", null).state());
         doThrow(new InvalidRequestException("missing", null, "req", "resource_missing", 404, null))
-                .when(sessionSvc).retrieve("cs_1");
+                .when(sessionSvc).retrieve(eq("cs_1"), any(SessionRetrieveParams.class));
         assertEquals(GatewayPaymentState.NOT_FOUND, gateway.queryOrder("BO_STR_1", "cs_1", null).state());
         doThrow(new InvalidRequestException("bad", null, "req", "invalid", 400, null))
-                .when(sessionSvc).retrieve("cs_1");
+                .when(sessionSvc).retrieve(eq("cs_1"), any(SessionRetrieveParams.class));
         assertThrows(ServerException.class, () -> gateway.queryOrder("BO_STR_1", "cs_1", null));
         doThrow(new ApiException("503", "req", "err", 503, null))
-                .when(sessionSvc).retrieve("cs_1");
+                .when(sessionSvc).retrieve(eq("cs_1"), any(SessionRetrieveParams.class));
         assertThrows(ServerException.class, () -> gateway.queryOrder("BO_STR_1", "cs_1", null));
 
         // closeOrder
@@ -701,7 +702,7 @@ class BillingGatewayAdaptersTest {
         Session sessionWithPi = new Session();
         sessionWithPi.setId("cs_resolve");
         sessionWithPi.setPaymentIntent("pi_from_session");
-        doReturn(sessionWithPi).when(sessionSvc).retrieve("cs_resolve");
+        doReturn(sessionWithPi).when(sessionSvc).retrieve(eq("cs_resolve"), any(SessionRetrieveParams.class));
         GatewayRefundCommand csCmd = new GatewayRefundCommand(
                 "BO_STR_1", "cs_resolve", "cs_resolve", "BR_S1", BillingCurrency.USD, 4200L, "LATE_PAID");
         assertEquals(GatewayRefundState.SUCCEEDED, gateway.refundOrder(csCmd).state());

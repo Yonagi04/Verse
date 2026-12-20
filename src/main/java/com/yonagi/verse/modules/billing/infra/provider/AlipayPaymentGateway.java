@@ -5,22 +5,37 @@ import com.alipay.api.AlipayApiException;
 import com.alipay.api.AlipayClient;
 import com.alipay.api.AlipayConfig;
 import com.alipay.api.DefaultAlipayClient;
+import com.alipay.api.domain.AccessParams;
+import com.alipay.api.domain.AgreementParams;
 import com.alipay.api.domain.AlipayTradeCloseModel;
 import com.alipay.api.domain.AlipayTradeFastpayRefundQueryModel;
 import com.alipay.api.domain.AlipayTradePagePayModel;
+import com.alipay.api.domain.AlipayTradePayModel;
 import com.alipay.api.domain.AlipayTradeQueryModel;
 import com.alipay.api.domain.AlipayTradeRefundModel;
+import com.alipay.api.domain.AlipayUserAgreementPageSignModel;
+import com.alipay.api.domain.AlipayUserAgreementQueryModel;
+import com.alipay.api.domain.AlipayUserAgreementUnsignModel;
+import com.alipay.api.domain.PeriodRuleParams;
 import com.alipay.api.internal.util.AlipaySignature;
 import com.alipay.api.request.AlipayTradeCloseRequest;
 import com.alipay.api.request.AlipayTradeFastpayRefundQueryRequest;
 import com.alipay.api.request.AlipayTradePagePayRequest;
+import com.alipay.api.request.AlipayTradePayRequest;
 import com.alipay.api.request.AlipayTradeQueryRequest;
 import com.alipay.api.request.AlipayTradeRefundRequest;
+import com.alipay.api.request.AlipayUserAgreementPageSignRequest;
+import com.alipay.api.request.AlipayUserAgreementQueryRequest;
+import com.alipay.api.request.AlipayUserAgreementUnsignRequest;
 import com.alipay.api.response.AlipayTradeCloseResponse;
 import com.alipay.api.response.AlipayTradeFastpayRefundQueryResponse;
 import com.alipay.api.response.AlipayTradePagePayResponse;
+import com.alipay.api.response.AlipayTradePayResponse;
 import com.alipay.api.response.AlipayTradeQueryResponse;
 import com.alipay.api.response.AlipayTradeRefundResponse;
+import com.alipay.api.response.AlipayUserAgreementPageSignResponse;
+import com.alipay.api.response.AlipayUserAgreementQueryResponse;
+import com.alipay.api.response.AlipayUserAgreementUnsignResponse;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.modules.billing.domain.BillingCurrency;
@@ -28,23 +43,32 @@ import com.yonagi.verse.modules.billing.domain.BillingErrorCodeEnum;
 import com.yonagi.verse.modules.billing.domain.BillingMoneyConverter;
 import com.yonagi.verse.modules.billing.domain.CheckoutType;
 import com.yonagi.verse.modules.billing.domain.PaymentProviderType;
+import com.yonagi.verse.modules.billing.domain.gateway.GatewayAgreementQueryResult;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayCheckoutCommand;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayCheckoutResult;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayCloseOutcome;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayOrderQueryResult;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayPaymentState;
+import com.yonagi.verse.modules.billing.domain.gateway.GatewayRecurringChargeCommand;
+import com.yonagi.verse.modules.billing.domain.gateway.GatewayRecurringChargeResult;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayRefundCommand;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayRefundQueryCommand;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayRefundResult;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayRefundState;
+import com.yonagi.verse.modules.billing.domain.gateway.GatewaySubscriptionCheckoutCommand;
+import com.yonagi.verse.modules.billing.domain.gateway.GatewaySubscriptionCheckoutResult;
+import com.yonagi.verse.modules.billing.domain.gateway.GatewaySubscriptionWebhookData;
+import com.yonagi.verse.modules.billing.domain.gateway.GatewayUnbindCommand;
+import com.yonagi.verse.modules.billing.domain.gateway.GatewayUnbindResult;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayWebhookAck;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayWebhookAction;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayWebhookEvent;
 import com.yonagi.verse.modules.billing.domain.gateway.GatewayWebhookRequest;
-import com.yonagi.verse.modules.billing.domain.gateway.PaymentGateway;
+import com.yonagi.verse.modules.billing.domain.gateway.RecurringPaymentGateway;
 import com.yonagi.verse.modules.billing.domain.gateway.WebhookVerificationException;
 import com.yonagi.verse.modules.billing.infra.config.BillingProperties;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.net.URI;
@@ -60,29 +84,55 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 支付宝电脑网站支付适配器（纯配置驱动，通过 gatewayUrl 与密钥配置切换环境，代码层零环境感知）。
+ * 支付宝电脑网站支付与商家周期扣款（SIGN_THEN_PAY）适配器（纯配置驱动，代码层零环境感知）。
  */
 @Slf4j
 @Component
-public class AlipayPaymentGateway implements PaymentGateway {
+public class AlipayPaymentGateway implements RecurringPaymentGateway {
+
+    public static final String SIGN_MODE_SIGN_THEN_PAY = "SIGN_THEN_PAY";
 
     private static final String SIGN_TYPE = "RSA2";
     private static final String FORMAT_JSON = "json";
     private static final String CHARSET_UTF8 = "UTF-8";
     private static final String PRODUCT_CODE = "FAST_INSTANT_TRADE_PAY";
+    private static final String PC_SIGN_ACCESS_CHANNEL = "QRCODE";
     private static final String CONTENT_TYPE_PLAIN = "text/plain;charset=UTF-8";
+    private static final String NOTIFY_TYPE_USER_SIGN = "dut_user_sign";
+    private static final String NOTIFY_TYPE_USER_UNSIGN = "dut_user_unsign";
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final DateTimeFormatter ALIPAY_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final Set<String> RETRYABLE_REFUND_SUB_CODES = Set.of(
             "ACQ.SYSTEM_ERROR", "ACQ.CONTEXT_INCONSISTENT");
     private static final Set<String> VERIFY_FIRST_REFUND_SUB_CODES = Set.of(
             "ACQ.TRADE_HAS_CLOSE", "ACQ.TRADE_HAS_FINISHED", "ACQ.REFUND_AMT_HAS_EXCEED_STILL_REFUNDABLE_AMT");
+    private static final Set<String> AGREEMENT_UNBOUND_SUB_CODES = Set.of(
+            "ACQ.USER_NOT_SIGN",
+            "ACQ.AGREEMENT_NOT_EXIST",
+            "ACQ.AGREEMENT_INVALID",
+            "ACQ.AGREEMENT_STATUS_ERROR",
+            "ACQ.USER_AGREEMENT_NOT_EXIST",
+            "USER_AGREEMENT_NOT_EXIST",
+            "AGREEMENT_NOT_EXIST",
+            "USER_NOT_SIGN",
+            "AGREEMENT_NOT_SIGNED",
+            "UNSIGN_ERROR_NOT_SIGN");
+    private static final Set<String> RETRYABLE_CHARGE_SUB_CODES = Set.of(
+            "ACQ.SYSTEM_ERROR", "ACQ.CONTEXT_INCONSISTENT", "ACQ.TRADE_STATUS_ERROR");
 
     private final BillingProperties properties;
     private volatile AlipayClient cachedClient;
 
+    @Autowired
     public AlipayPaymentGateway(BillingProperties properties) {
         this.properties = properties;
+        validateProxyIfPresent();
+    }
+
+    /** 单测注入替身客户端用构造器。 */
+    AlipayPaymentGateway(BillingProperties properties, AlipayClient clientOverride) {
+        this.properties = properties;
+        this.cachedClient = clientOverride;
         validateProxyIfPresent();
     }
 
@@ -116,6 +166,18 @@ public class AlipayPaymentGateway implements PaymentGateway {
                 && hasText(cfg.getAppId())
                 && hasText(cfg.getPrivateKey())
                 && hasText(cfg.getAlipayPublicKey());
+    }
+
+    @Override
+    public boolean isAutoRenewEnabled() {
+        return isCheckoutEnabled()
+                && properties.getAutoRenew().isEnabled()
+                && properties.getProviders().getAlipay().isAutoRenewEnabled();
+    }
+
+    @Override
+    public String autoRenewSignMode() {
+        return SIGN_MODE_SIGN_THEN_PAY;
     }
 
     @Override
@@ -160,6 +222,55 @@ public class AlipayPaymentGateway implements PaymentGateway {
     }
 
     @Override
+    public GatewaySubscriptionCheckoutResult createSubscriptionCheckout(GatewaySubscriptionCheckoutCommand command) {
+        BillingProperties.Alipay cfg = properties.getProviders().getAlipay();
+        AlipayUserAgreementPageSignRequest request = buildAgreementPageSignRequest(command, cfg);
+        try {
+            AlipayUserAgreementPageSignResponse response = client().pageExecute(request, "GET");
+            if (response == null || !response.isSuccess() || !hasText(response.getBody())) {
+                log.warn("alipay_agreement_sign_failed orderNo={} subNo={} code={} subCode={}",
+                        command.orderNo(), command.subscriptionNo(),
+                        response == null ? null : response.getCode(),
+                        response == null ? null : response.getSubCode());
+                throw new ClientException(BillingErrorCodeEnum.BILLING_GATEWAY_ERROR);
+            }
+            return new GatewaySubscriptionCheckoutResult(
+                    command.subscriptionNo(), null, CheckoutType.REDIRECT_URL, response.getBody());
+        } catch (AlipayApiException ex) {
+            log.warn("alipay_agreement_sign_exception orderNo={} subNo={} errCode={}",
+                    command.orderNo(), command.subscriptionNo(), ex.getErrCode(), ex);
+            throw new ClientException("支付宝创建周期扣款签约链接失败", ex, BillingErrorCodeEnum.BILLING_GATEWAY_ERROR);
+        }
+    }
+
+    static AlipayUserAgreementPageSignRequest buildAgreementPageSignRequest(
+            GatewaySubscriptionCheckoutCommand command,
+            BillingProperties.Alipay cfg) {
+        AlipayUserAgreementPageSignRequest request = new AlipayUserAgreementPageSignRequest();
+        request.setReturnUrl(command.returnUrl());
+        request.setNotifyUrl(command.notifyUrl());
+
+        AccessParams accessParams = new AccessParams();
+        accessParams.setChannel(PC_SIGN_ACCESS_CHANNEL);
+
+        PeriodRuleParams periodRuleParams = new PeriodRuleParams();
+        periodRuleParams.setPeriodType("MONTH");
+        periodRuleParams.setPeriod(1L);
+        periodRuleParams.setExecuteTime(command.alipayExecuteDate().format(DateTimeFormatter.ISO_LOCAL_DATE));
+        periodRuleParams.setSingleAmount(BillingMoneyConverter.minorToMajorString(command.recurringAmountMinor()));
+
+        AlipayUserAgreementPageSignModel model = new AlipayUserAgreementPageSignModel();
+        model.setPersonalProductCode(cfg.getAutoRenewPersonalProductCode());
+        model.setProductCode(cfg.getAutoRenewProductCode());
+        model.setSignScene(cfg.getSignScene());
+        model.setExternalAgreementNo(command.subscriptionNo());
+        model.setAccessParams(accessParams);
+        model.setPeriodRuleParams(periodRuleParams);
+        request.setBizModel(model);
+        return request;
+    }
+
+    @Override
     public GatewayWebhookEvent parseAndVerifyWebhook(GatewayWebhookRequest request) {
         if (!isSettlementConfigured()) {
             throw new WebhookVerificationException(400, "PROVIDER_NOT_CONFIGURED", "支付宝未配置结算凭据");
@@ -185,18 +296,32 @@ public class AlipayPaymentGateway implements PaymentGateway {
         if (!verified) {
             throw new WebhookVerificationException(400, "INVALID_SIGNATURE", "支付宝异步通知签名校验失败");
         }
+        return normalizeVerifiedParams(params, cfg, currency());
+    }
 
+    /** 验签通过后按 notify_type 分流协议通知（无 seller_id）与交易通知（校验 seller_id）。 */
+    static GatewayWebhookEvent normalizeVerifiedParams(Map<String, String> params,
+                                                       BillingProperties.Alipay cfg,
+                                                       BillingCurrency currency) {
         String appId = params.get("app_id");
         if (!cfg.getAppId().trim().equals(appId)) {
             throw new WebhookVerificationException(400, "APP_ID_MISMATCH", "支付宝 app_id 与当前配置不匹配");
         }
-        if (hasText(cfg.getSellerId()) && !cfg.getSellerId().trim().equals(params.get("seller_id"))) {
-            throw new WebhookVerificationException(400, "SELLER_ID_MISMATCH", "支付宝 seller_id 与当前配置不匹配");
-        }
-
         String notifyId = params.get("notify_id");
         if (!hasText(notifyId)) {
             throw new WebhookVerificationException(400, "MISSING_NOTIFY_ID", "支付宝通知缺少 notify_id");
+        }
+
+        String notifyType = blankToNull(params.get("notify_type"));
+        if (NOTIFY_TYPE_USER_SIGN.equalsIgnoreCase(notifyType)) {
+            return buildAgreementSignEvent(notifyId.trim(), params);
+        }
+        if (NOTIFY_TYPE_USER_UNSIGN.equalsIgnoreCase(notifyType)) {
+            return buildAgreementUnsignEvent(notifyId.trim(), params);
+        }
+
+        if (hasText(cfg.getSellerId()) && !cfg.getSellerId().trim().equals(params.get("seller_id"))) {
+            throw new WebhookVerificationException(400, "SELLER_ID_MISMATCH", "支付宝 seller_id 与当前配置不匹配");
         }
 
         String tradeStatus = params.getOrDefault("trade_status", "");
@@ -216,6 +341,7 @@ public class AlipayPaymentGateway implements PaymentGateway {
         LocalDateTime paidAt = parseAlipayTime(params.get("gmt_payment"));
 
         Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("notifyType", notifyType);
         summary.put("tradeStatus", tradeStatus);
         summary.put("outTradeNo", outTradeNo);
         summary.put("tradeNo", tradeNo);
@@ -230,9 +356,277 @@ public class AlipayPaymentGateway implements PaymentGateway {
                 outTradeNo,
                 tradeNo,
                 paidAmountMinor,
-                action == GatewayWebhookAction.PAID ? currency().name() : null,
+                action == GatewayWebhookAction.PAID ? currency.name() : null,
                 paidAt,
                 JSON.toJSONString(summary));
+    }
+
+    private static GatewayWebhookEvent buildAgreementSignEvent(String notifyId, Map<String, String> params) {
+        String externalAgreementNo = blankToNull(params.get("external_agreement_no"));
+        String agreementNo = blankToNull(params.get("agreement_no"));
+        String status = blankToNull(params.get("status"));
+        String customerId = blankToNull(params.get("alipay_user_id"));
+        if (customerId == null) {
+            customerId = blankToNull(params.get("alipay_open_id"));
+        }
+        LocalDateTime signTime = parseAlipayTime(params.get("sign_time"));
+        boolean activeSign = (status == null || "NORMAL".equalsIgnoreCase(status)) && agreementNo != null;
+        GatewayWebhookAction action = activeSign
+                ? GatewayWebhookAction.SUBSCRIPTION_SIGNED : GatewayWebhookAction.IGNORED;
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("notifyType", NOTIFY_TYPE_USER_SIGN);
+        summary.put("externalAgreementNo", externalAgreementNo);
+        summary.put("agreementNo", agreementNo);
+        summary.put("status", status);
+        summary.put("signTime", params.get("sign_time"));
+
+        GatewaySubscriptionWebhookData subData = new GatewaySubscriptionWebhookData(
+                externalAgreementNo,
+                agreementNo,
+                customerId,
+                null,
+                null,
+                null,
+                null,
+                null,
+                status == null ? "NORMAL" : status,
+                null,
+                null);
+
+        return new GatewayWebhookEvent(
+                notifyId,
+                NOTIFY_TYPE_USER_SIGN,
+                action,
+                null,
+                externalAgreementNo,
+                null,
+                null,
+                null,
+                signTime,
+                JSON.toJSONString(summary),
+                subData);
+    }
+
+    private static GatewayWebhookEvent buildAgreementUnsignEvent(String notifyId, Map<String, String> params) {
+        String externalAgreementNo = blankToNull(params.get("external_agreement_no"));
+        String agreementNo = blankToNull(params.get("agreement_no"));
+        String status = blankToNull(params.get("status"));
+        String customerId = blankToNull(params.get("alipay_user_id"));
+        if (customerId == null) {
+            customerId = blankToNull(params.get("alipay_open_id"));
+        }
+        LocalDateTime unsignTime = parseAlipayTime(params.get("unsign_time"));
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("notifyType", NOTIFY_TYPE_USER_UNSIGN);
+        summary.put("externalAgreementNo", externalAgreementNo);
+        summary.put("agreementNo", agreementNo);
+        summary.put("status", status == null ? "UNSIGN" : status);
+        summary.put("unsignTime", params.get("unsign_time"));
+
+        GatewaySubscriptionWebhookData subData = new GatewaySubscriptionWebhookData(
+                externalAgreementNo,
+                agreementNo,
+                customerId,
+                null,
+                null,
+                null,
+                null,
+                null,
+                status == null ? "UNSIGN" : status,
+                null,
+                null);
+
+        return new GatewayWebhookEvent(
+                notifyId,
+                NOTIFY_TYPE_USER_UNSIGN,
+                GatewayWebhookAction.SUBSCRIPTION_DELETED,
+                null,
+                externalAgreementNo,
+                null,
+                null,
+                null,
+                unsignTime,
+                JSON.toJSONString(summary),
+                subData);
+    }
+
+    @Override
+    public GatewayAgreementQueryResult queryAgreement(String subscriptionNo, String providerSubscriptionId) {
+        BillingProperties.Alipay cfg = properties.getProviders().getAlipay();
+        AlipayUserAgreementQueryRequest request = new AlipayUserAgreementQueryRequest();
+        AlipayUserAgreementQueryModel model = new AlipayUserAgreementQueryModel();
+        model.setPersonalProductCode(cfg.getAutoRenewPersonalProductCode());
+        model.setSignScene(cfg.getSignScene());
+        if (hasText(providerSubscriptionId)) {
+            model.setAgreementNo(providerSubscriptionId.trim());
+        } else {
+            model.setExternalAgreementNo(subscriptionNo);
+        }
+        request.setBizModel(model);
+
+        try {
+            AlipayUserAgreementQueryResponse response = client().execute(request);
+            if (response == null) {
+                throw new ServerException(BillingErrorCodeEnum.BILLING_SYNC_FAILED);
+            }
+            return parseAgreementQueryResponse(response);
+        } catch (AlipayApiException ex) {
+            log.warn("alipay_agreement_query_exception subNo={} errCode={}", subscriptionNo, ex.getErrCode(), ex);
+            throw new ServerException("查询支付宝免密协议失败", ex, BillingErrorCodeEnum.BILLING_SYNC_FAILED);
+        }
+    }
+
+    static GatewayAgreementQueryResult parseAgreementQueryResponse(AlipayUserAgreementQueryResponse response) {
+        if (!isAlipayApiSuccess(response)) {
+            String subCode = blankToNull(response.getSubCode());
+            if (subCode != null && AGREEMENT_UNBOUND_SUB_CODES.contains(subCode)) {
+                return new GatewayAgreementQueryResult(
+                        GatewayAgreementQueryResult.AgreementState.NOT_FOUND,
+                        null, null, null, null, null, subCode);
+            }
+            throw new ServerException(BillingErrorCodeEnum.BILLING_SYNC_FAILED);
+        }
+        String status = blankToNull(response.getStatus());
+        GatewayAgreementQueryResult.AgreementState state;
+        if ("NORMAL".equalsIgnoreCase(status)) {
+            state = GatewayAgreementQueryResult.AgreementState.ACTIVE;
+        } else if ("UNSIGN".equalsIgnoreCase(status) || "STOP".equalsIgnoreCase(status)) {
+            state = GatewayAgreementQueryResult.AgreementState.CANCELED;
+        } else {
+            state = GatewayAgreementQueryResult.AgreementState.NOT_FOUND;
+        }
+        String customerId = blankToNull(response.getPrincipalId());
+        if (customerId == null) {
+            customerId = blankToNull(response.getPrincipalOpenId());
+        }
+        return new GatewayAgreementQueryResult(
+                state,
+                blankToNull(response.getAgreementNo()),
+                customerId,
+                null,
+                null,
+                null,
+                status);
+    }
+
+    @Override
+    public GatewayRecurringChargeResult chargeRecurring(GatewayRecurringChargeCommand command) {
+        BillingProperties.Alipay cfg = properties.getProviders().getAlipay();
+        AlipayTradePayRequest request = new AlipayTradePayRequest();
+        if (hasText(command.notifyUrl())) {
+            request.setNotifyUrl(command.notifyUrl());
+        }
+
+        AgreementParams agreementParams = new AgreementParams();
+        agreementParams.setAgreementNo(command.providerSubscriptionId());
+
+        AlipayTradePayModel model = new AlipayTradePayModel();
+        model.setOutTradeNo(command.orderNo());
+        model.setProductCode(cfg.getAutoRenewProductCode());
+        model.setSubject(command.subject());
+        model.setTotalAmount(BillingMoneyConverter.minorToMajorString(command.amountMinor()));
+        model.setAgreementParams(agreementParams);
+        if (hasText(cfg.getSellerId())) {
+            model.setSellerId(cfg.getSellerId().trim());
+        }
+        request.setBizModel(model);
+
+        try {
+            AlipayTradePayResponse response = client().execute(request);
+            return classifyTradePayResponse(response, command, currency());
+        } catch (AlipayApiException ex) {
+            log.warn("alipay_recurring_charge_exception orderNo={} subNo={} errCode={}",
+                    command.orderNo(), command.subscriptionNo(), ex.getErrCode(), ex);
+            return GatewayRecurringChargeResult.unknownPendingQuery(
+                    hasText(ex.getErrCode()) ? ex.getErrCode() : "ALIPAY_API_EXCEPTION",
+                    truncate(ex.getErrMsg(), 200));
+        }
+    }
+
+    static GatewayRecurringChargeResult classifyTradePayResponse(AlipayTradePayResponse response,
+                                                                 GatewayRecurringChargeCommand command,
+                                                                 BillingCurrency currency) {
+        if (response == null) {
+            return GatewayRecurringChargeResult.unknownPendingQuery("ALIPAY_NULL_RESPONSE", "支付宝扣款应答为空");
+        }
+        // AlipayResponse.isSuccess() 仅判断 subCode 为空；10003（处理中）等非 10000 网关码同样无 subCode，必须优先识别。
+        if ("10003".equals(blankToNull(response.getCode()))) {
+            return GatewayRecurringChargeResult.unknownPendingQuery("10003", "支付宝扣款处理中，待查单核实");
+        }
+        if (isAlipayApiSuccess(response)) {
+            long paidMinor = command.amountMinor();
+            if (hasText(response.getTotalAmount())) {
+                paidMinor = BillingMoneyConverter.majorStringToMinorExact(response.getTotalAmount());
+            }
+            return GatewayRecurringChargeResult.paid(
+                    blankToNull(response.getTradeNo()),
+                    null,
+                    paidMinor,
+                    currency.name(),
+                    toLocalDateTime(response.getGmtPayment()),
+                    null,
+                    null);
+        }
+        String subCode = blankToNull(response.getSubCode());
+        String subMsg = truncate(response.getSubMsg(), 200);
+        if (subCode != null && AGREEMENT_UNBOUND_SUB_CODES.contains(subCode)) {
+            return GatewayRecurringChargeResult.unboundOnProvider(subCode, subMsg);
+        }
+        // ACQ.TRADE_HAS_SUCCESS / ACQ.TRADE_HAS_CLOSE 表示同商户单号已在支付宝侧落定，必须先走查单核实严禁直接误杀关单。
+        if ("ACQ.TRADE_HAS_SUCCESS".equals(subCode) || "ACQ.TRADE_HAS_CLOSE".equals(subCode)) {
+            return GatewayRecurringChargeResult.unknownPendingQuery(subCode, subMsg);
+        }
+        if ("ACQ.BEYOND_PAY_RESTRICTION".equals(subCode)) {
+            log.error("alipay_recurring_charge_beyond_pay_restriction orderNo={} subNo={} amountMinor={} subMsg={}",
+                    command.orderNo(), command.subscriptionNo(), command.amountMinor(), subMsg);
+            return GatewayRecurringChargeResult.failedPayment(subCode, subMsg);
+        }
+        if (subCode == null || RETRYABLE_CHARGE_SUB_CODES.contains(subCode) || isRetryableSubCode(subCode)) {
+            return GatewayRecurringChargeResult.unknownPendingQuery(
+                    subCode == null ? "ALIPAY_UNKNOWN" : subCode, subMsg);
+        }
+        return GatewayRecurringChargeResult.failedPayment(subCode, subMsg);
+    }
+
+    @Override
+    public GatewayUnbindResult unbindSubscription(GatewayUnbindCommand command) {
+        BillingProperties.Alipay cfg = properties.getProviders().getAlipay();
+        AlipayUserAgreementUnsignRequest request = new AlipayUserAgreementUnsignRequest();
+        AlipayUserAgreementUnsignModel model = new AlipayUserAgreementUnsignModel();
+        model.setPersonalProductCode(cfg.getAutoRenewPersonalProductCode());
+        model.setSignScene(cfg.getSignScene());
+        if (hasText(command.providerSubscriptionId())) {
+            model.setAgreementNo(command.providerSubscriptionId().trim());
+        } else {
+            model.setExternalAgreementNo(command.subscriptionNo());
+        }
+        request.setBizModel(model);
+
+        try {
+            AlipayUserAgreementUnsignResponse response = client().execute(request);
+            if (response == null) {
+                return GatewayUnbindResult.retryableError("ALIPAY_NULL_RESPONSE", "支付宝解约应答为空");
+            }
+            if (isAlipayApiSuccess(response)) {
+                return GatewayUnbindResult.confirmed();
+            }
+            String subCode = blankToNull(response.getSubCode());
+            if (subCode != null && AGREEMENT_UNBOUND_SUB_CODES.contains(subCode)) {
+                return GatewayUnbindResult.alreadyUnbound();
+            }
+            log.warn("alipay_agreement_unsign_failed subNo={} code={} subCode={}",
+                    command.subscriptionNo(), response.getCode(), subCode);
+            return GatewayUnbindResult.retryableError(
+                    subCode == null ? "ALIPAY_UNSIGN_FAILED" : subCode, truncate(response.getSubMsg(), 200));
+        } catch (AlipayApiException ex) {
+            log.warn("alipay_agreement_unsign_exception subNo={} errCode={}",
+                    command.subscriptionNo(), ex.getErrCode(), ex);
+            return GatewayUnbindResult.retryableError(
+                    hasText(ex.getErrCode()) ? ex.getErrCode() : "ALIPAY_API_EXCEPTION",
+                    truncate(ex.getErrMsg(), 200));
+        }
     }
 
     @Override
@@ -250,7 +644,7 @@ public class AlipayPaymentGateway implements PaymentGateway {
             if (response == null) {
                 throw new ServerException(BillingErrorCodeEnum.BILLING_SYNC_FAILED);
             }
-            if (!response.isSuccess()) {
+            if (!isAlipayApiSuccess(response)) {
                 if ("ACQ.TRADE_NOT_EXIST".equals(response.getSubCode())) {
                     return new GatewayOrderQueryResult(
                             GatewayPaymentState.NOT_FOUND, null, null, null, null, response.getSubCode());
@@ -290,7 +684,7 @@ public class AlipayPaymentGateway implements PaymentGateway {
             if (response == null) {
                 return GatewayCloseOutcome.FAILED;
             }
-            if (response.isSuccess()) {
+            if (isAlipayApiSuccess(response)) {
                 return GatewayCloseOutcome.CLOSED_CONFIRMED;
             }
             String subCode = response.getSubCode();
@@ -344,7 +738,7 @@ public class AlipayPaymentGateway implements PaymentGateway {
         GatewayRefundResult queried = queryRefund(new GatewayRefundQueryCommand(
                 command.orderNo(), command.targetProviderTradeNo(), command.refundNo(),
                 blankToNull(response.getRefundSettlementId()), command.refundAmountMinor()));
-        if (queried.state() == GatewayRefundState.SUCCEEDED) {
+        if (queried.state() == GatewayRefundState.SUCCEEDED || queried.state() == GatewayRefundState.FAILED_TERMINAL) {
             return queried;
         }
         if (classified.action() == AlipayRefundAction.VERIFY_FUND_CHANGE_N) {
@@ -385,7 +779,7 @@ public class AlipayPaymentGateway implements PaymentGateway {
 
     static AlipayRefundClassification classifyRefundResponse(AlipayTradeRefundResponse response,
                                                              long expectedAmountMinor) {
-        if (response.isSuccess()) {
+        if (isAlipayApiSuccess(response)) {
             if ("Y".equalsIgnoreCase(response.getFundChange())) {
                 if (hasText(response.getRefundFee())) {
                     long actualMinor = BillingMoneyConverter.majorStringToMinorExact(response.getRefundFee());
@@ -418,7 +812,7 @@ public class AlipayPaymentGateway implements PaymentGateway {
 
     static GatewayRefundResult parseRefundQueryResponse(AlipayTradeFastpayRefundQueryResponse response,
                                                         long expectedAmountMinor) {
-        if (!response.isSuccess()) {
+        if (!isAlipayApiSuccess(response)) {
             String subCode = blankToNull(response.getSubCode());
             if (isRetryableSubCode(subCode)) {
                 throw new ServerException(BillingErrorCodeEnum.BILLING_SYNC_FAILED);
@@ -564,6 +958,12 @@ public class AlipayPaymentGateway implements PaymentGateway {
             return null;
         }
         return LocalDateTime.ofInstant(date.toInstant(), SHANGHAI);
+    }
+
+    private static boolean isAlipayApiSuccess(com.alipay.api.AlipayResponse response) {
+        return response != null
+                && "10000".equals(blankToNull(response.getCode()))
+                && response.isSuccess();
     }
 
     private static boolean hasText(String value) {

@@ -301,6 +301,105 @@ class TenantPlanFulfillmentServiceTest {
                         "BO_BR_RACE", 303L, null, null, null, null, null, "LATE")));
     }
 
+    @Test
+    void updatePlanGraceUntilGuardsNonNullWritesAgainstDowngradedOrNonPastDueTenants() {
+        com.yonagi.verse.modules.tenant.api.TenantPlanSubscriptionReadPort readPort =
+                mock(com.yonagi.verse.modules.tenant.api.TenantPlanSubscriptionReadPort.class);
+        TenantPlanFulfillmentService guarded = new TenantPlanFulfillmentService(
+                tenantMapper, fulfillmentMapper, activityRecorder, rateLimitInvalidator,
+                new SimpleMeterRegistry(), readPort);
+        LocalDateTime grace = LocalDateTime.of(2026, 3, 4, 10, 0);
+
+        // 1. 已降级为 FREE 的租户禁止被迟到 webhook 写回非空 plan_grace_until（B-11）
+        when(tenantMapper.selectTenantForFulfillmentUpdate(401L))
+                .thenReturn(activeTeamTenant(401L, "FREE", 5L, null));
+        guarded.updatePlanGraceUntil(401L, grace);
+        verify(tenantMapper, never()).updatePlanGraceUntil(eq(401L), any());
+
+        // 2. 仍为付费租户但当前订阅已非 PAST_DUE（如已恢复 ACTIVE 或解约）禁止写回宽限期
+        when(tenantMapper.selectTenantForFulfillmentUpdate(402L))
+                .thenReturn(activeTeamTenant(402L, "STANDARD", 3L, LocalDateTime.of(2026, 3, 1, 10, 0)));
+        when(readPort.hasPastDueAutoRenewal(402L)).thenReturn(false);
+        guarded.updatePlanGraceUntil(402L, grace);
+        verify(tenantMapper, never()).updatePlanGraceUntil(eq(402L), any());
+
+        // 3. 活跃付费团队租户且存在 PAST_DUE 自动续费 -> 持锁正常写入
+        when(readPort.hasPastDueAutoRenewal(402L)).thenReturn(true);
+        guarded.updatePlanGraceUntil(402L, grace);
+        verify(tenantMapper).updatePlanGraceUntil(402L, grace);
+
+        // 4. 清空宽限期（graceUntil == null）直接执行不依赖 PAST_DUE 状态
+        guarded.updatePlanGraceUntil(403L, null);
+        verify(tenantMapper).updatePlanGraceUntil(403L, null);
+
+        // 5. null tenantId / 缺失租户 / 非活跃 / 已删除 / PERSONAL / 无到期时间 / 无 readPort
+        guarded.updatePlanGraceUntil(null, grace);
+        when(tenantMapper.selectTenantForFulfillmentUpdate(404L)).thenReturn(null);
+        guarded.updatePlanGraceUntil(404L, grace);
+
+        TenantDO disabled = activeTeamTenant(405L, "STANDARD", 1L, LocalDateTime.of(2026, 3, 1, 10, 0));
+        disabled.setStatus(0);
+        when(tenantMapper.selectTenantForFulfillmentUpdate(405L)).thenReturn(disabled);
+        guarded.updatePlanGraceUntil(405L, grace);
+
+        TenantDO deleted = activeTeamTenant(406L, "STANDARD", 1L, LocalDateTime.of(2026, 3, 1, 10, 0));
+        deleted.setDelFlag(1);
+        when(tenantMapper.selectTenantForFulfillmentUpdate(406L)).thenReturn(deleted);
+        guarded.updatePlanGraceUntil(406L, grace);
+
+        TenantDO personal = activeTeamTenant(407L, "STANDARD", 1L, LocalDateTime.of(2026, 3, 1, 10, 0));
+        personal.setType("PERSONAL");
+        when(tenantMapper.selectTenantForFulfillmentUpdate(407L)).thenReturn(personal);
+        guarded.updatePlanGraceUntil(407L, grace);
+
+        when(tenantMapper.selectTenantForFulfillmentUpdate(408L))
+                .thenReturn(activeTeamTenant(408L, "STANDARD", 1L, null));
+        guarded.updatePlanGraceUntil(408L, grace);
+
+        verify(tenantMapper, never()).updatePlanGraceUntil(eq(404L), any());
+        verify(tenantMapper, never()).updatePlanGraceUntil(eq(405L), any());
+        verify(tenantMapper, never()).updatePlanGraceUntil(eq(406L), any());
+        verify(tenantMapper, never()).updatePlanGraceUntil(eq(407L), any());
+        verify(tenantMapper, never()).updatePlanGraceUntil(eq(408L), any());
+
+        // 无 subscriptionReadPort 注入时，活跃付费团队租户直接写入宽限期
+        when(tenantMapper.selectTenantForFulfillmentUpdate(409L))
+                .thenReturn(activeTeamTenant(409L, "STANDARD", 1L, LocalDateTime.of(2026, 3, 1, 10, 0)));
+        service.updatePlanGraceUntil(409L, grace);
+        verify(tenantMapper).updatePlanGraceUntil(409L, grace);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void coversSpringProviderConstructorFindPlanExpireAtAndResolveEffectiveExpireAt() {
+        org.springframework.beans.factory.ObjectProvider<
+                com.yonagi.verse.modules.tenant.api.TenantPlanSubscriptionReadPort> provider =
+                mock(org.springframework.beans.factory.ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(null);
+        TenantPlanFulfillmentService fromProvider = new TenantPlanFulfillmentService(
+                tenantMapper, fulfillmentMapper, activityRecorder, rateLimitInvalidator,
+                new SimpleMeterRegistry(), provider);
+        TenantPlanFulfillmentService fromNullProvider = new TenantPlanFulfillmentService(
+                tenantMapper, fulfillmentMapper, activityRecorder, rateLimitInvalidator,
+                new SimpleMeterRegistry(),
+                (org.springframework.beans.factory.ObjectProvider<
+                        com.yonagi.verse.modules.tenant.api.TenantPlanSubscriptionReadPort>) null);
+
+        // findPlanExpireAt
+        assertNull(fromProvider.findPlanExpireAt(null));
+        LocalDateTime exp = LocalDateTime.of(2026, 6, 1, 0, 0);
+        when(tenantMapper.selectPlanExpireAt(500L)).thenReturn(exp);
+        assertEquals(exp, fromNullProvider.findPlanExpireAt(500L));
+
+        // resolveEffectiveExpireAt 全部 4 个组合分支
+        LocalDateTime t1 = LocalDateTime.of(2026, 5, 1, 0, 0);
+        LocalDateTime t2 = LocalDateTime.of(2026, 5, 15, 0, 0);
+        assertEquals(t1, TenantPlanFulfillmentService.resolveEffectiveExpireAt(t1, null));
+        assertEquals(t2, TenantPlanFulfillmentService.resolveEffectiveExpireAt(null, t2));
+        assertEquals(t2, TenantPlanFulfillmentService.resolveEffectiveExpireAt(t1, t2));
+        assertEquals(t2, TenantPlanFulfillmentService.resolveEffectiveExpireAt(t2, t1));
+    }
+
     private TenantDO activeTeamTenant(Long tenantId, String planTier, Long version, LocalDateTime expireAt) {
         TenantDO tenant = new TenantDO();
         tenant.setTenantId(tenantId);

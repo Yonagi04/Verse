@@ -420,6 +420,8 @@
                             <includeResources>false</includeResources>
                             <includeTestResources>false</includeTestResources>
                             <linkXRef>false</linkXRef>
+                            <!-- 显式使用内置 Doxia xhtml markup 输出，避免独立运行报表目标时向中央仓库解析不存在的父 POM site.xml 触发 429 -->
+                            <outputFormat>xhtml</outputFormat>
                         </configuration>
                     </plugin>
                     <plugin>
@@ -447,6 +449,8 @@
                             <analysisCache>false</analysisCache>
                             <skipPmdError>false</skipPmdError>
                             <linkXRef>false</linkXRef>
+                            <!-- 同 Checkstyle：走 markup 输出，只生成目标 XML 与轻量 xhtml，不解析父 POM site descriptor 与站点皮肤 -->
+                            <outputFormat>xhtml</outputFormat>
                         </configuration>
                     </plugin>
                 </plugins>

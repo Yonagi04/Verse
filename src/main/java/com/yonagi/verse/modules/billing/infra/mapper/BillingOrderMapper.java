@@ -16,10 +16,11 @@ import java.util.List;
 @Mapper
 public interface BillingOrderMapper extends BaseMapper<BillingOrderDO> {
 
-    /** 订单表显式列清单（排除生成列 active_tenant_id）。 */
-    String COLUMNS = "id, order_no, tenant_id, operator_id, client_request_id, order_type, from_plan_tier, "
-            + "target_plan_tier, billing_cycle, expected_plan_version, provider, currency, amount_minor, "
-            + "paid_amount_minor, status, provider_session_id, provider_trade_no, checkout_type, checkout_payload, "
+    /** 订单表显式列清单（排除生成列 active_tenant_id 与 settled_cycle_key）。 */
+    String COLUMNS = "id, order_no, tenant_id, operator_id, client_request_id, order_type, order_source, "
+            + "subscription_no, cycle_seq, from_plan_tier, target_plan_tier, billing_cycle, expected_plan_version, "
+            + "provider, currency, amount_minor, original_amount_minor, discount_code, paid_amount_minor, status, "
+            + "provider_session_id, provider_trade_no, provider_invoice_id, checkout_type, checkout_payload, "
             + "expires_at, paid_at, fulfilled_at, closed_at, failure_code, retry_count, next_retry_at, version, "
             + "create_time, update_time";
 
@@ -49,14 +50,40 @@ public interface BillingOrderMapper extends BaseMapper<BillingOrderDO> {
     BillingOrderDO selectByProviderAndSession(@Param("provider") String provider,
                                               @Param("providerSessionId") String providerSessionId);
 
+    /** 按渠道与渠道发票 ID 定位订单（Stripe invoice.paid 幂等定位，走 uk_provider_invoice）。 */
+    @Select("SELECT " + COLUMNS + " FROM t_billing_order "
+            + "WHERE provider = #{provider} AND provider_invoice_id = #{providerInvoiceId} LIMIT 1")
+    BillingOrderDO selectByProviderAndInvoiceId(@Param("provider") String provider,
+                                                @Param("providerInvoiceId") String providerInvoiceId);
+
+    /** 查询指定订阅在指定周期内是否仍有在途订单（INIT / PENDING / PAID，供宽限期终结与降级前守卫，走 idx_subscription_cycle）。 */
+    @Select("SELECT " + COLUMNS + " FROM t_billing_order "
+            + "WHERE subscription_no = #{subscriptionNo} AND cycle_seq = #{cycleSeq} "
+            + "AND status IN ('INIT', 'PENDING', 'PAID') ORDER BY id DESC LIMIT 1")
+    BillingOrderDO selectInFlightCycleOrder(@Param("subscriptionNo") String subscriptionNo,
+                                            @Param("cycleSeq") int cycleSeq);
+
+    /** 查询指定租户是否存在任意在途自动续费订单（INIT / PENDING / PAID，供到期降级守卫使用）。 */
+    @Select("SELECT COUNT(*) FROM t_billing_order "
+            + "WHERE tenant_id = #{tenantId} AND order_source IN ('AUTO_RENEW_INITIAL', 'AUTO_RENEW_CYCLE') "
+            + "AND status IN ('INIT', 'PENDING', 'PAID')")
+    int countInFlightAutoRenewByTenant(@Param("tenantId") Long tenantId);
+
+    /** 补写渠道发票 ID（幂等，仅原值为 NULL 时回写）。 */
+    @Update("UPDATE t_billing_order SET provider_invoice_id = #{providerInvoiceId} "
+            + "WHERE order_no = #{orderNo} AND provider_invoice_id IS NULL")
+    int fillProviderInvoiceIdIfAbsent(@Param("orderNo") String orderNo,
+                                      @Param("providerInvoiceId") String providerInvoiceId);
+
     /** 统计租户订单总数。 */
     @Select("SELECT COUNT(*) FROM t_billing_order WHERE tenant_id = #{tenantId}")
     long countByTenant(@Param("tenantId") Long tenantId);
 
     /** 分页查询租户订单列表（走 idx_tenant_create_id 倒序扫描，不加载大字段 checkout_payload）。 */
-    @Select("SELECT id, order_no, tenant_id, operator_id, client_request_id, order_type, from_plan_tier, "
-            + "target_plan_tier, billing_cycle, expected_plan_version, provider, currency, amount_minor, "
-            + "paid_amount_minor, status, provider_session_id, provider_trade_no, checkout_type, "
+    @Select("SELECT id, order_no, tenant_id, operator_id, client_request_id, order_type, order_source, "
+            + "subscription_no, cycle_seq, from_plan_tier, target_plan_tier, billing_cycle, expected_plan_version, "
+            + "provider, currency, amount_minor, original_amount_minor, discount_code, paid_amount_minor, status, "
+            + "provider_session_id, provider_trade_no, provider_invoice_id, checkout_type, "
             + "expires_at, paid_at, fulfilled_at, closed_at, failure_code, retry_count, next_retry_at, version, "
             + "create_time, update_time "
             + "FROM t_billing_order WHERE tenant_id = #{tenantId} "

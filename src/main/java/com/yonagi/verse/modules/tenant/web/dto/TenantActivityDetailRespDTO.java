@@ -49,4 +49,8 @@ public class TenantActivityDetailRespDTO {
     private String orderNo;
     /** 生效后的租户套餐到期时间。 */
     private String planExpireAt;
+    /** 关联自动续费订阅号。 */
+    private String subscriptionNo;
+    /** 降级、解绑或扣款失败原因码。 */
+    private String reason;
 }

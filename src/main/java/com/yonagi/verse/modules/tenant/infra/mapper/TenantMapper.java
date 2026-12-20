@@ -27,6 +27,12 @@ public interface TenantMapper extends BaseMapper<TenantDO> {
             + "WHERE m.tenant_id=#{tenantId} AND m.user_id=#{userId} AND m.left_at IS NULL AND u.status=1 AND u.del_flag=0 LIMIT 1")
     String recipientRole(@Param("tenantId") Long tenantId, @Param("userId") Long userId);
 
+    /** 列出租户内全部未退出且账号状态正常（未注销）的管理员及超级管理员用户 ID。 */
+    @Select("SELECT m.user_id FROM t_user_tenant m JOIN t_user u ON u.user_id = m.user_id "
+            + "WHERE m.tenant_id = #{tenantId} AND m.left_at IS NULL AND m.role IN ('ADMIN', 'SUPER_ADMIN') "
+            + "AND u.status = 1 AND u.del_flag = 0 ORDER BY m.user_id ASC")
+    List<Long> selectActiveAdminUserIds(@Param("tenantId") Long tenantId);
+
     /** 所有者与超级管理员在同一事务中交接，旧所有者不匹配时拒绝写入。 */
     @Update("""
             UPDATE t_tenant SET owner_id = #{targetId}
@@ -88,9 +94,9 @@ public interface TenantMapper extends BaseMapper<TenantDO> {
             + "AND plan_tier = 'FREE' AND status = 1 AND del_flag = 0")
     long countOwnedFreeTeamTenants(@Param("ownerId") Long ownerId);
 
-    /** 按乐观版本号原子升级团队租户套餐等级。 */
+    /** 按乐观版本号原子升级团队租户套餐等级（免支付直连升级清空原付费到期日与宽限期，防止后续误降级）。 */
     @Update("UPDATE t_tenant SET plan_tier = #{targetPlan}, plan_version = #{nextVersion}, "
-            + "plan_updated_at = #{updatedAt} "
+            + "plan_updated_at = #{updatedAt}, plan_expire_at = NULL, plan_grace_until = NULL "
             + "WHERE tenant_id = #{tenantId} AND plan_version = #{expectedVersion} "
             + "AND type = 'TEAM' AND status = 1 AND del_flag = 0")
     int upgradePlan(@Param("tenantId") Long tenantId,
@@ -103,13 +109,13 @@ public interface TenantMapper extends BaseMapper<TenantDO> {
      * 锁定指定租户行用于付费履约（不过滤 status/del_flag，保证先查幂等账本避免误判已履约单）。
      */
     @Select("SELECT id, tenant_id, settings_version, name, type, plan_tier, plan_version, plan_updated_at, "
-            + "plan_expire_at, owner_id, status, del_flag "
+            + "plan_expire_at, plan_grace_until, owner_id, status, del_flag "
             + "FROM t_tenant WHERE tenant_id = #{tenantId} FOR UPDATE")
     TenantDO selectTenantForFulfillmentUpdate(@Param("tenantId") Long tenantId);
 
-    /** 按乐观版本号原子更新团队租户套餐等级与到期时间。 */
+    /** 按乐观版本号原子更新团队租户套餐等级与到期时间，并同事务清空扣款失败宽限期。 */
     @Update("UPDATE t_tenant SET plan_tier = #{targetPlan}, plan_version = #{nextVersion}, "
-            + "plan_updated_at = #{updatedAt}, plan_expire_at = #{expireAt} "
+            + "plan_updated_at = #{updatedAt}, plan_expire_at = #{expireAt}, plan_grace_until = NULL "
             + "WHERE tenant_id = #{tenantId} AND plan_version = #{expectedVersion} "
             + "AND type = 'TEAM' AND status = 1 AND del_flag = 0")
     int upgradePlanWithExpireAt(@Param("tenantId") Long tenantId,
@@ -118,4 +124,58 @@ public interface TenantMapper extends BaseMapper<TenantDO> {
                                 @Param("targetPlan") String targetPlan,
                                 @Param("updatedAt") LocalDateTime updatedAt,
                                 @Param("expireAt") LocalDateTime expireAt);
+
+    /** 同步或清空团队租户的自动续费扣款失败宽限截止时间（非空写入强制校验当前为有到期日的付费团队租户）。 */
+    @Update("UPDATE t_tenant SET plan_grace_until = #{graceUntil} "
+            + "WHERE tenant_id = #{tenantId} AND type = 'TEAM' AND status = 1 AND del_flag = 0 "
+            + "AND (#{graceUntil} IS NULL OR (plan_tier <> 'FREE' AND plan_expire_at IS NOT NULL))")
+    int updatePlanGraceUntil(@Param("tenantId") Long tenantId,
+                             @Param("graceUntil") LocalDateTime graceUntil);
+
+    /** 自愈同步租户套餐到期时间（持锁仅向上延长，并同步清理过期的脏宽限截止时间）。 */
+    @Update("UPDATE t_tenant SET plan_expire_at = #{expireAt}, plan_grace_until = NULL "
+            + "WHERE tenant_id = #{tenantId} AND plan_version = #{expectedVersion} "
+            + "AND type = 'TEAM' AND status = 1 AND del_flag = 0")
+    int syncPlanExpireAt(@Param("tenantId") Long tenantId,
+                         @Param("expectedVersion") Long expectedVersion,
+                         @Param("expireAt") LocalDateTime expireAt);
+
+    /** 读取指定团队租户当前的套餐到期时间。 */
+    @Select("SELECT plan_expire_at FROM t_tenant "
+            + "WHERE tenant_id = #{tenantId} AND type = 'TEAM' AND status = 1 AND del_flag = 0 LIMIT 1")
+    LocalDateTime selectPlanExpireAt(@Param("tenantId") Long tenantId);
+
+    /** 首页扫描达到有效到期截止时间的付费团队租户（走 idx_tenant_plan_effective_expire，零 filesort）。 */
+    @Select("SELECT id, tenant_id, name, type, plan_tier, plan_version, plan_expire_at, plan_grace_until, "
+            + "owner_id, status, del_flag "
+            + "FROM t_tenant WHERE type = 'TEAM' AND status = 1 AND del_flag = 0 "
+            + "AND plan_effective_expire_at IS NOT NULL AND plan_effective_expire_at <= #{cutoff} "
+            + "ORDER BY plan_effective_expire_at ASC, tenant_id ASC LIMIT #{limit}")
+    List<TenantDO> selectDueForExpirationFirstPage(@Param("cutoff") LocalDateTime cutoff,
+                                                   @Param("limit") int limit);
+
+    /** MySQL 8 行值键集游标分页扫描到期付费团队租户（紧致范围、零 filesort、零队头饥饿）。 */
+    @Select("SELECT id, tenant_id, name, type, plan_tier, plan_version, plan_expire_at, plan_grace_until, "
+            + "owner_id, status, del_flag "
+            + "FROM t_tenant WHERE type = 'TEAM' AND status = 1 AND del_flag = 0 "
+            + "AND plan_effective_expire_at IS NOT NULL "
+            + "AND plan_effective_expire_at >= #{cursorExpireAt} AND plan_effective_expire_at <= #{cutoff} "
+            + "AND (plan_effective_expire_at, tenant_id) > (#{cursorExpireAt}, #{cursorTenantId}) "
+            + "ORDER BY plan_effective_expire_at ASC, tenant_id ASC LIMIT #{limit}")
+    List<TenantDO> selectDueForExpirationAfterCursor(@Param("cutoff") LocalDateTime cutoff,
+                                                     @Param("cursorExpireAt") LocalDateTime cursorExpireAt,
+                                                     @Param("cursorTenantId") Long cursorTenantId,
+                                                     @Param("limit") int limit);
+
+    /** 原子 CAS 将到期付费团队租户降级至免费版（强守卫 plan_effective_expire_at <= cutoff，清空到期与宽限时间）。 */
+    @Update("UPDATE t_tenant SET plan_tier = 'FREE', plan_version = #{nextVersion}, "
+            + "plan_updated_at = #{updatedAt}, plan_expire_at = NULL, plan_grace_until = NULL "
+            + "WHERE tenant_id = #{tenantId} AND plan_version = #{expectedVersion} "
+            + "AND type = 'TEAM' AND status = 1 AND del_flag = 0 AND plan_tier <> 'FREE' "
+            + "AND plan_effective_expire_at IS NOT NULL AND plan_effective_expire_at <= #{cutoff}")
+    int downgradeExpiredTenant(@Param("tenantId") Long tenantId,
+                               @Param("expectedVersion") Long expectedVersion,
+                               @Param("nextVersion") Long nextVersion,
+                               @Param("cutoff") LocalDateTime cutoff,
+                               @Param("updatedAt") LocalDateTime updatedAt);
 }

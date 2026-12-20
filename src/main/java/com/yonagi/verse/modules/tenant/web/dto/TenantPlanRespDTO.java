@@ -37,6 +37,12 @@ public class TenantPlanRespDTO {
     /** 套餐到期时间（ISO-8601 字符串，可空；存量直连升级租户可为 null）。 */
     private String planExpireAt;
 
+    /** 自动续费扣款失败宽限截止时间（ISO-8601 字符串，仅宽限期内非空）。 */
+    private String planGraceUntil;
+
+    /** 当前租户是否已开启生效中的月付自动续费订阅。 */
+    private Boolean autoRenewActive;
+
     /** 当前操作者是否可执行方案升级。 */
     private Boolean canUpgrade;
 

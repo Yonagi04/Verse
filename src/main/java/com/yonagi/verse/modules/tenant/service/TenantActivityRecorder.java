@@ -83,6 +83,49 @@ public class TenantActivityRecorder implements TenantActivityPort {
         publisher.publish(event, source.tenantId());
     }
 
+    @Override
+    public void recordSystemPlanActivity(Long tenantId,
+                                         String eventId,
+                                         TenantActivityType type,
+                                         String tenantName,
+                                         Map<String, Object> details) {
+        if (tenantId == null || type == null || !type.isAllowedSystemActivity()) {
+            return;
+        }
+        TenantActivityEvent event = new TenantActivityEvent();
+        if (eventId != null && !eventId.isBlank()) {
+            event.setEventId(eventId.trim());
+            event.setKey(eventId.trim());
+        } else {
+            event.setKey(String.valueOf(tenantId));
+        }
+        event.setTenantId(tenantId);
+        event.setCategory(type.category());
+        event.setActivityType(type);
+        event.setActorType("SYSTEM");
+        event.setActorUserId(null);
+        event.setActorUsername("system");
+        event.setActorNickname("系统");
+        event.setTargetType(TenantActivityTargetType.TENANT);
+        event.setTargetId(String.valueOf(tenantId));
+        event.setTargetName(tenantName == null ? String.valueOf(tenantId) : tenantName);
+        Map<String, Object> filtered = new LinkedHashMap<>();
+        if (details != null) {
+            for (Map.Entry<String, Object> entry : details.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null
+                        && type.allowedDetailKeys().contains(entry.getKey())) {
+                    filtered.put(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+        event.setDetails(filtered);
+        int bytes = JSON.toJSONString(filtered).getBytes(StandardCharsets.UTF_8).length;
+        if (bytes > Math.max(256, properties.getDetailsMaxBytes())) {
+            throw new IllegalArgumentException("动态详情超过安全大小上限");
+        }
+        publisher.publish(event, tenantId);
+    }
+
     private void publish(Long tenantId, TenantActivityDraft draft) {
         ActorSnapshot actor = actorResolver.resolve(draft.actorUserId());
         TenantActivityEvent event = new TenantActivityEvent();

@@ -41,4 +41,7 @@ public class BillingOrderCreateReqDTO {
     @Size(min = 8, max = 64, message = "幂等请求标识长度须在 8 至 64 字符之间")
     @Pattern(regexp = "[A-Za-z0-9_-]+", message = "幂等请求标识仅允许字母、数字、下划线和连字符")
     private String clientRequestId;
+
+    /** 是否开启按月自动续费（可选，默认 {@code false}；为 {@code true} 时仅允许 {@code MONTHLY} 周期）。 */
+    private Boolean autoRenew;
 }

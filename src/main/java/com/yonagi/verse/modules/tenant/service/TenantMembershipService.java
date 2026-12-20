@@ -29,9 +29,11 @@ import com.yonagi.verse.modules.tenant.web.dto.TenantJoinReqDTO;
 import com.yonagi.verse.modules.tenant.web.dto.TenantMemberRoleUpdateReqDTO;
 import com.yonagi.verse.common.constant.RedisKeyConstant;
 import com.yonagi.verse.modules.tenant.api.TenantNotificationPort;
-import lombok.RequiredArgsConstructor;
+import com.yonagi.verse.modules.tenant.api.TenantSubscriptionLifecyclePort;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -44,7 +46,6 @@ import static com.yonagi.verse.common.cache.QueryCacheTtl.*;
 import static com.yonagi.verse.common.constant.RedisKeyConstant.*;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class TenantMembershipService {
 
@@ -74,6 +75,53 @@ public class TenantMembershipService {
     private final CurrentTenantStateService currentTenantStateService;
     private final StringRedisTemplate stringRedisTemplate;
     private final TenantActivityRecorder activityRecorder;
+    private final List<TenantSubscriptionLifecyclePort> subscriptionLifecycleListeners;
+
+    /** 兼容既有 11 参单测构造器。 */
+    public TenantMembershipService(TenantAccessPolicy tenantAccess,
+                                   UserTenantService userTenantService,
+                                   UserDirectoryPort userDirectory,
+                                   TenantMapper tenantMapper,
+                                   TenantValidationHelper validationHelper,
+                                   TenantNotificationPort notificationService,
+                                   TenantInviteService inviteService,
+                                   TenantApprovalService approvalService,
+                                   CurrentTenantStateService currentTenantStateService,
+                                   StringRedisTemplate stringRedisTemplate,
+                                   TenantActivityRecorder activityRecorder) {
+        this(tenantAccess, userTenantService, userDirectory, tenantMapper, validationHelper, notificationService,
+                inviteService, approvalService, currentTenantStateService, stringRedisTemplate, activityRecorder,
+                List.of());
+    }
+
+    /** Spring 主构造器，自动装配订阅生命周期同步监听。 */
+    @Autowired
+    public TenantMembershipService(TenantAccessPolicy tenantAccess,
+                                   UserTenantService userTenantService,
+                                   UserDirectoryPort userDirectory,
+                                   TenantMapper tenantMapper,
+                                   TenantValidationHelper validationHelper,
+                                   TenantNotificationPort notificationService,
+                                   TenantInviteService inviteService,
+                                   TenantApprovalService approvalService,
+                                   CurrentTenantStateService currentTenantStateService,
+                                   StringRedisTemplate stringRedisTemplate,
+                                   TenantActivityRecorder activityRecorder,
+                                   List<TenantSubscriptionLifecyclePort> subscriptionLifecycleListeners) {
+        this.tenantAccess = tenantAccess;
+        this.userTenantService = userTenantService;
+        this.userDirectory = userDirectory;
+        this.tenantMapper = tenantMapper;
+        this.validationHelper = validationHelper;
+        this.notificationService = notificationService;
+        this.inviteService = inviteService;
+        this.approvalService = approvalService;
+        this.currentTenantStateService = currentTenantStateService;
+        this.stringRedisTemplate = stringRedisTemplate;
+        this.activityRecorder = activityRecorder;
+        this.subscriptionLifecycleListeners = subscriptionLifecycleListeners == null
+                ? List.of() : List.copyOf(subscriptionLifecycleListeners);
+    }
 
     public TenantLeavePrepareRespDTO prepareLeaveTenant(Long userId, Long tenantId) {
         validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.PERSONAL_TENANT_CAN_NOT_LEAVE);
@@ -84,7 +132,7 @@ public class TenantMembershipService {
         return new TenantLeavePrepareRespDTO(LEAVE_TENANT_WARNING_DESCRIPTION, LEAVE_TENANT_WARNING_TIPS);
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public TenantLeaveRespDTO leaveTenant(Long userId, Long tenantId) {
         validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.PERSONAL_TENANT_CAN_NOT_LEAVE);
         Boolean isUserJoinTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
@@ -96,6 +144,7 @@ public class TenantMembershipService {
             throw new ClientException(TenantErrorCodeEnum.SUPER_ADMIN_LEAVE_TENANT_ERROR);
         }
         Long fallbackTenantId = currentTenantStateService.removeMembershipAndFallback(userId, tenantId);
+        notifySubscriberAccessRevoked(tenantId, userId, "SUBSCRIBER_LEFT");
         record(tenantId, TenantActivityDraft.of(TenantActivityType.MEMBER_LEFT).actor(userId)
                 .target(TenantActivityTargetType.MEMBER, userId, userDisplayName(userId)));
         stringRedisTemplate.delete(RedisKeyConstant.USER_TENANT_RELATION_KEY + userId + ":" + tenantId);
@@ -134,7 +183,7 @@ public class TenantMembershipService {
         return new TenantMembersListRespDTO(respList, pageResult.getTotal(), pageResult.getPages(), pageNum, pageSize);
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public Boolean updateMemberRole(Long userId, Long tenantId, Long memberId, TenantMemberRoleUpdateReqDTO requestParam) {
         TenantDO tenantDO = tenantMapper.selectActiveTenantForUpdate(tenantId);
         if (tenantDO == null || !"TEAM".equals(tenantDO.getType())) {
@@ -168,6 +217,9 @@ public class TenantMembershipService {
             }
         }
         userTenantService.updateUserRole(memberId, tenantId, memberRole, targetRole);
+        if (RoleEnum.valueOf(memberRole).isAdmin() && !RoleEnum.valueOf(targetRole).isAdmin()) {
+            notifySubscriberAccessRevoked(tenantId, memberId, "SUBSCRIBER_DEMOTED");
+        }
         record(tenantId, TenantActivityDraft.of(TenantActivityType.MEMBER_ROLE_CHANGED).actor(userId)
                 .target(TenantActivityTargetType.MEMBER, memberId, userDisplayName(memberId))
                 .detail("oldRole", memberRole).detail("newRole", targetRole));
@@ -183,7 +235,7 @@ public class TenantMembershipService {
         return Boolean.TRUE;
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public Boolean removeMember(Long userId, Long tenantId, Long memberId) {
         TenantDO tenantDO = validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_REMOVE);
         Boolean userJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
@@ -204,6 +256,7 @@ public class TenantMembershipService {
             throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_REMOVE);
         }
         currentTenantStateService.removeMembershipAndFallback(memberId, tenantId);
+        notifySubscriberAccessRevoked(tenantId, memberId, "SUBSCRIBER_REMOVED");
         record(tenantId, TenantActivityDraft.of(TenantActivityType.MEMBER_REMOVED).actor(userId)
                 .target(TenantActivityTargetType.MEMBER, memberId, userDisplayName(memberId)));
         stringRedisTemplate.delete(RedisKeyConstant.USER_TENANT_RELATION_KEY + memberId + ":" + tenantId);
@@ -287,5 +340,13 @@ public class TenantMembershipService {
 
     private void record(Long tenantId, TenantActivityDraft draft) {
         activityRecorder.record(tenantId, draft);
+    }
+
+    private void notifySubscriberAccessRevoked(Long tenantId, Long userId, String reasonCode) {
+        for (TenantSubscriptionLifecyclePort listener : subscriptionLifecycleListeners) {
+            if (listener != null) {
+                listener.onSubscriberAccessRevokedInTx(tenantId, userId, reasonCode);
+            }
+        }
     }
 }

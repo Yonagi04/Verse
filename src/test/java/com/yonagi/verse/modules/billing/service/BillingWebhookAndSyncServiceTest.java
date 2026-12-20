@@ -214,25 +214,25 @@ class BillingWebhookAndSyncServiceTest {
         when(gateway.queryOrder("BO_ALI_NEW", "S1", null))
                 .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.NOT_FOUND, null, null, null, null, "404"));
         when(gateway.closeOrder("BO_ALI_NEW", "S1")).thenReturn(GatewayCloseOutcome.NOT_FOUND_ON_PROVIDER);
-        when(txService.markClosedTx(eq("BO_ALI_NEW"), eq(BillingOrderStatus.PENDING), eq(0L),
+        when(txService.markClosedWithResultTx(eq("BO_ALI_NEW"), eq(BillingOrderStatus.PENDING), eq(0L),
                 eq(BillingOrderStatus.CANCELED), eq("USER_CANCELED"), isNotNull()))
-                .thenReturn(order("BO_ALI_NEW", BillingOrderStatus.CANCELED));
+                .thenReturn(new BillingOrderTxService.MarkClosedResult(order("BO_ALI_NEW", BillingOrderStatus.CANCELED), true));
 
         BillingOrderDetailRespDTO aliCanceled = syncService.cancelOrder(actor, "BO_ALI_NEW");
         assertEquals("CANCELED", aliCanceled.getStatus());
-        verify(txService).markClosedTx(eq("BO_ALI_NEW"), eq(BillingOrderStatus.PENDING), eq(0L),
+        verify(txService).markClosedWithResultTx(eq("BO_ALI_NEW"), eq(BillingOrderStatus.PENDING), eq(0L),
                 eq(BillingOrderStatus.CANCELED), eq("USER_CANCELED"), isNotNull());
 
-        // 3. markClosedTx 遭遇并发 PAID 时自动衔接履约不误报取消
+        // 3. markClosedWithResultTx 遭遇并发 PAID（transitioned=false）时自动衔接履约不误报取消
         BillingOrderDO raceMark = order("BO_RACE_MARK", BillingOrderStatus.PENDING);
         when(orderMapper.selectByOrderNoAndTenant("BO_RACE_MARK", 100L)).thenReturn(raceMark);
         when(gateway.guaranteesPreAuthRemoteClose()).thenReturn(true);
         when(gateway.queryOrder("BO_RACE_MARK", "S1", null))
                 .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.PENDING, null, null, null, null, "WAIT"));
         when(gateway.closeOrder("BO_RACE_MARK", "S1")).thenReturn(GatewayCloseOutcome.CLOSED_CONFIRMED);
-        when(txService.markClosedTx(eq("BO_RACE_MARK"), eq(BillingOrderStatus.PENDING), eq(0L),
+        when(txService.markClosedWithResultTx(eq("BO_RACE_MARK"), eq(BillingOrderStatus.PENDING), eq(0L),
                 eq(BillingOrderStatus.CANCELED), eq("USER_CANCELED"), isNull()))
-                .thenReturn(order("BO_RACE_MARK", BillingOrderStatus.PAID));
+                .thenReturn(new BillingOrderTxService.MarkClosedResult(order("BO_RACE_MARK", BillingOrderStatus.PAID), false));
         when(txService.markFulfilledTx("BO_RACE_MARK", 0L, null))
                 .thenReturn(order("BO_RACE_MARK", BillingOrderStatus.FULFILLED));
 
@@ -376,8 +376,8 @@ class BillingWebhookAndSyncServiceTest {
 
         verify(eventMapper).deleteByIds(List.of(1L, 2L, 3L));
         verify(eventMapper).deleteByIds(List.of(4L));
-        verify(lock).unlock();
         verify(lock, never()).isHeldByCurrentThread();
+        verify(lock).unlock();
     }
 
     @Test
@@ -429,9 +429,9 @@ class BillingWebhookAndSyncServiceTest {
         when(orderMapper.selectByOrderNoAndTenant("BO_S_CLS", 100L)).thenReturn(activeClosed);
         when(gateway.queryOrder("BO_S_CLS", "S1", null))
                 .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.CLOSED, null, null, null, null, "CLOSED"));
-        when(txService.markClosedTx("BO_S_CLS", BillingOrderStatus.PENDING, 0L,
+        when(txService.markClosedWithResultTx("BO_S_CLS", BillingOrderStatus.PENDING, 0L,
                 BillingOrderStatus.FAILED, "PROVIDER_CLOSED", null))
-                .thenReturn(order("BO_S_CLS", BillingOrderStatus.FAILED));
+                .thenReturn(new BillingOrderTxService.MarkClosedResult(order("BO_S_CLS", BillingOrderStatus.FAILED), true));
         assertEquals("FAILED", syncService.syncOrder(actor, "BO_S_CLS").getStatus());
 
         BillingOrderDO captureOrder = order("BO_S_CAP", BillingOrderStatus.PENDING);
@@ -484,8 +484,11 @@ class BillingWebhookAndSyncServiceTest {
         BillingOrderDO initMissing = order("BO_COMP_INIT", BillingOrderStatus.INIT);
         when(gateway.queryOrder("BO_COMP_INIT", "S1", null))
                 .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.NOT_FOUND, null, null, null, null, "404"));
+        when(txService.markClosedWithResultTx("BO_COMP_INIT", BillingOrderStatus.INIT, 0L,
+                BillingOrderStatus.FAILED, "INIT_NOT_FOUND_ON_PROVIDER", null))
+                .thenReturn(new BillingOrderTxService.MarkClosedResult(order("BO_COMP_INIT", BillingOrderStatus.FAILED), true));
         syncService.compensateOrder(initMissing);
-        verify(txService).markClosedTx("BO_COMP_INIT", BillingOrderStatus.INIT, 0L,
+        verify(txService).markClosedWithResultTx("BO_COMP_INIT", BillingOrderStatus.INIT, 0L,
                 BillingOrderStatus.FAILED, "INIT_NOT_FOUND_ON_PROVIDER", null);
 
         BillingOrderDO unexpiredPending = order("BO_COMP_UNEXP", BillingOrderStatus.PENDING);
@@ -497,8 +500,11 @@ class BillingWebhookAndSyncServiceTest {
         when(gateway.queryOrder("BO_COMP_EXP", "S1", null))
                 .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.PENDING, null, null, null, null, "WAIT"));
         when(gateway.closeOrder("BO_COMP_EXP", "S1")).thenReturn(GatewayCloseOutcome.NOT_FOUND_ON_PROVIDER);
+        when(txService.markClosedWithResultTx(eq("BO_COMP_EXP"), eq(BillingOrderStatus.PENDING), eq(0L),
+                eq(BillingOrderStatus.EXPIRED), eq("ORDER_EXPIRED"), any()))
+                .thenReturn(new BillingOrderTxService.MarkClosedResult(order("BO_COMP_EXP", BillingOrderStatus.EXPIRED), true));
         syncService.compensateOrder(expiredPending);
-        verify(txService).markClosedTx(eq("BO_COMP_EXP"), eq(BillingOrderStatus.PENDING), eq(0L),
+        verify(txService).markClosedWithResultTx(eq("BO_COMP_EXP"), eq(BillingOrderStatus.PENDING), eq(0L),
                 eq(BillingOrderStatus.EXPIRED), eq("ORDER_EXPIRED"), any());
 
         // 过期 PENDING 查单发现已支付直接走履约而不关单
@@ -510,7 +516,7 @@ class BillingWebhookAndSyncServiceTest {
                         BillingOrderTxService.PaymentApplyOutcome.ALREADY_FULFILLED,
                         order("BO_COMP_EXPP", BillingOrderStatus.FULFILLED), null, null));
         syncService.compensateOrder(expiredPaid);
-        verify(txService, never()).markClosedTx(eq("BO_COMP_EXPP"), any(), anyLong(), any(), any(), any());
+        verify(txService, never()).markClosedWithResultTx(eq("BO_COMP_EXPP"), any(), anyLong(), any(), any(), any());
 
         // 参数非法与个人租户拦截
         assertThrows(ClientException.class, () -> syncService.syncOrder(null, "BO_1"));
@@ -668,9 +674,32 @@ class BillingWebhookAndSyncServiceTest {
         expNotFoundProbe.setExpiresAt(nowShanghai().minusSeconds(5));
         when(gateway.queryOrder("BO_EX_NF", "S1", null))
                 .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.NOT_FOUND, null, null, null, null, "NF"));
+        when(txService.markClosedWithResultTx(eq("BO_EX_NF"), eq(BillingOrderStatus.PENDING), eq(0L),
+                eq(BillingOrderStatus.EXPIRED), eq("ORDER_EXPIRED"), org.mockito.ArgumentMatchers.notNull()))
+                .thenReturn(new BillingOrderTxService.MarkClosedResult(order("BO_EX_NF", BillingOrderStatus.EXPIRED), true));
         syncService.compensateOrder(expNotFoundProbe);
-        verify(txService).markClosedTx(eq("BO_EX_NF"), eq(BillingOrderStatus.PENDING), eq(0L),
+        verify(txService).markClosedWithResultTx(eq("BO_EX_NF"), eq(BillingOrderStatus.PENDING), eq(0L),
                 eq(BillingOrderStatus.EXPIRED), eq("ORDER_EXPIRED"), org.mockito.ArgumentMatchers.notNull());
+
+        // 4.5 B-09：markClosedWithResultTx 返回 transitioned=false（并发 CAS 已被他人关闭或已付）时绝不重复触发订阅失败/解约通知
+        BillingSubscriptionTxService subTxMock = mock(BillingSubscriptionTxService.class);
+        BillingRemoteUnbindExecutor unbindMock = mock(BillingRemoteUnbindExecutor.class);
+        BillingSubscriptionRenewalExecutor renewalMock = mock(BillingSubscriptionRenewalExecutor.class);
+        BillingSyncService subAwareSync = new BillingSyncService(
+                orderMapper, refundMapper, txService, coordinator, refundCoordinator,
+                new BillingGatewayRegistry(List.of(gateway)), properties, tenantAccess, redisTemplate,
+                new SimpleMeterRegistry(), subTxMock, renewalMock, unbindMock);
+        BillingOrderDO racedCycleOrder = order("BO_CYC_RACE", BillingOrderStatus.INIT);
+        racedCycleOrder.setOrderSource("AUTO_RENEW_CYCLE");
+        racedCycleOrder.setSubscriptionNo("SUB_CYC_RACE");
+        when(gateway.queryOrder("BO_CYC_RACE", "S1", null))
+                .thenReturn(new GatewayOrderQueryResult(GatewayPaymentState.CLOSED, null, null, null, null, "CLOSED"));
+        when(txService.markClosedWithResultTx("BO_CYC_RACE", BillingOrderStatus.INIT, 0L,
+                BillingOrderStatus.FAILED, "PROVIDER_CLOSED", null))
+                .thenReturn(new BillingOrderTxService.MarkClosedResult(order("BO_CYC_RACE", BillingOrderStatus.FAILED), false));
+        subAwareSync.compensateOrder(racedCycleOrder);
+        verify(renewalMock, never()).onAlipayCycleFailureConfirmed(anyString(), any(), any());
+        verify(subTxMock, never()).markSignFailedIfPendingTx(anyString(), any());
 
         // 5. 结算渠道未配置时：cancelOrder 抛 ClientException；probeClosedOrderForLatePayment(fromJob=true/false)；query/expire 抛 ServerException
         when(gateway.isSettlementConfigured()).thenReturn(false);

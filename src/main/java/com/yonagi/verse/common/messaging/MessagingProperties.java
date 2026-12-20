@@ -57,6 +57,10 @@ public class MessagingProperties {
         private String tenantCostLimitTemplateCode;
         /** 已审核的本人跨租户费用提醒模板 */
         private String personalCostWarningTemplateCode;
+        /** 已审核的自动续费前 3 天提醒短信模板编码；生产通过环境配置。 */
+        private String billingRenewReminderTemplateCode;
+        /** 已审核的自动续费扣款失败预警短信模板编码；生产通过环境配置。 */
+        private String billingRenewPayFailedTemplateCode;
         /** 每手机号首次计数起 24 小时固定窗口内的发码尝试上限，包含明确拒绝。 */
         private int dailyLimit = 10;
         /** 模拟服务 API 地址。 */
