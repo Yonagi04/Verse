@@ -16,3 +16,7 @@ templates:
     content: "个人${period}费用预警：北京时间${start}至${end}（结束不含），所有租户的已知预估费用已达${amount}元，达到预警金额${threshold}元。仅用于提醒，不限制调用，具体用量详情可在个人中心查看。"
   "10008":
     content: "部分用量待核对，请登录补账：http://reconciliation.localhost:3000/${batchCode}"
+  "10009":
+    content: "团队租户「${tenantName}」的${planName}将于${billingDate}自动续费扣款${amount}，如需取消请提前在平台或支付端解绑。"
+  "10010":
+    content: "团队租户「${tenantName}」${planName}自动续费扣款失败（${failureReason}），宽限期至${graceUntil}且每12小时重试，请及时处理避免到期降级。"

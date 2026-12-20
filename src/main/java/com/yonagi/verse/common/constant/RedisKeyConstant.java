@@ -320,4 +320,16 @@ public class RedisKeyConstant {
 
     /** 单笔自动退款执行单单互斥短锁前缀（削峰防并发重复外呼，强互斥由 DB 乐观锁与唯一键保障）。 */
     public static final String BILLING_REFUND_LOCK_KEY = "verse:billing:lock:refund:";
+
+    /** 自动续费订阅后台调度定时任务看门狗锁。 */
+    public static final String BILLING_SUBSCRIPTION_JOB_LOCK_KEY = "verse:billing:lock:subscription-job";
+
+    /** 自动续费订阅平台解绑 5 秒租户级防抖键前缀。 */
+    public static final String BILLING_SUBSCRIPTION_CANCEL_RATE_LIMIT_KEY = "verse:billing:rate:sub-cancel:";
+
+    /** Stripe Customer Portal 会话租户级分钟限频键前缀。 */
+    public static final String BILLING_PORTAL_RATE_LIMIT_KEY = "verse:billing:rate:portal:";
+
+    /** 租户付费套餐到期自动降级定时任务看门狗锁。 */
+    public static final String TENANT_PLAN_EXPIRATION_LOCK_KEY = "verse:tenant:lock:plan-expiration";
 }

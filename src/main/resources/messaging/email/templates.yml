@@ -9,3 +9,22 @@ templates:
       ${reconciliationUrl}
 
       页面仅展示本次扫描的待补账和已处理记录。待补账期间，模型调用按已确认费用判断限额。
+  BILLING_RENEW_REMINDER:
+    subject: "【Verse】${tenantName}套餐自动续费提醒（${billingDate}）"
+    content: |-
+      管理员您好！
+
+      您管理的团队租户「${tenantName}」已开启「${planName}」按月自动续费，系统将于 ${billingDate} 通过 ${providerName} 自动扣款 ${amount}（次月起按月付原价扣款）。
+
+      请确保已绑定的支付账户或银行卡状态正常、余额充足；如需取消自动续费，可提前前往租户方案管理页面关闭：
+      ${manageUrl}
+  BILLING_RENEW_PAY_FAILED:
+    subject: "【Verse】${tenantName}自动续费扣款失败预警"
+    content: |-
+      管理员您好！
+
+      团队租户「${tenantName}」的「${planName}」自动续费扣款失败（原因：${failureReason}）。
+      当前租户已进入 3 天宽限期（截止 ${graceUntil}），系统将每 12 小时自动重试扣款（每天 2 次），宽限期内付费权益保持不受影响；若宽限期满仍未扣款成功，方案将自动降级为免费版（存量数据保留并进入软锁定）。
+
+      请尽快检查支付账户余额或前往方案管理页面处理：
+      ${manageUrl}

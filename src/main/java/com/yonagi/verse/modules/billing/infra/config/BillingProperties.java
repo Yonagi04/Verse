@@ -57,6 +57,9 @@ public class BillingProperties {
     /** 已关闭未建单订单的延迟迟到付款巡检配置。 */
     private PostCloseProbe postCloseProbe = new PostCloseProbe();
 
+    /** 月付自动续费订阅、提醒与宽限期重试配置。 */
+    private AutoRenew autoRenew = new AutoRenew();
+
     /** 多支付渠道配置。 */
     private Providers providers = new Providers();
 
@@ -90,7 +93,8 @@ public class BillingProperties {
         URI uri = URI.create(rawUrl.trim());
         String scheme = Objects.toString(uri.getScheme(), "").toLowerCase(Locale.ROOT);
         if ((!"http".equals(scheme) && !"https".equals(scheme))
-                || uri.getHost() == null || uri.getHost().isBlank() || uri.getUserInfo() != null) {
+                || uri.getHost() == null || uri.getHost().isBlank() || uri.getUserInfo() != null
+                || uri.getRawQuery() != null || uri.getRawFragment() != null) {
             throw new IllegalArgumentException("支付配置地址格式非法: " + fieldName);
         }
         String trimmed = rawUrl.trim();
@@ -179,6 +183,47 @@ public class BillingProperties {
         private int hardStopAfterExpireHours = 24;
     }
 
+    /** 月付自动续费订阅、提醒与宽限期重试配置。 */
+    @Data
+    public static class AutoRenew {
+
+        /** 是否开放新增月付自动续费签约（关闭后仅停新签，不影响既有订阅回调、解绑、重试与补偿）。 */
+        private boolean enabled = false;
+
+        /** 是否启用自动续费定时调度作业。 */
+        private boolean jobEnabled = true;
+
+        /** 定时调度固定间隔（毫秒）。 */
+        private long jobFixedDelayMs = 30000L;
+
+        /** 远程解绑、扣款与重试单阶段每批扫描上限。 */
+        private int batchSize = 20;
+
+        /** T-7 / T-3 提醒每批扫描上限。 */
+        private int noticeBatchSize = 50;
+
+        /** 单轮调度最大墙钟时间预算（毫秒）。 */
+        private long runBudgetMs = 12000L;
+
+        /** 扣款失败宽限期时长（小时，默认 72h = 3 天）。 */
+        private int gracePeriodHours = 72;
+
+        /** 宽限期内扣款重试间隔（小时，默认 12h = 每天 2 次）。 */
+        private int retryIntervalHours = 12;
+
+        /** 单周期最大扣款尝试总次数（含首次失败，默认 6 次）。 */
+        private int maxRetryAttempts = 6;
+
+        /** 单次付费租户通过同档续费开启自动续费的到期前允许天数（默认 7 天）。 */
+        private int renewEarlyWindowDays = 7;
+
+        /** 订阅通知幂等表终态保留天数（默认 180 天）。 */
+        private int noticeRetentionDays = 180;
+
+        /** 打开 Stripe Customer Portal 的租户级每分钟最大频次。 */
+        private int portalStartsPerMinute = 10;
+    }
+
     /** 各支付渠道配置集合。 */
     @Data
     public static class Providers {
@@ -197,6 +242,9 @@ public class BillingProperties {
         /** 是否开放支付宝下单。 */
         private boolean enabled = false;
 
+        /** 是否开放支付宝月付自动续费签约（需企业账号具备商家扣款与对应单笔限额权限）。 */
+        private boolean autoRenewEnabled = false;
+
         /** 支付宝 OpenAPI 网关地址。 */
         private String gatewayUrl = "https://openapi.alipay.com/gateway.do";
 
@@ -214,8 +262,17 @@ public class BillingProperties {
         @ToString.Exclude
         private String alipayPublicKey;
 
-        /** 可选收款支付宝用户号 seller_id（配置后回调强制核验）。 */
+        /** 可选收款支付宝用户号 seller_id（配置后交易类回调强制核验，协议类回调按支付宝规范不含此字段）。 */
         private String sellerId;
+
+        /** 支付宝商家扣款签约场景码（默认 INDUSTRY|SAAS）。 */
+        private String signScene = "INDUSTRY|SAAS";
+
+        /** 支付宝周期扣款产品码（默认 CYCLE_PAY_AUTH）。 */
+        private String autoRenewProductCode = "CYCLE_PAY_AUTH";
+
+        /** 支付宝个人签约产品码（默认 CYCLE_PAY_AUTH_P）。 */
+        private String autoRenewPersonalProductCode = "CYCLE_PAY_AUTH_P";
 
         /** 计价货币编码（默认 CNY）。 */
         private String currency = "CNY";
@@ -227,6 +284,9 @@ public class BillingProperties {
 
         /** 是否开放 Stripe 下单。 */
         private boolean enabled = false;
+
+        /** 是否开放 Stripe 月付自动续费订阅。 */
+        private boolean autoRenewEnabled = false;
 
         /** Stripe API 基础地址。 */
         private String apiBaseUrl = "https://api.stripe.com";
@@ -241,6 +301,9 @@ public class BillingProperties {
         /** Stripe Webhook 端点签名密钥（仅后端环境变量注入）。 */
         @ToString.Exclude
         private String webhookSecret;
+
+        /** 首月 88 折一次性 12% 折扣 Coupon ID（存在则校验参数复用，不存在则按固定 ID 幂等懒建）。 */
+        private String firstMonthDiscountCouponId = "verse_auto_renew_12off_once";
 
         /** 计价货币编码（默认 USD）。 */
         private String currency = "USD";

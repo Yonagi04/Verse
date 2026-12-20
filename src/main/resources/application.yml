@@ -185,6 +185,12 @@ verse:
     plan:
       # Phase 1 无支付直连升级保护开关：prod 默认关闭，dev/test 显式开启。
       direct-upgrade-enabled: ${VERSE_TENANT_DIRECT_UPGRADE_ENABLED:false}
+      # 付费团队租户到期自动降级调度配置。
+      expiration-enabled: ${VERSE_TENANT_PLAN_EXPIRATION_ENABLED:true}
+      expiration-fixed-delay-ms: ${VERSE_TENANT_PLAN_EXPIRATION_FIXED_DELAY_MS:60000}
+      expiration-buffer-minutes: ${VERSE_TENANT_PLAN_EXPIRATION_BUFFER_MINUTES:15}
+      expiration-batch-size: 50
+      expiration-run-budget-ms: 12000
   billing:
     # 线上默认关闭，注入正式凭据完成预检后由环境变量开启；所有渠道密钥禁止明文提交仓库。
     enabled: ${VERSE_BILLING_ENABLED:false}
@@ -217,22 +223,41 @@ verse:
       enabled: ${VERSE_BILLING_POST_CLOSE_PROBE_ENABLED:true}
       grace-after-expire-minutes: 2
       hard-stop-after-expire-hours: 24
+    auto-renew:
+      enabled: ${VERSE_BILLING_AUTO_RENEW_ENABLED:false}
+      job-enabled: ${VERSE_BILLING_AUTO_RENEW_JOB_ENABLED:true}
+      job-fixed-delay-ms: ${VERSE_BILLING_AUTO_RENEW_JOB_FIXED_DELAY_MS:30000}
+      batch-size: 20
+      notice-batch-size: 50
+      run-budget-ms: 12000
+      grace-period-hours: 72
+      retry-interval-hours: 12
+      max-retry-attempts: 6
+      renew-early-window-days: 7
+      notice-retention-days: 180
+      portal-starts-per-minute: 10
     providers:
       alipay:
         enabled: ${VERSE_BILLING_ALIPAY_ENABLED:false}
+        auto-renew-enabled: ${VERSE_BILLING_ALIPAY_AUTO_RENEW_ENABLED:false}
         gateway-url: ${VERSE_BILLING_ALIPAY_GATEWAY_URL:https://openapi.alipay.com/gateway.do}
         proxy-url: ${VERSE_BILLING_ALIPAY_PROXY_URL:}
         app-id: ${VERSE_BILLING_ALIPAY_APP_ID:}
         private-key: ${VERSE_BILLING_ALIPAY_PRIVATE_KEY:}
         alipay-public-key: ${VERSE_BILLING_ALIPAY_PUBLIC_KEY:}
         seller-id: ${VERSE_BILLING_ALIPAY_SELLER_ID:}
+        sign-scene: ${VERSE_BILLING_ALIPAY_SIGN_SCENE:INDUSTRY|SAAS}
+        auto-renew-product-code: ${VERSE_BILLING_ALIPAY_AUTO_RENEW_PRODUCT_CODE:CYCLE_PAY_AUTH}
+        auto-renew-personal-product-code: ${VERSE_BILLING_ALIPAY_AUTO_RENEW_PERSONAL_PRODUCT_CODE:CYCLE_PAY_AUTH_P}
         currency: CNY
       stripe:
         enabled: ${VERSE_BILLING_STRIPE_ENABLED:false}
+        auto-renew-enabled: ${VERSE_BILLING_STRIPE_AUTO_RENEW_ENABLED:false}
         api-base-url: ${VERSE_BILLING_STRIPE_API_BASE_URL:https://api.stripe.com}
         proxy-url: ${VERSE_BILLING_STRIPE_PROXY_URL:}
         api-key: ${VERSE_BILLING_STRIPE_API_KEY:}
         webhook-secret: ${VERSE_BILLING_STRIPE_WEBHOOK_SECRET:}
+        first-month-discount-coupon-id: ${VERSE_BILLING_STRIPE_FIRST_MONTH_COUPON_ID:verse_auto_renew_12off_once}
         currency: USD
   async:
     # 每类副作用可独立降级为同步执行（不走 MQ，直接调用 handler），用于 MQ 故障时的回滚开关
