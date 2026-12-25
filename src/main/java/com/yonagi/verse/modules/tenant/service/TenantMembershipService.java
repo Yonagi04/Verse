@@ -34,7 +34,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
-import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
@@ -185,22 +184,28 @@ public class TenantMembershipService {
 
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public Boolean updateMemberRole(Long userId, Long tenantId, Long memberId, TenantMemberRoleUpdateReqDTO requestParam) {
+        if (requestParam == null || !RoleEnum.isValidRole(requestParam.getNewRole())) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_ROLE_ERROR);
+        }
         TenantDO tenantDO = tenantMapper.selectActiveTenantForUpdate(tenantId);
-        if (tenantDO == null || !"TEAM".equals(tenantDO.getType())) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_UPDATE);
+        if (tenantDO == null) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_EXIST);
         }
         Boolean userJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
-        if (!userJoinedTenant) {
+        if (!Boolean.TRUE.equals(userJoinedTenant)) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
         }
-        Boolean memberJoinedTenant = userTenantService.isUserJoinedTenant(memberId, tenantId);
-        if (!memberJoinedTenant) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_NOT_JOINED);
+        if (!"TEAM".equals(tenantDO.getType())) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_UPDATE);
         }
         String operatorRole = userTenantService.getRoleByUserIdAndTenantId(userId, tenantId);
         RoleEnum operator = RoleEnum.valueOf(operatorRole);
         if (!operator.isAdmin()) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_UPDATE);
+        }
+        Boolean memberJoinedTenant = userTenantService.isUserJoinedTenant(memberId, tenantId);
+        if (!Boolean.TRUE.equals(memberJoinedTenant)) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_NOT_JOINED);
         }
         String memberRole = userTenantService.getRoleByUserIdAndTenantId(memberId, tenantId);
         if (RoleEnum.valueOf(memberRole).isNotLowerThan(operator)) {
@@ -237,19 +242,26 @@ public class TenantMembershipService {
 
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public Boolean removeMember(Long userId, Long tenantId, Long memberId) {
-        TenantDO tenantDO = validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_REMOVE);
+        // 与 updateMemberRole 保持同一全局锁序（租户行排他锁在首位），防止与角色变更并发发生 TOCTOU 越权移除。
+        TenantDO tenantDO = tenantMapper.selectActiveTenantForUpdate(tenantId);
+        if (tenantDO == null) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_EXIST);
+        }
         Boolean userJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
-        if (!userJoinedTenant) {
+        if (!Boolean.TRUE.equals(userJoinedTenant)) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
         }
-        Boolean memberJoinedTenant = userTenantService.isUserJoinedTenant(memberId, tenantId);
-        if (!memberJoinedTenant) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_NOT_JOINED);
+        if (!"TEAM".equals(tenantDO.getType())) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_REMOVE);
         }
         String operatorRole = userTenantService.getRoleByUserIdAndTenantId(userId, tenantId);
         RoleEnum operator = RoleEnum.valueOf(operatorRole);
         if (!operator.isAdmin()) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_REMOVE);
+        }
+        Boolean memberJoinedTenant = userTenantService.isUserJoinedTenant(memberId, tenantId);
+        if (!Boolean.TRUE.equals(memberJoinedTenant)) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_MEMBER_NOT_JOINED);
         }
         String memberRole = userTenantService.getRoleByUserIdAndTenantId(memberId, tenantId);
         if (RoleEnum.valueOf(memberRole).isNotLowerThan(operator)) {

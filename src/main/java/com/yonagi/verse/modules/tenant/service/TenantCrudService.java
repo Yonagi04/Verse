@@ -25,6 +25,7 @@ import com.yonagi.verse.common.constant.RedisKeyConstant;
 import com.yonagi.verse.modules.tenant.api.TenantActivityDraft;
 import com.yonagi.verse.modules.tenant.api.TenantActivityTargetType;
 import com.yonagi.verse.modules.tenant.api.TenantActivityType;
+import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.common.enums.RoleEnum;
@@ -53,6 +54,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -63,6 +65,7 @@ import static com.yonagi.verse.common.constant.RedisKeyConstant.*;
 @Slf4j
 public class TenantCrudService {
 
+    private static final Set<String> VALID_NOTIFICATION_SEVERITIES = Set.of("INFO", "WARNING", "CRITICAL");
     private static final String CLOSE_TENANT_WARNING_DESCRIPTION = "关闭租户后将导致该租户下的所有数据无法访问且无法恢复，请谨慎操作。";
     private static final List<String> CLOSE_TENANT_WARNING_TIPS = List.of(
             "所有成员将无法进入该租户",
@@ -212,8 +215,67 @@ public class TenantCrudService {
                 .toList();
     }
 
+    /**
+     * OpenAPI 无状态只读租户列表：仅查 {@code t_user_tenant} 与 {@code t_tenant}，
+     * 严禁读取或修改 {@code t_user.last_active_tenant_id}。
+     */
+    @QueryCached(name = "TenantCrudService.listTenantsForOpenApi", keyPrefix = OPENAPI_TENANT_LIST_KEY, seconds = HOURS_4,
+            access = NoQueryAccess.class, tables = {"t_tenant", "t_user_tenant"})
+    public List<TenantInfoListRespDTO> listTenantsForOpenApi(Long userId) {
+        List<UserTenantDO> userTenants = userTenantService.listActiveMembershipsForOpenApi(userId, 10L);
+        if (userTenants.isEmpty()) {
+            return List.of();
+        }
+        List<Long> tenantIds = userTenants.stream().map(UserTenantDO::getTenantId).toList();
+        Map<Long, TenantDO> tenantMap = tenantMapper.selectList(
+                Wrappers.lambdaQuery(TenantDO.class)
+                        .in(TenantDO::getTenantId, tenantIds)
+                        .eq(TenantDO::getStatus, 1)
+                        .eq(TenantDO::getDelFlag, 0))
+                .stream()
+                .collect(Collectors.toMap(TenantDO::getTenantId, t -> t));
+        return userTenants.stream()
+                .filter(ut -> tenantMap.containsKey(ut.getTenantId()))
+                .map(ut -> {
+                    TenantDO tenant = tenantMap.get(ut.getTenantId());
+                    TenantInfoListRespDTO dto = new TenantInfoListRespDTO();
+                    dto.setTenantId(ut.getTenantId());
+                    dto.setName(tenant.getName());
+                    dto.setType(tenant.getType());
+                    dto.setPlanTier(TenantPlanPolicy.effectiveTier(tenant.getType(), tenant.getPlanTier()).name());
+                    dto.setRole(ut.getRole());
+                    dto.setCurrent(false);
+                    dto.setJoinedAt(ut.getJoinedAt());
+                    return dto;
+                })
+                .toList();
+    }
+
     @Transactional(rollbackFor = Exception.class)
     public Boolean createTenant(Long userId, TenantCreateReqDTO requestParam) {
+        doCreateTeamTenant(userId, requestParam, true);
+        return Boolean.TRUE;
+    }
+
+    /**
+     * OpenAPI 创建团队租户：返回新建租户详情（含 tenantId），且不改变用户在 Web 控制台中的活跃租户。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public TenantInfoRespDTO createTeamTenantForOpenApi(Long userId, TenantCreateReqDTO requestParam) {
+        Long tenantId = doCreateTeamTenant(userId, requestParam, false);
+        TenantInfoRespDTO resp = new TenantInfoRespDTO();
+        resp.setTenantId(tenantId);
+        resp.setName(requestParam.getName());
+        resp.setType("TEAM");
+        resp.setPlanTier(TenantPlanTier.FREE.name());
+        resp.setDescription(StrUtil.trimToNull(requestParam.getDescription()));
+        resp.setRole(RoleEnum.SUPER_ADMIN.name());
+        resp.setMemberCount(1L);
+        resp.setAuditEnabled(0);
+        return resp;
+    }
+
+    private Long doCreateTeamTenant(Long userId, TenantCreateReqDTO requestParam, boolean switchActiveTenant) {
         if (userDirectory.lockActiveUserForUpdate(userId).isEmpty()) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
         }
@@ -227,10 +289,11 @@ public class TenantCrudService {
         }
 
         String tenantName = requestParam.getName();
-        Long tenantId = doCreateTenant(userId, tenantName, "TEAM", requestParam.getDescription());
-
-        userDirectory.updateLastActiveTenantId(userId, tenantId);
-        return Boolean.TRUE;
+        Long tenantId = doCreateTenant(userId, tenantName, "TEAM", StrUtil.trimToNull(requestParam.getDescription()));
+        if (switchActiveTenant) {
+            userDirectory.updateLastActiveTenantId(userId, tenantId);
+        }
+        return tenantId;
     }
 
     public Long createPersonalTenant(Long userId, String tenantName) {
@@ -247,44 +310,87 @@ public class TenantCrudService {
         return tenantDO != null ? tenantDO.getTenantId() : null;
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public Boolean updateTenant(Long userId, Long tenantId, TenantUpdateReqDTO requestParam) {
+        doUpdateTenantProfile(userId, tenantId, true, requestParam.getName(),
+                requestParam.getDescription() != null, requestParam.getDescription());
+        return Boolean.TRUE;
+    }
+
+    /**
+     * OpenAPI 局部更新租户资料（三态 PATCH：未传字段保持不变，显式传 null/空白则清空描述）。
+     */
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+    public TenantInfoRespDTO patchTenantProfile(Long userId, Long tenantId,
+                                                boolean namePresent, String name,
+                                                boolean descriptionPresent, String description) {
+        if (!namePresent && !descriptionPresent) {
+            throw new ClientException("至少提供一个待更新字段", BaseErrorCode.CLIENT_ERROR);
+        }
+        if (namePresent && StrUtil.isBlank(name)) {
+            throw new ClientException("租户名称不能为空", BaseErrorCode.CLIENT_ERROR);
+        }
+        return doUpdateTenantProfile(userId, tenantId, namePresent, name, descriptionPresent, description);
+    }
+
+    private TenantInfoRespDTO doUpdateTenantProfile(Long userId, Long tenantId,
+                                                    boolean namePresent, String name,
+                                                    boolean descriptionPresent, String description) {
         if (tenantId == null) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_ID_IS_NULL);
         }
-        Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
-        if (!isJoinedTenant) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
-        }
+        // 全局锁序第一位先锁活跃租户，再实时校验成员关系与管理员角色（杜绝越权与枚举）。
         TenantDO before = tenantMapper.selectActiveTenantForUpdate(tenantId);
+        if (before == null) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_EXIST);
+        }
+        UserTenantDO membership = tenantAccess.membership(userId, tenantId);
+        if (!RoleEnum.valueOf(membership.getRole()).isAdmin()) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+        }
+
+        String targetName = namePresent ? name.trim() : before.getName();
+        String targetDescription = descriptionPresent ? StrUtil.trimToNull(description) : before.getDescription();
+
         LambdaUpdateWrapper<TenantDO> updateWrapper = Wrappers.lambdaUpdate(TenantDO.class)
                 .eq(TenantDO::getTenantId, tenantId)
                 .eq(TenantDO::getStatus, 1)
                 .eq(TenantDO::getDelFlag, 0)
-                .set(TenantDO::getName, requestParam.getName());
-        if (StrUtil.isNotBlank(requestParam.getDescription())) {
-            updateWrapper.set(TenantDO::getDescription, StrUtil.trimToNull(requestParam.getDescription()));
-        } else if (requestParam.getDescription() != null) {
-            updateWrapper.set(TenantDO::getDescription, null);
+                .set(TenantDO::getName, targetName);
+        if (descriptionPresent) {
+            updateWrapper.set(TenantDO::getDescription, targetDescription);
         }
 
-        boolean profileChanged = before != null && (!java.util.Objects.equals(before.getName(), requestParam.getName())
-                || requestParam.getDescription() != null && !java.util.Objects.equals(before.getDescription(), StrUtil.trimToNull(requestParam.getDescription())));
-        if (profileChanged) updateWrapper.set(TenantDO::getSettingsVersion, Math.addExact(before.getSettingsVersion(), 1));
+        boolean nameChanged = !java.util.Objects.equals(before.getName(), targetName);
+        boolean descChanged = descriptionPresent && !java.util.Objects.equals(before.getDescription(), targetDescription);
+        if (nameChanged || descChanged) {
+            long currentVersion = before.getSettingsVersion() == null ? 0L : before.getSettingsVersion();
+            updateWrapper.set(TenantDO::getSettingsVersion, Math.addExact(currentVersion, 1));
+        }
         int update = tenantMapper.update(updateWrapper);
         if (update < 1) {
             log.error("Update tenant failed, tenantId: {}, userId: {}", tenantId, userId);
             throw new ServerException(TenantErrorCodeEnum.TENANT_UPDATE_ERROR);
         }
         List<String> changed = new ArrayList<>();
-        if (before != null && !java.util.Objects.equals(before.getName(), requestParam.getName())) changed.add("name");
-        if (before != null && !java.util.Objects.equals(before.getDescription(), StrUtil.trimToNull(requestParam.getDescription()))) changed.add("description");
+        if (nameChanged) changed.add("name");
+        if (descChanged) changed.add("description");
         if (!changed.isEmpty()) activityRecorder.record(tenantId,
                 TenantActivityDraft.of(TenantActivityType.TENANT_PROFILE_UPDATED).actor(userId)
-                        .target(TenantActivityTargetType.TENANT, tenantId, requestParam.getName()).detail("changedFields", changed));
+                        .target(TenantActivityTargetType.TENANT, tenantId, targetName).detail("changedFields", changed));
         String cacheKey = RedisKeyConstant.TENANT_INFO_KEY + tenantId;
         stringRedisTemplate.delete(cacheKey);
-        return Boolean.TRUE;
+
+        TenantInfoRespDTO resp = new TenantInfoRespDTO();
+        BeanUtil.copyProperties(before, resp);
+        resp.setName(targetName);
+        resp.setDescription(targetDescription);
+        resp.setPlanTier(TenantPlanPolicy.effectiveTier(before.getType(), before.getPlanTier()).name());
+        resp.setLogoUrl(tenantMediaService.resolveUrl(before.getLogo()));
+        resp.setBannerUrl(tenantMediaService.resolveUrl(before.getBanner()));
+        resp.setRole(membership.getRole());
+        resp.setMemberCount(userTenantService.countActiveMembers(tenantId));
+        return resp;
     }
 
     @QueryCached(name = "TenantCrudServiceImpl.getTenantInfo", keyPrefix = TENANT_INFO_KEY, seconds = HOURS_4, access = TenantQueryAccess.class,
@@ -395,11 +501,14 @@ public class TenantCrudService {
     }
 
     public Boolean sendNotificationInTenant(Long userId, Long tenantId, TenantSendNotificationReqDTO requestParam) {
-        TenantDO tenantDO = validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
-        Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
-        if (!isJoinedTenant) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
+        if (requestParam == null || !VALID_NOTIFICATION_SEVERITIES.contains(requestParam.getSeverity())) {
+            throw new ClientException("消息严重程度仅支持 INFO、WARNING 或 CRITICAL", BaseErrorCode.CLIENT_ERROR);
         }
+        Integer receiverType = requestParam.getReceiverType();
+        if (receiverType == null || receiverType < 1 || receiverType > 3) {
+            throw new ClientException("接收者类型仅支持 1（全员）、2（普通成员）或 3（管理员）", BaseErrorCode.CLIENT_ERROR);
+        }
+        TenantDO tenantDO = tenantAccess.requireTeamAdminEntity(userId, tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
         TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenantDO.getType(), tenantDO.getPlanTier());
         if (entitlement.maxNotificationsPerDay() <= 0) {
             throw new ClientException("当前方案不支持租户群发通知，请升级至标准版或尊享版",
@@ -408,13 +517,12 @@ public class TenantCrudService {
         int effectiveDailyLimit = maxNotificationSendPerDay == null
                 ? entitlement.maxNotificationsPerDay()
                 : Math.min(maxNotificationSendPerDay, entitlement.maxNotificationsPerDay());
-        Integer receiverType = requestParam.getReceiverType();
         List<Long> receiverIdList = new ArrayList<>();
         if (receiverType == 1) {
             receiverIdList = userTenantService.getTenantAllMembers(tenantId).stream().map(UserTenantDO::getUserId).toList();
         } else if (receiverType == 2) {
             receiverIdList = userTenantService.getTenantMembers(tenantId).stream().map(UserTenantDO::getUserId).toList();
-        } else if (receiverType == 3) {
+        } else {
             receiverIdList = userTenantService.getTenantAdmins(tenantId).stream().map(UserTenantDO::getUserId).toList();
         }
 

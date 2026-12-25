@@ -31,6 +31,14 @@ public interface TenantAccessPort {
     /** 校验团队租户启用且用户为有效成员。 */
     TenantSnapshot requireTeamMember(Long userId, Long tenantId);
 
+    /** 校验团队租户启用且用户为有效管理员（ADMIN 或 SUPER_ADMIN），严格遵循存在->成员->团队->管理员顺序。 */
+    default TenantSnapshot requireTeamAdmin(Long userId, Long tenantId) {
+        return requireTeamAdmin(userId, tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+    }
+
+    /** 校验团队租户启用且用户为有效管理员，允许指定非团队租户时的错误码以兼容既有契约。 */
+    TenantSnapshot requireTeamAdmin(Long userId, Long tenantId, TenantErrorCodeEnum notTeamError);
+
     /** 校验目标为启用中的团队租户。 */
     TenantSnapshot requireTeam(Long tenantId, TenantErrorCodeEnum errorCode);
 

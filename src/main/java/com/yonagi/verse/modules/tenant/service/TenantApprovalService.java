@@ -7,7 +7,7 @@ import com.yonagi.verse.modules.tenant.infra.entity.UserTenantDO;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantInviteMapper;
 import com.yonagi.verse.modules.tenant.infra.mapper.TenantJoinRequestMapper;
 import com.yonagi.verse.common.validation.PaginationPolicy;
-import com.yonagi.verse.modules.tenant.api.TeamQueryAccess;
+import com.yonagi.verse.modules.tenant.api.TeamAdminQueryAccess;
 
 import com.yonagi.verse.common.cache.QueryCached;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
@@ -57,14 +57,14 @@ public class TenantApprovalService {
     private final TenantInviteMapper tenantInviteMapper;
     private final TenantActivityRecorder activityRecorder;
 
-    @QueryCached(name = "TenantApprovalServiceImpl.listJoinRequests", keyPrefix = TENANT_JOIN_REQUEST_LIST_KEY, seconds = MINUTES_30, access = TeamQueryAccess.class,
+    @QueryCached(name = "TenantApprovalServiceImpl.listJoinRequests", keyPrefix = TENANT_JOIN_REQUEST_LIST_KEY, seconds = MINUTES_30, access = TeamAdminQueryAccess.class,
             tables = {"t_tenant", "t_user_tenant", "t_user", "t_tenant_join_request"})
     public TenantJoinReqListRespDTO listJoinRequests(Long userId, Long tenantId, Integer pageNum, Integer pageSize) {
         if (pageSize == null) {
             pageSize = 10;
         }
         PaginationPolicy.validate(pageNum, pageSize);
-        tenantAccess.requireTeamMember(userId, tenantId);
+        tenantAccess.requireTeamAdmin(userId, tenantId);
         Page<com.yonagi.verse.modules.tenant.infra.projection.TenantJoinRequestListProjection> pages = tenantJoinRequestMapper.selectPageByTenantId(new Page<>(pageNum, pageSize), tenantId);
         List<TenantJoinReqListRespDTO.TenantJoinReqInfo> records = pages.getRecords().stream()
                 .map(row -> new TenantJoinReqListRespDTO.TenantJoinReqInfo()
@@ -90,12 +90,16 @@ public class TenantApprovalService {
     @Transactional(rollbackFor = Exception.class)
     public Boolean approveJoinRequest(Long userId, Long tenantId, Long requestId) {
         TenantDO tenantDO = tenantAccess.lockActiveTenantForUpdateEntity(tenantId);
+        Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
+        if (!Boolean.TRUE.equals(isJoinedTenant)) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
+        }
         if (!"TEAM".equals(tenantDO.getType())) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
         }
-        Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
-        if (!isJoinedTenant) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
+        String operatorRole = userTenantService.getRoleByUserIdAndTenantId(userId, tenantId);
+        if (operatorRole == null || !RoleEnum.valueOf(operatorRole).isAdmin()) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
         }
         TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenantDO.getType(), tenantDO.getPlanTier());
         if (userTenantService.countActiveMembers(tenantId) >= entitlement.maxMembers()) {
@@ -133,12 +137,9 @@ public class TenantApprovalService {
 
     @Transactional(rollbackFor = Exception.class)
     public Boolean rejectJoinRequest(Long userId, Long tenantId, Long requestId, TenantJoinRejectReqDTO requestParam) {
-        TenantDO tenantDO = validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
-        Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
-        if (!isJoinedTenant) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
-        }
+        TenantDO tenantDO = tenantAccess.requireTeamAdminEntity(userId, tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
         TenantJoinRequestDO tenantJoinRequestDO = validateJoinRequest(userId, tenantId, requestId);
+        String reviewComment = requestParam == null ? null : requestParam.getReviewComment();
         int update = tenantJoinRequestMapper.update(Wrappers.lambdaUpdate(TenantJoinRequestDO.class)
                 .eq(TenantJoinRequestDO::getRequestId, requestId)
                 .eq(TenantJoinRequestDO::getTenantId, tenantId)
@@ -146,7 +147,7 @@ public class TenantApprovalService {
                 .set(TenantJoinRequestDO::getStatus, TenantJoinRequestStatusEnum.REJECTED.name())
                 .set(TenantJoinRequestDO::getReviewedAt, new Date())
                 .set(TenantJoinRequestDO::getReviewedBy, userId)
-                .set(TenantJoinRequestDO::getReviewComment, requestParam.getReviewComment()));
+                .set(TenantJoinRequestDO::getReviewComment, reviewComment));
         if (update < 1) {
             log.error("Reject Join Request Error: tenant {}, requestId {}", tenantId, requestId);
             throw new ServerException(TenantErrorCodeEnum.REQUEST_STATUS_UPDATE_ERROR);
@@ -155,16 +156,16 @@ public class TenantApprovalService {
                 .target(TenantActivityTargetType.MEMBER, tenantJoinRequestDO.getUserId(), userDisplayName(tenantJoinRequestDO.getUserId())));
         notificationService.publishNotification(tenantId, "SYSTEM", "INFO",
                 "申请被拒绝",
-                requestParam.getReviewComment() == null ? "您加入" + tenantDO.getName() + "的申请已被管理员拒绝" : "您加入" + tenantDO.getName() + "的申请已被管理员拒绝，理由：" + requestParam.getReviewComment(),
+                reviewComment == null ? "您加入" + tenantDO.getName() + "的申请已被管理员拒绝" : "您加入" + tenantDO.getName() + "的申请已被管理员拒绝，理由：" + reviewComment,
                 null, java.util.List.of(tenantJoinRequestDO.getUserId()));
         stringRedisTemplate.delete(RedisKeyConstant.TENANT_JOIN_REQUEST_KEY + requestId);
         return Boolean.TRUE;
     }
 
-    @QueryCached(name = "TenantApprovalServiceImpl.getUnreviewedJoinReqCount", keyPrefix = TENANT_JOIN_REQUEST_UNREVIEWED_COUNT_KEY, seconds = MINUTES_30, access = TeamQueryAccess.class,
+    @QueryCached(name = "TenantApprovalServiceImpl.getUnreviewedJoinReqCount", keyPrefix = TENANT_JOIN_REQUEST_UNREVIEWED_COUNT_KEY, seconds = MINUTES_30, access = TeamAdminQueryAccess.class,
             tables = {"t_tenant", "t_user_tenant", "t_user", "t_tenant_join_request"})
     public Long getUnreviewedJoinReqCount(Long userId, Long tenantId) {
-        tenantAccess.requireTeamMember(userId, tenantId);
+        tenantAccess.requireTeamAdmin(userId, tenantId);
         return tenantJoinRequestMapper.selectCount(Wrappers.lambdaQuery(TenantJoinRequestDO.class)
                 .eq(TenantJoinRequestDO::getTenantId, tenantId)
                 .eq(TenantJoinRequestDO::getStatus, TenantJoinRequestStatusEnum.PENDING.name()));

@@ -12,6 +12,7 @@ import com.yonagi.verse.modules.tenant.api.TenantActivityDraft;
 import com.yonagi.verse.modules.tenant.api.TenantActivityTargetType;
 import com.yonagi.verse.modules.tenant.api.TenantActivityType;
 import com.yonagi.verse.common.constant.RedisKeyConstant;
+import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
@@ -70,11 +71,11 @@ public class TenantInviteService {
 
     @Transactional(rollbackFor = Exception.class)
     public TenantInviteRespDTO inviteUser(Long userId, Long tenantId, TenantInviteReqDTO requestParam) {
-        TenantDO tenantDO = validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.INVITE_CODE_CAN_NOT_GENE);
-        Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
-        if (!isJoinedTenant) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
+        Date expireAt = requestParam == null ? null : requestParam.getExpireAt();
+        if (expireAt != null && !expireAt.after(new Date())) {
+            throw new ClientException("邀请码过期时间必须晚于当前时间", BaseErrorCode.CLIENT_ERROR);
         }
+        TenantDO tenantDO = tenantAccess.requireTeamAdminEntity(userId, tenantId, TenantErrorCodeEnum.INVITE_CODE_CAN_NOT_GENE);
         TenantPlanEntitlement entitlement = TenantPlanPolicy.resolve(tenantDO.getType(), tenantDO.getPlanTier());
         int effectiveDailyLimit = maxInviteCodePerDay == null
                 ? entitlement.maxInviteCodesPerDay()
@@ -109,7 +110,7 @@ public class TenantInviteService {
         inviteDO.setCreatedBy(userId);
         inviteDO.setCreateTime(new Date());
         inviteDO.setIsActive(1);
-        inviteDO.setExpiresAt(requestParam.getExpireAt());
+        inviteDO.setExpiresAt(expireAt);
         int insert = tenantInviteMapper.insert(inviteDO);
         if (insert < 1) {
             log.error("Create tenant invite code error: tenant {}, user {}", tenantId, userId);
@@ -118,9 +119,10 @@ public class TenantInviteService {
         inviteCodeFilter.add(inviteCode);
 
         TenantInviteRespDTO resp = new TenantInviteRespDTO();
+        resp.setInviteId(inviteDO.getId());
         resp.setInviteCode(inviteCode);
         resp.setInviteUrl(frontendBaseUrl + "/join/" + inviteCode);
-        resp.setExpiresAt(requestParam.getExpireAt());
+        resp.setExpiresAt(expireAt);
         return resp;
     }
 
@@ -134,7 +136,7 @@ public class TenantInviteService {
 
     public TenantInviteListRespDTO listTenantInviteCodes(Long userId, Long tenantId, Integer pageNum, Integer pageSize) {
         PaginationPolicy.validate(pageNum, pageSize);
-        tenantAccess.requireTeamMember(userId, tenantId);
+        tenantAccess.requireTeamAdmin(userId, tenantId);
         // 自然过期没有写入失效事件；实时 SQL 分页避免缓存整租户候选或冻结页内容。
         Page<com.yonagi.verse.modules.tenant.infra.projection.TenantInviteListProjection> requested = new Page<>(pageNum, pageSize);
         requested.setOptimizeJoinOfCountSql(false);
@@ -158,11 +160,7 @@ public class TenantInviteService {
 
     @Transactional(rollbackFor = Exception.class)
     public Boolean deactivateInviteCode(Long userId, Long tenantId, Long inviteCodeId) {
-        validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
-        Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
-        if (!isJoinedTenant) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
-        }
+        tenantAccess.requireTeamAdminEntity(userId, tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
 
         LambdaQueryWrapper<TenantInviteDO> queryWrapper = Wrappers.lambdaQuery(TenantInviteDO.class)
                 .eq(TenantInviteDO::getId, inviteCodeId)
@@ -193,11 +191,7 @@ public class TenantInviteService {
 
     @Transactional(rollbackFor = Exception.class)
     public Boolean activateInviteCode(Long userId, Long tenantId, Long inviteCodeId) {
-        validationHelper.validateTenantTeamActive(tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
-        Boolean isJoinedTenant = userTenantService.isUserJoinedTenant(userId, tenantId);
-        if (!isJoinedTenant) {
-            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
-        }
+        tenantAccess.requireTeamAdminEntity(userId, tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
 
         LambdaQueryWrapper<TenantInviteDO> queryWrapper = Wrappers.lambdaQuery(TenantInviteDO.class)
                 .eq(TenantInviteDO::getId, inviteCodeId)
