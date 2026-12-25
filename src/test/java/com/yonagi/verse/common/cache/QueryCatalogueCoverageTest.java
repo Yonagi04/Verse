@@ -70,6 +70,14 @@ class QueryCatalogueCoverageTest {
         add("/api/v1/usage/{tenantId}/timeseries", "UsageReportServiceImpl.query");
         add("/api/v1/usage/{tenantId}/breakdown", "UsageReportServiceImpl.breakdown");
         add("/api/v1/usage/{tenantId}/filters", "UsageReportServiceImpl.filterOptions");
+        // OpenAPI 开放平台首批次租户域读接口（复用对应 @QueryCached 策略）
+        add("/openapi/v1/tenants", "TenantCrudService.listTenantsForOpenApi");
+        add("/openapi/v1/tenants/{tenantId}", "TenantCrudServiceImpl.getTenantInfo");
+        add("/openapi/v1/tenants/{tenantId}/overview", "TenantOverviewServiceImpl.detail");
+        add("/openapi/v1/tenants/{tenantId}/members", "TenantMembershipServiceImpl.listTenantMembers");
+        add("/openapi/v1/tenants/{tenantId}/join-requests", "TenantApprovalServiceImpl.listJoinRequests");
+        add("/openapi/v1/tenants/{tenantId}/settings", "TenantSettingsServiceImpl.getSettings");
+        add("/openapi/v1/tenants/{tenantId}/activities", "TenantActivityQueryServiceImpl.listActivities");
     }
     private static void add(String path, String policy) { CORE.put(path, policy); }
 
@@ -142,7 +150,12 @@ class QueryCatalogueCoverageTest {
                     "/api/v1/cost-reconciliation-batches/{batchCode}/cases",
                     "/api/v1/cost-reconciliation-batches/{batchCode}/cases/{caseId}",
                     "/api/v1/llm-services/cost-notification-readiness",
-                    "/api/v1/usage/{tenantId}/export");
+                    "/api/v1/usage/{tenantId}/export",
+                    // 个人中心 OpenAPI 密钥列表低频有界且需实时展示自然过期、最近使用时间与来源 IP，显式不缓存。
+                    "/api/v1/openapi-keys",
+                    // OpenAPI 邀请码列表存在自然过期实时筛选、套餐接口需跨模块实时聚合配额水位，显式不缓存。
+                    "/openapi/v1/tenants/{tenantId}/invites",
+                    "/openapi/v1/tenants/{tenantId}/plan");
 
     @Test void everyCoreGetHasPolicyAndEveryGetIsClassified() throws Exception {
         var scanner = new ClassPathScanningCandidateComponentProvider(false);
@@ -164,7 +177,7 @@ class QueryCatalogueCoverageTest {
         }
         Set<String> classified = new TreeSet<>(CORE.keySet()); classified.addAll(EXCEPTIONS);
         assertEquals(classified, routes, "新增 GET 必须明确缓存策略或业务例外");
-        assertEquals(37, CORE.size());
+        assertEquals(44, CORE.size());
         QueryCatalogue catalogue = QueryCacheTestSupport.catalogue();
         for (String entry : CORE.values()) {
             assertTrue(catalogue.policies().values().stream().anyMatch(policy -> policy.name().equals(entry)), entry);

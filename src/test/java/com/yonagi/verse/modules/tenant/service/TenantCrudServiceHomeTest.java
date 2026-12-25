@@ -241,9 +241,13 @@ class TenantCrudServiceHomeTest {
         freeTeam.setTenantId(20L);
         freeTeam.setType("TEAM");
         freeTeam.setPlanTier("FREE");
+        freeTeam.setStatus(1);
+        freeTeam.setDelFlag(0);
+        when(tenantMapper.selectOne(any())).thenReturn(freeTeam);
         when(validation.validateTenantTeamActive(20L, com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum.TENANT_PERMISSION_DENIED))
                 .thenReturn(freeTeam);
         when(userTenantService.isUserJoinedTenant(10L, 20L)).thenReturn(true);
+        when(userTenantService.getRoleByUserIdAndTenantId(10L, 20L)).thenReturn("ADMIN");
         var notifyReq = new com.yonagi.verse.modules.tenant.web.dto.TenantSendNotificationReqDTO();
         notifyReq.setReceiverType(1);
         notifyReq.setSeverity("INFO");

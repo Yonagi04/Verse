@@ -125,12 +125,14 @@ class TenantActivityBusinessInstrumentationTest {
         request.setStatus("PENDING");
         when(validation.validateTenantTeamActive(eq(20L), any())).thenReturn(tenant);
         when(memberships.isUserJoinedTenant(10L, 20L)).thenReturn(true);
+        when(memberships.getRoleByUserIdAndTenantId(10L, 20L)).thenReturn("ADMIN");
         when(requests.selectOne(any())).thenReturn(request);
         when(requests.update(any())).thenReturn(1);
         when(memberships.createUserTenant(30L, 20L, "MEMBER")).thenReturn(true);
         when(users.selectOne(any())).thenReturn(user(30L, "applicant", "申请人"));
         TenantAccessPolicy tenantAccess = mock(TenantAccessPolicy.class);
         when(tenantAccess.lockActiveTenantForUpdateEntity(20L)).thenReturn(tenant);
+        when(tenantAccess.requireTeamAdminEntity(eq(10L), eq(20L), any())).thenReturn(tenant);
         TenantApprovalService service = new TenantApprovalService(tenantAccess,
                 requests,
                 validation,
@@ -177,8 +179,11 @@ class TenantActivityBusinessInstrumentationTest {
         });
         when(mapper.update(any())).thenReturn(1);
         TenantValidationHelper validation = mock(TenantValidationHelper.class);
-        when(validation.validateTenantTeamActive(eq(20L), any())).thenReturn(teamTenant());
-        TenantInviteService service = new TenantInviteService(mock(TenantAccessPolicy.class),
+        TenantDO team = teamTenant();
+        when(validation.validateTenantTeamActive(eq(20L), any())).thenReturn(team);
+        TenantAccessPolicy inviteTenantAccess = mock(TenantAccessPolicy.class);
+        when(inviteTenantAccess.requireTeamAdminEntity(eq(10L), eq(20L), any())).thenReturn(team);
+        TenantInviteService service = new TenantInviteService(inviteTenantAccess,
                 mock(TenantInviteAccessPolicy.class),
                 mapper,
                 mock(TenantMapper.class),

@@ -1,0 +1,238 @@
+package com.yonagi.verse.common.security;
+
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONObject;
+import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
+import com.yonagi.verse.common.convention.errorcode.OpenApiGatewayErrorCode;
+import com.yonagi.verse.common.convention.exception.ServerException;
+import com.yonagi.verse.common.web.OpenApiRequestIds;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import jakarta.servlet.FilterChain;
+import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.security.core.context.SecurityContextHolder;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+class OpenApiAuthenticationFilterTest {
+
+    private static final String VALID_KEY = "vok_" + "a".repeat(64);
+    private static final String LLM_KEY = "sk_" + "b".repeat(64);
+
+    @Test
+    void matchesOpenApiRootAndSubpathsOnly() {
+        OpenApiAuthenticationFilter filter = new OpenApiAuthenticationFilter(
+                mock(OpenApiKeyAuthPort.class), new SimpleMeterRegistry(), true);
+
+        MockHttpServletRequest root = new MockHttpServletRequest("GET", "/openapi");
+        root.setServletPath("/openapi");
+        assertFalse(filter.shouldNotFilter(root));
+
+        MockHttpServletRequest sub = new MockHttpServletRequest("GET", "/openapi/v1/tenants");
+        sub.setServletPath("/openapi/v1/tenants");
+        assertFalse(filter.shouldNotFilter(sub));
+
+        MockHttpServletRequest console = new MockHttpServletRequest("GET", "/api/v1/tenants");
+        console.setServletPath("/api/v1/tenants");
+        assertTrue(filter.shouldNotFilter(console));
+    }
+
+    @Test
+    void rejectsMissingInvalidPrefixLlmKeyAndJwtWith401WithoutHittingAuthPort() throws Exception {
+        OpenApiKeyAuthPort authPort = mock(OpenApiKeyAuthPort.class);
+        OpenApiAuthenticationFilter filter = new OpenApiAuthenticationFilter(
+                authPort, new SimpleMeterRegistry(), true);
+
+        // Missing token
+        MockHttpServletResponse missingResp = new MockHttpServletResponse();
+        MockHttpServletRequest missingReq = openApiRequest("GET", "/openapi/v1/tenants", null);
+        filter.doFilter(missingReq, missingResp, (req, res) -> {
+            throw new AssertionError("should not pass");
+        });
+        assertEquals(401, missingResp.getStatus());
+        JSONObject missingBody = JSON.parseObject(missingResp.getContentAsString());
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_KEY_MISSING.code(), missingBody.getString("code"));
+        assertNotNull(missingBody.getString("requestId"));
+        assertEquals(missingBody.getString("requestId"), missingResp.getHeader(OpenApiRequestIds.HEADER_NAME));
+
+        // LLM key sk_... rejected with 401
+        MockHttpServletResponse llmResp = new MockHttpServletResponse();
+        filter.doFilter(openApiRequest("GET", "/openapi/v1/tenants", LLM_KEY), llmResp, (req, res) -> {
+            throw new AssertionError("should not pass");
+        });
+        assertEquals(401, llmResp.getStatus());
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_KEY_INVALID.code(),
+                JSON.parseObject(llmResp.getContentAsString()).getString("code"));
+
+        // JWT token rejected with 401
+        MockHttpServletResponse jwtResp = new MockHttpServletResponse();
+        filter.doFilter(openApiRequest("GET", "/openapi/v1/tenants", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig"),
+                jwtResp, (req, res) -> {
+                    throw new AssertionError("should not pass");
+                });
+        assertEquals(401, jwtResp.getStatus());
+        verifyNoInteractions(authPort);
+        assertNull(MDC.get(OpenApiRequestIds.MDC_KEY));
+    }
+
+    @Test
+    void populatesStatelessUserContextRateLimitHeadersAndCleansUpOnSuccess() throws Exception {
+        OpenApiKeyAuthPort authPort = mock(OpenApiKeyAuthPort.class);
+        when(authPort.authenticate(eq(VALID_KEY), eq(false), eq("203.0.113.8")))
+                .thenReturn(OpenApiKeyAuthPort.AuthResult.success(
+                        501L, 10L, "alice", "vok_aaaaaa",
+                        new OpenApiKeyAuthPort.RateLimitInfo(120, 119, 58)));
+        OpenApiAuthenticationFilter filter = new OpenApiAuthenticationFilter(
+                authPort, new SimpleMeterRegistry(), true);
+
+        MockHttpServletRequest request = openApiRequest("GET", "/openapi/v1/tenants", VALID_KEY);
+        request.addHeader("X-Request-Id", "trace_custom_01");
+        request.addHeader("X-Forwarded-For", "203.0.113.8, 10.0.0.1");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        AtomicReference<UserContext> capturedCtx = new AtomicReference<>();
+        AtomicReference<String> capturedMdc = new AtomicReference<>();
+        FilterChain chain = (req, res) -> {
+            capturedCtx.set(UserContextHolder.get());
+            capturedMdc.set(MDC.get(OpenApiRequestIds.MDC_KEY));
+            assertNotNull(SecurityContextHolder.getContext().getAuthentication());
+        };
+
+        filter.doFilter(request, response, chain);
+
+        assertEquals(200, response.getStatus());
+        assertEquals("trace_custom_01", response.getHeader("X-Request-Id"));
+        assertEquals("120", response.getHeader("X-RateLimit-Limit"));
+        assertEquals("119", response.getHeader("X-RateLimit-Remaining"));
+        assertEquals("58", response.getHeader("X-RateLimit-Reset"));
+        assertEquals("trace_custom_01", capturedMdc.get());
+        assertNotNull(capturedCtx.get());
+        assertEquals(10L, capturedCtx.get().getUserId());
+        assertEquals("alice", capturedCtx.get().getUsername());
+        assertEquals(AuthTypeEnum.OPENAPI_KEY, capturedCtx.get().getAuthType());
+        assertEquals(501L, capturedCtx.get().getOpenApiKeyId());
+        assertNull(capturedCtx.get().getCurrentTenantId());
+        assertNull(capturedCtx.get().getRole());
+
+        // finally cleanup verified
+        assertNull(UserContextHolder.get());
+        assertNull(SecurityContextHolder.getContext().getAuthentication());
+        assertNull(MDC.get(OpenApiRequestIds.MDC_KEY));
+    }
+
+    @Test
+    void returns401OnExpired429OnRateLimitAnd503OnDisabledOrUnavailable() throws Exception {
+        OpenApiKeyAuthPort authPort = mock(OpenApiKeyAuthPort.class);
+
+        // Disabled switch -> 503
+        OpenApiAuthenticationFilter disabledFilter = new OpenApiAuthenticationFilter(
+                authPort, new SimpleMeterRegistry(), false);
+        MockHttpServletResponse disabledResp = new MockHttpServletResponse();
+        disabledFilter.doFilter(openApiRequest("GET", "/openapi/v1/tenants", VALID_KEY), disabledResp, (r, s) -> {});
+        assertEquals(503, disabledResp.getStatus());
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_DISABLED.code(),
+                JSON.parseObject(disabledResp.getContentAsString()).getString("code"));
+        verifyNoInteractions(authPort);
+
+        OpenApiAuthenticationFilter filter = new OpenApiAuthenticationFilter(
+                authPort, new SimpleMeterRegistry(), true);
+
+        // Expired -> 401 OPENAPI_KEY_EXPIRED
+        when(authPort.authenticate(eq(VALID_KEY), eq(false), anyString()))
+                .thenReturn(OpenApiKeyAuthPort.AuthResult.failure(OpenApiKeyAuthPort.Outcome.EXPIRED, 501L, 10L, "vok_aaaaaa"));
+        MockHttpServletResponse expiredResp = new MockHttpServletResponse();
+        filter.doFilter(openApiRequest("GET", "/openapi/v1/tenants", VALID_KEY), expiredResp, (r, s) -> {});
+        assertEquals(401, expiredResp.getStatus());
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_KEY_EXPIRED.code(),
+                JSON.parseObject(expiredResp.getContentAsString()).getString("code"));
+
+        // Rate limited -> 429 + Retry-After
+        when(authPort.authenticate(eq(VALID_KEY), eq(true), anyString()))
+                .thenReturn(OpenApiKeyAuthPort.AuthResult.rateLimited(
+                        501L, 10L, "vok_aaaaaa", new OpenApiKeyAuthPort.RateLimitInfo(60, 0, 42)));
+        MockHttpServletResponse limitedResp = new MockHttpServletResponse();
+        filter.doFilter(openApiRequest("POST", "/openapi/v1/tenants", VALID_KEY), limitedResp, (r, s) -> {});
+        assertEquals(429, limitedResp.getStatus());
+        assertEquals("42", limitedResp.getHeader("Retry-After"));
+        assertEquals("0", limitedResp.getHeader("X-RateLimit-Remaining"));
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_RATE_LIMITED.code(),
+                JSON.parseObject(limitedResp.getContentAsString()).getString("code"));
+
+        // Infrastructure exception -> 503
+        when(authPort.authenticate(eq(VALID_KEY), anyBoolean(), anyString()))
+                .thenThrow(new ServerException(OpenApiGatewayErrorCode.OPENAPI_AUTH_UNAVAILABLE));
+        MockHttpServletResponse unavailResp = new MockHttpServletResponse();
+        filter.doFilter(openApiRequest("GET", "/openapi/v1/tenants", VALID_KEY), unavailResp, (r, s) -> {});
+        assertEquals(503, unavailResp.getStatus());
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_AUTH_UNAVAILABLE.code(),
+                JSON.parseObject(unavailResp.getContentAsString()).getString("code"));
+    }
+
+    @Test
+    void jwtFilterRejectsOpenApiKeyOnConsolePathSkipsOpenApiPathAndSkipsTenantForConsoleKeyPath() throws Exception {
+        SessionAuthPort sessions = mock(SessionAuthPort.class);
+        TenantContextPort tenantContext = mock(TenantContextPort.class);
+        ScopedSessionAuthPort scoped = mock(ScopedSessionAuthPort.class);
+        JwtAuthenticationFilter jwtFilter = new JwtAuthenticationFilter(sessions, tenantContext, scoped);
+
+        // Skips /openapi and /openapi/v1/tenants
+        MockHttpServletRequest openApiRoot = openApiRequest("GET", "/openapi", VALID_KEY);
+        assertTrue(jwtFilter.shouldNotFilter(openApiRoot));
+        MockHttpServletRequest openApiSub = openApiRequest("GET", "/openapi/v1/tenants", VALID_KEY);
+        assertTrue(jwtFilter.shouldNotFilter(openApiSub));
+
+        // OpenAPI Key calling console /api/v1/tenants -> fast 401 without touching sessions
+        MockHttpServletRequest consoleWithOpenApiKey = new MockHttpServletRequest("GET", "/api/v1/tenants");
+        consoleWithOpenApiKey.setServletPath("/api/v1/tenants");
+        consoleWithOpenApiKey.addHeader("Authorization", "Bearer " + VALID_KEY);
+        MockHttpServletResponse consoleResp = new MockHttpServletResponse();
+        jwtFilter.doFilterInternal(consoleWithOpenApiKey, consoleResp, (r, s) -> {
+            throw new AssertionError("must not pass");
+        });
+        assertEquals(401, consoleResp.getStatus());
+        assertEquals(BaseErrorCode.TOKEN_INVALID.code(),
+                JSON.parseObject(consoleResp.getContentAsString()).getString("code"));
+        verifyNoInteractions(sessions, tenantContext);
+
+        // Console /api/v1/openapi-keys is account-scoped (does not invoke resolveActiveTenant)
+        when(sessions.authenticateSession("valid-jwt"))
+                .thenReturn(new AuthenticatedSession(10L, "alice", "sess-1", "hash-1", System.currentTimeMillis() + 60_000L));
+        MockHttpServletRequest keyManageReq = new MockHttpServletRequest("GET", "/api/v1/openapi-keys");
+        keyManageReq.setServletPath("/api/v1/openapi-keys");
+        keyManageReq.addHeader("Authorization", "Bearer valid-jwt");
+        AtomicBoolean passed = new AtomicBoolean(false);
+        jwtFilter.doFilterInternal(keyManageReq, new MockHttpServletResponse(), (r, s) -> {
+            passed.set(true);
+            assertEquals(AuthTypeEnum.JWT, UserContextHolder.get().getAuthType());
+            assertNull(UserContextHolder.get().getCurrentTenantId());
+        });
+        assertTrue(passed.get());
+        verify(sessions).authenticateSession("valid-jwt");
+        verifyNoInteractions(tenantContext);
+    }
+
+    private static MockHttpServletRequest openApiRequest(String method, String path, String bearerToken) {
+        MockHttpServletRequest request = new MockHttpServletRequest(method, path);
+        request.setServletPath(path);
+        if (bearerToken != null) {
+            request.addHeader("Authorization", "Bearer " + bearerToken);
+        }
+        return request;
+    }
+}

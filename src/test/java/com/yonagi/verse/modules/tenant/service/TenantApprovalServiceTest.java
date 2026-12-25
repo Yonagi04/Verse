@@ -89,8 +89,10 @@ class TenantApprovalServiceTest {
         when(validation.validateTenantTeamActive(eq(20L), any())).thenReturn(tenant);
         TenantAccessPolicy tenantAccess = mock(TenantAccessPolicy.class);
         when(tenantAccess.lockActiveTenantForUpdateEntity(20L)).thenReturn(tenant);
+        when(tenantAccess.requireTeamAdminEntity(anyLong(), eq(20L), any())).thenReturn(tenant);
         memberships = mock(UserTenantService.class);
         when(memberships.isUserJoinedTenant(anyLong(), eq(20L))).thenReturn(true);
+        when(memberships.getRoleByUserIdAndTenantId(anyLong(), eq(20L))).thenReturn("ADMIN");
         when(memberships.createUserTenant(30L, 20L, "MEMBER")).thenReturn(true);
         notifications = mock(com.yonagi.verse.modules.tenant.api.TenantNotificationPort.class);
         invites = mock(TenantInviteService.class);
