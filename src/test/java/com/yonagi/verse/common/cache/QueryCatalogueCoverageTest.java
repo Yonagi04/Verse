@@ -78,6 +78,18 @@ class QueryCatalogueCoverageTest {
         add("/openapi/v1/tenants/{tenantId}/join-requests", "TenantApprovalServiceImpl.listJoinRequests");
         add("/openapi/v1/tenants/{tenantId}/settings", "TenantSettingsServiceImpl.getSettings");
         add("/openapi/v1/tenants/{tenantId}/activities", "TenantActivityQueryServiceImpl.listActivities");
+        // OpenAPI 开放平台第二批次网关核心三域读接口（复用对应 @QueryCached 策略）
+        add("/openapi/v1/tenants/{tenantId}/api-keys", "ApiKeyServiceImpl.listApiKeys");
+        add("/openapi/v1/tenants/{tenantId}/usage/dashboard", "UsageReportServiceImpl.dashboard");
+        add("/openapi/v1/tenants/{tenantId}/usage/overview", "UsageReportServiceImpl.query");
+        add("/openapi/v1/tenants/{tenantId}/usage/timeseries", "UsageReportServiceImpl.query");
+        add("/openapi/v1/tenants/{tenantId}/usage/breakdown", "UsageReportServiceImpl.breakdown");
+        add("/openapi/v1/tenants/{tenantId}/usage/filters", "UsageReportServiceImpl.filterOptions");
+        add("/openapi/v1/llm/tags", "LlmManageServiceImpl.listTags");
+        add("/openapi/v1/tenants/{tenantId}/llm-services", "LlmManageServiceImpl.listLlmService");
+        add("/openapi/v1/tenants/{tenantId}/llm-services/{serviceId}", "LlmManageServiceImpl.getLlmInfo");
+        add("/openapi/v1/tenants/{tenantId}/llm-audits", "LlmAuditServiceImpl.listAudit");
+        add("/openapi/v1/tenants/{tenantId}/llm-audits/{auditId}", "LlmAuditServiceImpl.getAuditDetail");
     }
     private static void add(String path, String policy) { CORE.put(path, policy); }
 
@@ -153,9 +165,10 @@ class QueryCatalogueCoverageTest {
                     "/api/v1/usage/{tenantId}/export",
                     // 个人中心 OpenAPI 密钥列表低频有界且需实时展示自然过期、最近使用时间与来源 IP，显式不缓存。
                     "/api/v1/openapi-keys",
-                    // OpenAPI 邀请码列表存在自然过期实时筛选、套餐接口需跨模块实时聚合配额水位，显式不缓存。
+                    // OpenAPI 邀请码列表存在自然过期实时筛选、套餐接口需跨模块实时聚合配额水位，单 Key 成本水位强实时，显式不缓存。
                     "/openapi/v1/tenants/{tenantId}/invites",
-                    "/openapi/v1/tenants/{tenantId}/plan");
+                    "/openapi/v1/tenants/{tenantId}/plan",
+                    "/openapi/v1/tenants/{tenantId}/api-keys/{apiKeyId}/cost-status");
 
     @Test void everyCoreGetHasPolicyAndEveryGetIsClassified() throws Exception {
         var scanner = new ClassPathScanningCandidateComponentProvider(false);
@@ -177,7 +190,7 @@ class QueryCatalogueCoverageTest {
         }
         Set<String> classified = new TreeSet<>(CORE.keySet()); classified.addAll(EXCEPTIONS);
         assertEquals(classified, routes, "新增 GET 必须明确缓存策略或业务例外");
-        assertEquals(44, CORE.size());
+        assertEquals(55, CORE.size());
         QueryCatalogue catalogue = QueryCacheTestSupport.catalogue();
         for (String entry : CORE.values()) {
             assertTrue(catalogue.policies().values().stream().anyMatch(policy -> policy.name().equals(entry)), entry);

@@ -462,7 +462,7 @@ class TenantOpenApiControllersMockMvcTest {
                 }
             }
         }
-        assertTrue(matched >= 5, "Expected at least 5 OpenAPI controllers, found " + matched);
+        assertTrue(matched >= 9, "Expected at least 9 OpenAPI controllers, found " + matched);
     }
 
     private TenantInfoRespDTO detail(Long id, String name, String desc, int auditEnabled) {
