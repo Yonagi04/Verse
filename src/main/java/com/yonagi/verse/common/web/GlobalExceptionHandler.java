@@ -1,27 +1,41 @@
 package com.yonagi.verse.common.web;
 
+import com.alibaba.fastjson2.JSON;
 import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
+import com.yonagi.verse.common.convention.errorcode.OpenApiGatewayErrorCode;
 import com.yonagi.verse.common.convention.exception.AbstractException;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
+import com.yonagi.verse.common.security.OpenApiPaths;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.stereotype.Component;
 import org.springframework.validation.BindingResult;
 import org.springframework.validation.FieldError;
+import org.springframework.web.HttpMediaTypeNotAcceptableException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.HandlerMapping;
+import org.springframework.web.servlet.NoHandlerFoundException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -37,6 +51,20 @@ import java.util.Optional;
 public class GlobalExceptionHandler {
 
     private static final int MAX_LOG_STACK_FRAMES = 12;
+
+    private final OpenApiHttpStatusMapper openApiHttpStatusMapper;
+
+    /** 兼容既有无参单元测试构造器。 */
+    public GlobalExceptionHandler() {
+        this(new OpenApiHttpStatusMapper(List.of()));
+    }
+
+    @Autowired
+    public GlobalExceptionHandler(OpenApiHttpStatusMapper openApiHttpStatusMapper) {
+        this.openApiHttpStatusMapper = openApiHttpStatusMapper == null
+                ? new OpenApiHttpStatusMapper(List.of())
+                : openApiHttpStatusMapper;
+    }
 
     /** 精确金额解码失败仍返回管理接口业务错误，不能落入未知服务异常。 */
     @ExceptionHandler(org.springframework.http.converter.HttpMessageNotReadableException.class)
@@ -143,14 +171,65 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * 拦截不支持的 Content-Type 协议错误，避免落入未知系统异常。
+     * 拦截不支持的 Content-Type 协议错误，避免落入未知系统异常；OpenAPI 路径返回真实 415 与 requestId。
      */
     @ExceptionHandler(value = {HttpMediaTypeNotSupportedException.class})
     public Result<Void> handleHttpMediaTypeNotSupportedException(HttpServletRequest request,
                                                                  HttpMediaTypeNotSupportedException ex) {
         log.warn("[{}] {} 请求内容类型不支持: type={}",
                 request.getMethod(), routePattern(request), ex.getClass().getSimpleName());
+        if (OpenApiPaths.isOpenApiPath(request)) {
+            OpenApiHttpStatusMapper.ResolvedError resolved =
+                    openApiHttpStatusMapper.resolve(OpenApiGatewayErrorCode.OPENAPI_MEDIA_TYPE_NOT_SUPPORTED);
+            return writeOpenApiPreRoutingStatus(request, resolved);
+        }
         return Results.failure(BaseErrorCode.CLIENT_ERROR.code(), "请求内容类型不支持");
+    }
+
+    /** 拦截 OpenAPI 预路由 404（非 OpenAPI 路径保持既有全局兜底语义）。 */
+    @ExceptionHandler(value = {NoResourceFoundException.class, NoHandlerFoundException.class})
+    public ResponseEntity<Result<Void>> handleNotFound(HttpServletRequest request, Exception ex) {
+        if (OpenApiPaths.isOpenApiPath(request)) {
+            OpenApiHttpStatusMapper.ResolvedError resolved =
+                    openApiHttpStatusMapper.resolve(OpenApiGatewayErrorCode.OPENAPI_ENDPOINT_NOT_FOUND);
+            return buildOpenApiResponse(request, resolved);
+        }
+        logFailure(request, BaseErrorCode.SERVICE_ERROR.code(), ex);
+        return ResponseEntity.ok(Results.failure());
+    }
+
+    /** 拦截 OpenAPI 预路由 405（非 OpenAPI 路径保持既有全局兜底语义）。 */
+    @ExceptionHandler(value = {HttpRequestMethodNotSupportedException.class})
+    public ResponseEntity<Result<Void>> handleMethodNotSupported(HttpServletRequest request,
+                                                                 HttpRequestMethodNotSupportedException ex) {
+        if (OpenApiPaths.isOpenApiPath(request)) {
+            OpenApiHttpStatusMapper.ResolvedError resolved =
+                    openApiHttpStatusMapper.resolve(OpenApiGatewayErrorCode.OPENAPI_METHOD_NOT_ALLOWED);
+            return buildOpenApiResponse(request, resolved);
+        }
+        logFailure(request, BaseErrorCode.SERVICE_ERROR.code(), ex);
+        return ResponseEntity.ok(Results.failure());
+    }
+
+    /** 拦截 OpenAPI 预路由 406（直接写出 JSON 绕过内容协商；非 OpenAPI 路径保持既有全局兜底语义）。 */
+    @ExceptionHandler(value = {HttpMediaTypeNotAcceptableException.class})
+    public ResponseEntity<Result<Void>> handleMediaTypeNotAcceptable(HttpServletRequest request,
+                                                                     HttpServletResponse response,
+                                                                     HttpMediaTypeNotAcceptableException ex) throws java.io.IOException {
+        if (OpenApiPaths.isOpenApiPath(request)) {
+            OpenApiHttpStatusMapper.ResolvedError resolved =
+                    openApiHttpStatusMapper.resolve(OpenApiGatewayErrorCode.OPENAPI_MEDIA_TYPE_NOT_ACCEPTABLE);
+            String requestId = OpenApiRequestIds.current(request);
+            Result<Void> body = Results.failure(resolved.code(), resolved.message()).setRequestId(requestId);
+            response.setStatus(resolved.status().value());
+            response.setHeader(OpenApiRequestIds.HEADER_NAME, requestId);
+            response.setContentType("application/json;charset=UTF-8");
+            response.getWriter().write(JSON.toJSONString(body));
+            response.getWriter().flush();
+            return null;
+        }
+        logFailure(request, BaseErrorCode.SERVICE_ERROR.code(), ex);
+        return ResponseEntity.ok(Results.failure());
     }
 
     /** 将可处理的未知异常转换为通用失败，致命错误继续传播。 */
@@ -158,7 +237,34 @@ public class GlobalExceptionHandler {
     public Result<Void> throwableException(HttpServletRequest request, Throwable throwable) {
         FatalErrors.rethrowIfFatal(throwable);
         logFailure(request, BaseErrorCode.SERVICE_ERROR.code(), throwable);
+        if (OpenApiPaths.isOpenApiPath(request)) {
+            OpenApiHttpStatusMapper.ResolvedError resolved =
+                    openApiHttpStatusMapper.resolve(BaseErrorCode.SERVICE_ERROR);
+            return writeOpenApiPreRoutingStatus(request, resolved);
+        }
         return Results.failure();
+    }
+
+    private ResponseEntity<Result<Void>> buildOpenApiResponse(HttpServletRequest request,
+                                                              OpenApiHttpStatusMapper.ResolvedError resolved) {
+        String requestId = OpenApiRequestIds.current(request);
+        Result<Void> body = Results.failure(resolved.code(), resolved.message()).setRequestId(requestId);
+        HttpHeaders headers = new HttpHeaders();
+        headers.set(OpenApiRequestIds.HEADER_NAME, requestId);
+        return ResponseEntity.status(resolved.status()).headers(headers).body(body);
+    }
+
+    private Result<Void> writeOpenApiPreRoutingStatus(HttpServletRequest request,
+                                                      OpenApiHttpStatusMapper.ResolvedError resolved) {
+        String requestId = OpenApiRequestIds.current(request);
+        if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes attrs) {
+            HttpServletResponse response = attrs.getResponse();
+            if (response != null) {
+                response.setStatus(resolved.status().value());
+                response.setHeader(OpenApiRequestIds.HEADER_NAME, requestId);
+            }
+        }
+        return Results.failure(resolved.code(), resolved.message()).setRequestId(requestId);
     }
 
     private void logFailure(HttpServletRequest request, String errorCode, Throwable failure) {

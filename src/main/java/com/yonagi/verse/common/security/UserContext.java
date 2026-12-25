@@ -55,4 +55,14 @@ public class UserContext {
      * API Key 级 TPM 上限（NULL=不限，仅 API Key 认证场景写入）
      */
     private Integer apiKeyRateLimitTpm;
+
+    /**
+     * 当前请求的认证凭证类型（JWT / API_KEY / OPENAPI_KEY）
+     */
+    private AuthTypeEnum authType;
+
+    /**
+     * OpenAPI Key 业务 ID（仅 OpenAPI Key 认证场景写入，其他场景为 null）
+     */
+    private Long openApiKeyId;
 }

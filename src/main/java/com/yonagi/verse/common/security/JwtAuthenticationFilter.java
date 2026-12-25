@@ -58,6 +58,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         if (path.startsWith("/api/v1/billing/webhooks/")) {
             return true;
         }
+        // /openapi 与 /openapi/** 走独立 OpenApiAuthenticationFilter，绝不落入 JWT 过滤链。
+        if (OpenApiPaths.isOpenApiPath(request)) {
+            return true;
+        }
         // /ws 走 WebSocket 握手认证；/api/v1/openai/** 与 /api/v1/rerank 走 API Key 认证
         if (path.startsWith("/ws") || path.startsWith("/api/v1/openai/") || "/api/v1/rerank".equals(path)) {
             String token = extractToken(request);
@@ -80,6 +84,12 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         if (token == null) {
             // 无 Token → 放行，由 SecurityConfig 处理认证要求
             filterChain.doFilter(request, response);
+            return;
+        }
+        // OpenAPI 密钥禁止访问控制台 /api/v1/**，查库前直接快拒 401。
+        if (OpenApiPaths.isOpenApiKeyToken(token)) {
+            log.warn("拒绝使用 OpenAPI Key 访问非开放平台接口: method={}, path={}", request.getMethod(), path);
+            writeErrorResponse(response, HttpServletResponse.SC_UNAUTHORIZED, BaseErrorCode.TOKEN_INVALID);
             return;
         }
 
@@ -107,6 +117,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             Long userId = identity.userId();
             // 每次请求均以数据库状态端口为权威来源，切换租户后无需重新签发 JWT。
             boolean accountScoped = path.equals("/api/v1/skills") || path.startsWith("/api/v1/skills/")
+                    || OpenApiPaths.isConsoleKeyPath(path)
                     || scopedSessions.isAccountScopedPath(path);
             if (handoff && !scoped) {
                 request.setAttribute(scopedSessions.parentIdentityAttribute(),
@@ -126,6 +137,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                     .setUserId(userId)
                     .setUsername(identity.username())
                     .setTokenHash(identity.tokenHash())
+                    .setAuthType(AuthTypeEnum.JWT)
                     .setCurrentTenantId(activeTenantId)
                     .setRole(role != null ? role.name() : null)
                     .setAuthorities(permissions.stream().map(PermissionEnum::getCode).toList());
