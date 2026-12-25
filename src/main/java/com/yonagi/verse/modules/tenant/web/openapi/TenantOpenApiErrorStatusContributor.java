@@ -67,6 +67,7 @@ public class TenantOpenApiErrorStatusContributor implements OpenApiErrorStatusCo
             Map.entry(TenantErrorCodeEnum.REQUEST_NOT_FOUND.code(), OpenApiErrorResolution.of(HttpStatus.NOT_FOUND)),
 
             // 409 Conflict
+            Map.entry(TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH.code(), OpenApiErrorResolution.of(HttpStatus.CONFLICT)),
             Map.entry(TenantErrorCodeEnum.REQUEST_HAS_BEEN_REVIEWED.code(), OpenApiErrorResolution.of(HttpStatus.CONFLICT)),
             Map.entry(TenantErrorCodeEnum.INVITE_CODE_CAN_NOT_DEACTIVATE.code(), OpenApiErrorResolution.of(HttpStatus.CONFLICT)),
             Map.entry(TenantErrorCodeEnum.INVITE_CODE_CAN_NOT_ACTIVATE.code(), OpenApiErrorResolution.of(HttpStatus.CONFLICT)),

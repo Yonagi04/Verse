@@ -86,10 +86,11 @@ public final class OpenApiTimestamps {
     }
 
     /**
-     * 解析灵活 ISO-8601 时间参数（支持带时区偏移、UTC {@code Z} 或上海本地 {@code LocalDateTime}）为上海时区 {@link LocalDateTime}。
+     * 解析灵活 ISO-8601 时间参数（支持带时区偏移、UTC {@code Z} 或上海本地 {@code LocalDateTime}）为上海时区整秒精度 {@link LocalDateTime}，
+     * 保证范围校验、查询缓存键、数据库窗口筛选与秒级 ISO-8601 输出口径一致。
      *
      * @param raw 原始时间字符串（为空返回 {@code null}）
-     * @return 上海时区本地时间
+     * @return 截断至整秒的上海时区本地时间
      * @throws IllegalArgumentException 当字符串非空但格式非法时抛出
      */
     public static LocalDateTime parseFlexibleShanghaiLocalDateTime(String raw) {
@@ -100,19 +101,22 @@ public final class OpenApiTimestamps {
         try {
             return OffsetDateTime.parse(trimmed)
                     .atZoneSameInstant(SHANGHAI)
-                    .toLocalDateTime();
+                    .toLocalDateTime()
+                    .truncatedTo(ChronoUnit.SECONDS);
         } catch (DateTimeParseException ignored) {
             // 尝试 Instant / LocalDateTime
         }
         try {
             return Instant.parse(trimmed)
                     .atZone(SHANGHAI)
-                    .toLocalDateTime();
+                    .toLocalDateTime()
+                    .truncatedTo(ChronoUnit.SECONDS);
         } catch (DateTimeParseException ignored) {
             // 尝试 LocalDateTime
         }
         try {
-            return LocalDateTime.parse(trimmed);
+            return LocalDateTime.parse(trimmed)
+                    .truncatedTo(ChronoUnit.SECONDS);
         } catch (DateTimeParseException ex) {
             throw new IllegalArgumentException("Invalid ISO-8601 timestamp", ex);
         }

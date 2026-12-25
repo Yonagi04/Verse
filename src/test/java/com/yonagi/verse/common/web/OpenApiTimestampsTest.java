@@ -68,6 +68,16 @@ class OpenApiTimestampsTest {
         assertEquals(LocalDateTime.of(2026, 12, 25, 8, 0, 0),
                 OpenApiTimestamps.parseFlexibleShanghaiLocalDateTime("2026-12-25T08:00:00"));
 
+        // 亚秒精度统一截断至整秒，与秒级 ISO-8601 输出及缓存键口径一致
+        assertEquals(LocalDateTime.of(2026, 12, 25, 10, 0, 0),
+                OpenApiTimestamps.parseFlexibleShanghaiLocalDateTime("2026-12-25T02:00:00.987654321Z"));
+        assertEquals(LocalDateTime.of(2026, 12, 25, 10, 0, 0),
+                OpenApiTimestamps.parseFlexibleShanghaiLocalDateTime("2026-12-25T10:00:00.200+08:00"));
+        assertEquals(LocalDateTime.of(2026, 12, 25, 10, 0, 0),
+                OpenApiTimestamps.parseFlexibleShanghaiLocalDateTime("2026-12-25T10:00:00.800+08:00"));
+        assertEquals(LocalDateTime.of(2026, 12, 25, 8, 0, 0),
+                OpenApiTimestamps.parseFlexibleShanghaiLocalDateTime("2026-12-25T08:00:00.456"));
+
         assertThrows(IllegalArgumentException.class,
                 () -> OpenApiTimestamps.parseFlexibleShanghaiLocalDateTime("2026/12/25"));
     }

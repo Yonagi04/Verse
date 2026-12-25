@@ -10,6 +10,7 @@ import com.yonagi.verse.common.cache.QueryAccessPolicy;
 import com.yonagi.verse.modules.usage.infra.config.UsageReportingProperties;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.enums.*;
+import com.yonagi.verse.common.security.AuthTypeEnum;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import com.yonagi.verse.modules.tenant.api.TenantMembershipPort;
@@ -128,14 +129,22 @@ public class UsageReportAccessPolicy implements QueryAccessPolicy {
     }
 
     private RoleEnum requireRole(UserContext context, Long tenantId) {
-        if (context == null || context.getUserId() == null || tenantId == null
-                || !userTenantService.isUserJoinedTenant(context.getUserId(), tenantId))
+        if (context == null || context.getUserId() == null || tenantId == null) {
             throw new ClientException(UsageReportingErrorCodeEnum.PERMISSION_DENIED);
+        }
+        if (!userTenantService.isUserJoinedTenant(context.getUserId(), tenantId)) {
+            if (context.getAuthType() == AuthTypeEnum.OPENAPI_KEY) {
+                throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
+            }
+            throw new ClientException(UsageReportingErrorCodeEnum.PERMISSION_DENIED);
+        }
         String current = userTenantService.getRoleByUserIdAndTenantId(context.getUserId(), tenantId);
-        if (context.getRole() != null && !context.getRole().equals(current))
+        if (context.getRole() != null && !context.getRole().equals(current)) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH);
-        try { return RoleEnum.valueOf(current); }
-        catch (IllegalArgumentException | NullPointerException error) {
+        }
+        try {
+            return RoleEnum.valueOf(current);
+        } catch (IllegalArgumentException | NullPointerException error) {
             throw new ClientException(UsageReportingErrorCodeEnum.PERMISSION_DENIED);
         }
     }

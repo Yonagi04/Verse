@@ -78,6 +78,8 @@ class OpenApiExceptionHandlerTest {
         assertEquals(HttpStatus.FORBIDDEN,
                 mapper.resolve(new ClientException(TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP)).status());
         assertEquals(HttpStatus.CONFLICT,
+                mapper.resolve(new ClientException(TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH)).status());
+        assertEquals(HttpStatus.CONFLICT,
                 mapper.resolve(new ClientException(TenantErrorCodeEnum.REQUEST_HAS_BEEN_REVIEWED)).status());
         assertEquals(HttpStatus.CONFLICT,
                 mapper.resolve(new ClientException(UserErrorCodeEnum.USER_ACCOUNT_CLOSED)).status());

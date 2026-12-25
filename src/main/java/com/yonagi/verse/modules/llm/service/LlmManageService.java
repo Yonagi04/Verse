@@ -12,6 +12,7 @@ import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.tenant.api.TenantQueryAccess;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.PricingConfigReqDTO;
+import com.yonagi.verse.modules.llm.api.PricingConfigRespDTO;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.LlmPlanPolicy;
 
@@ -305,13 +306,17 @@ public class LlmManageService {
         String maskedApiKey = "API_KEY".equals(credentialModeName) && requestParam.getApiKey() != null
                 ? SensitiveUtil.maskApiKey(requestParam.getApiKey())
                 : null;
+        PricingConfigRespDTO pricingSnapshot = (requestParam.getPricing() == null
+                || !Boolean.TRUE.equals(requestParam.getPricing().getEnabled()))
+                ? disabledPricingSnapshot()
+                : pricingConfigurationService.current(llmServiceId);
         return buildServiceInfoResp(
                 llmServiceDO,
                 actor.username() == null ? "已注销用户" : actor.username(),
                 maskedApiKey,
-                bindings,
+                copyNormalizedCapabilities(bindings),
                 requestParam.getTagCodes() == null ? List.of() : metadataService.tags(llmServiceId),
-                requestParam.getPricing() == null ? null : pricingConfigurationService.current(llmServiceId));
+                pricingSnapshot);
     }
 
     @QueryCached(name = "LlmManageServiceImpl.listLlmService", keyPrefix = LLM_SERVICE_MANAGE_LIST_KEY, seconds = HOURS_4, access = TenantQueryAccess.class,
@@ -755,7 +760,7 @@ public class LlmManageService {
                                                        String maskedApiKey,
                                                        List<CapabilityBindingReqDTO> capabilities,
                                                        List<String> tagCodes,
-                                                       com.yonagi.verse.modules.llm.api.PricingConfigRespDTO pricing) {
+                                                       PricingConfigRespDTO pricing) {
         LlmServiceInfoRespDTO respDTO = new LlmServiceInfoRespDTO();
         // 供应商配置在实体中是 JSON 字符串，跳过自动复制，随后显式解析为 Map。
         BeanUtil.copyProperties(llmServiceDO, respDTO, "providerSettings");
@@ -766,6 +771,27 @@ public class LlmManageService {
         respDTO.setTagCodes(tagCodes);
         respDTO.setPricing(pricing);
         return respDTO;
+    }
+
+    /** 构造未启用计费的默认定价快照，与 {@link PricingConfigurationService#current(Long)} 契约保持一致。 */
+    private static PricingConfigRespDTO disabledPricingSnapshot() {
+        PricingConfigRespDTO pricing = new PricingConfigRespDTO();
+        pricing.setEnabled(false);
+        return pricing;
+    }
+
+    /** 复制并归一化响应快照中的能力启用标记，避免透传入参中的 {@code null} 或原地修改请求对象。 */
+    private static List<CapabilityBindingReqDTO> copyNormalizedCapabilities(List<CapabilityBindingReqDTO> bindings) {
+        if (bindings == null || bindings.isEmpty()) {
+            return List.of();
+        }
+        return bindings.stream().map(binding -> {
+            CapabilityBindingReqDTO copy = new CapabilityBindingReqDTO();
+            copy.setOperation(binding.getOperation());
+            copy.setUpstreamProtocol(binding.getUpstreamProtocol());
+            copy.setEnabled(!Boolean.FALSE.equals(binding.getEnabled()));
+            return copy;
+        }).toList();
     }
 
     private void validateTokenLimits(LlmServiceDO existing, Long contextWindow,

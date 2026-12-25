@@ -11,12 +11,15 @@ import com.yonagi.verse.common.util.AesUtil;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.identity.api.UserErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.LlmManageErrorCodeEnum;
+import com.yonagi.verse.modules.llm.api.PricingConfigReqDTO;
+import com.yonagi.verse.modules.llm.api.PricingConfigRespDTO;
 import com.yonagi.verse.modules.llm.domain.LlmAuditErrorCodeEnum;
 import com.yonagi.verse.modules.llm.infra.entity.LlmAuditLogDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmAuditLogMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
+import com.yonagi.verse.modules.llm.web.dto.CapabilityBindingReqDTO;
 import com.yonagi.verse.modules.llm.web.dto.LlmServiceAddReqDTO;
 import com.yonagi.verse.modules.llm.web.dto.LlmServiceInfoRespDTO;
 import com.yonagi.verse.modules.llm.web.dto.LlmServiceRemoveReqDTO;
@@ -55,6 +58,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -187,9 +192,73 @@ class LlmOpenApiSecurityHardeningTest {
         assertNotNull(detail.getApiKey());
         assertFalse(detail.getApiKey().contains("sk-upstream-secret-9999"));
         assertEquals(List.of("chat"), detail.getTagCodes());
+        // 省略 pricing 时与 GET/PATCH 契约一致，直接返回 enabled=false 且不额外查库
+        assertNotNull(detail.getPricing());
+        assertEquals(Boolean.FALSE, detail.getPricing().getEnabled());
+        assertNotNull(detail.getCapabilities());
+        assertEquals(1, detail.getCapabilities().size());
+        assertEquals(Boolean.TRUE, detail.getCapabilities().getFirst().getEnabled());
+        verify(pricingService, never()).current(anyLong());
         // 不触发提交后二次 selectOne
         verify(llmServiceMapper, never()).selectOne(any());
         verify(txManager).commit(any());
+    }
+
+    @Test
+    void addForOpenApiNormalizesCapabilitiesEnabledAndMatchesPricingContractWithGetAndPatch() {
+        when(llmServiceMapper.selectCount(any())).thenReturn(0L);
+        when(llmServiceMapper.insert(any(LlmServiceDO.class))).thenReturn(1);
+
+        // 1. 显式传入 capabilities 但省略 enabled（null）与显式 false，同时传入 pricing.enabled=false
+        CapabilityBindingReqDTO chat = new CapabilityBindingReqDTO();
+        chat.setOperation("CHAT_COMPLETIONS");
+        chat.setUpstreamProtocol("OPENAI_COMPAT");
+        chat.setEnabled(null);
+        CapabilityBindingReqDTO embeddings = new CapabilityBindingReqDTO();
+        embeddings.setOperation("EMBEDDINGS");
+        embeddings.setUpstreamProtocol("OPENAI_COMPAT");
+        embeddings.setEnabled(false);
+
+        PricingConfigReqDTO disabledPricingReq = new PricingConfigReqDTO();
+        disabledPricingReq.setEnabled(false);
+
+        LlmServiceAddReqDTO req = sampleAddRequest();
+        req.setCapabilities(List.of(chat, embeddings));
+        req.setPricing(disabledPricingReq);
+
+        LlmServiceInfoRespDTO detail = manageService.addLlmServiceForOpenApi(1L, 2L, req);
+
+        assertNotNull(detail.getPricing());
+        assertEquals(Boolean.FALSE, detail.getPricing().getEnabled());
+        verify(pricingService).replace(anyLong(), any(LlmServiceDO.class), any(PricingConfigReqDTO.class));
+        verify(pricingService, never()).current(anyLong());
+
+        assertEquals(2, detail.getCapabilities().size());
+        assertNotSame(chat, detail.getCapabilities().get(0));
+        assertEquals("CHAT_COMPLETIONS", detail.getCapabilities().get(0).getOperation());
+        assertEquals(Boolean.TRUE, detail.getCapabilities().get(0).getEnabled());
+        assertEquals("EMBEDDINGS", detail.getCapabilities().get(1).getOperation());
+        assertEquals(Boolean.FALSE, detail.getCapabilities().get(1).getEnabled());
+        // 入参 DTO 不得被原地修改
+        assertNull(chat.getEnabled());
+
+        // 2. 启用 pricing 时复用 pricingService.current() 快照
+        PricingConfigReqDTO enabledPricingReq = new PricingConfigReqDTO();
+        enabledPricingReq.setEnabled(true);
+        PricingConfigRespDTO activePricing = new PricingConfigRespDTO();
+        activePricing.setEnabled(true);
+        activePricing.setBillingMode("REQUEST");
+        activePricing.setCurrency("CNY");
+        when(pricingService.current(anyLong())).thenReturn(activePricing);
+
+        LlmServiceAddReqDTO pricedReq = sampleAddRequest();
+        pricedReq.setPricing(enabledPricingReq);
+        LlmServiceInfoRespDTO pricedDetail = manageService.addLlmServiceForOpenApi(1L, 2L, pricedReq);
+
+        assertNotNull(pricedDetail.getPricing());
+        assertEquals(Boolean.TRUE, pricedDetail.getPricing().getEnabled());
+        assertEquals("REQUEST", pricedDetail.getPricing().getBillingMode());
+        verify(pricingService).current(anyLong());
     }
 
     @Test

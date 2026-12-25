@@ -2,6 +2,7 @@ package com.yonagi.verse.modules.usage.web.openapi;
 
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
+import com.yonagi.verse.common.security.AuthTypeEnum;
 import com.yonagi.verse.common.security.CurrentUserArgumentResolver;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.common.security.UserContextHolder;
@@ -9,6 +10,7 @@ import com.yonagi.verse.common.web.OpenApiExceptionHandler;
 import com.yonagi.verse.common.web.OpenApiHttpStatusMapper;
 import com.yonagi.verse.common.web.OpenApiResponseAdvice;
 import com.yonagi.verse.modules.apikey.api.ApiKeyLookupPort;
+import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
 import com.yonagi.verse.modules.tenant.api.TenantMembershipPort;
 import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.tenant.web.openapi.TenantOpenApiErrorStatusContributor;
@@ -69,8 +71,11 @@ class UsageOpenApiControllerMockMvcTest {
                 .setCustomArgumentResolvers(new CurrentUserArgumentResolver())
                 .setControllerAdvice(new OpenApiExceptionHandler(statusMapper), new OpenApiResponseAdvice())
                 .build();
-        // 模拟无状态 OpenAPI 上下文（role == null）
-        UserContextHolder.set(new UserContext().setUserId(100L).setUsername("alice"));
+        // 模拟无状态 OpenAPI 上下文（authType == OPENAPI_KEY, role == null）
+        UserContextHolder.set(new UserContext()
+                .setUserId(100L)
+                .setUsername("alice")
+                .setAuthType(AuthTypeEnum.OPENAPI_KEY));
     }
 
     @AfterEach
@@ -179,6 +184,39 @@ class UsageOpenApiControllerMockMvcTest {
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(UsageReportingErrorCodeEnum.PERMISSION_DENIED.code()));
 
+        // 不存在/未加入租户 -> 统一归一为 404 B000300 防枚举（与 tenants/api-keys/llm-services/llm-audits 一致）
+        when(usageReportService.dashboard(any(UserContext.class), eq(9999L)))
+                .thenThrow(new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED));
+        mvc.perform(get("/openapi/v1/tenants/9999/usage/dashboard"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value(TenantErrorCodeEnum.TENANT_NOT_EXIST.code()))
+                .andExpect(jsonPath("$.message").value("目标租户不存在或无权访问"));
+
+        // 亚秒级 from/to 统一截断至整秒：正常区间按整秒传给 Service，同秒区间被策略拒绝为 400 A000951
+        when(usageReportService.query(any(UserContext.class), eq(2001L), eq(UsageGranularity.HOUR),
+                eq(LocalDateTime.of(2026, 12, 25, 10, 0, 0)),
+                eq(LocalDateTime.of(2026, 12, 25, 11, 0, 0)),
+                eq(null), eq(null), eq(null)))
+                .thenReturn(report);
+        mvc.perform(get("/openapi/v1/tenants/2001/usage/timeseries")
+                        .param("granularity", "hour")
+                        .param("from", "2026-12-25T10:00:00.200+08:00")
+                        .param("to", "2026-12-25T11:00:00.800+08:00"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("0"));
+
+        when(usageReportService.query(any(UserContext.class), eq(2001L), eq(UsageGranularity.HOUR),
+                eq(LocalDateTime.of(2026, 12, 25, 10, 0, 0)),
+                eq(LocalDateTime.of(2026, 12, 25, 10, 0, 0)),
+                eq(null), eq(null), eq(null)))
+                .thenThrow(new ClientException(UsageReportingErrorCodeEnum.RANGE_INVALID));
+        mvc.perform(get("/openapi/v1/tenants/2001/usage/timeseries")
+                        .param("granularity", "hour")
+                        .param("from", "2026-12-25T10:00:00.200+08:00")
+                        .param("to", "2026-12-25T10:00:00.800+08:00"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(UsageReportingErrorCodeEnum.RANGE_INVALID.code()));
+
         // Filters + 套餐越窗 403 + 500 安全脱敏
         UsageFilterOptionsRespDTO filters = new UsageFilterOptionsRespDTO();
         filters.setCanReadAll(true);
@@ -249,6 +287,32 @@ class UsageOpenApiControllerMockMvcTest {
                 .thenThrow(new DataAccessResourceFailureException("db down"));
         assertThrows(DataAccessResourceFailureException.class,
                 () -> policy.contributeParameters(new ArrayList<>(), new Object[]{stateless, 8888L}));
+
+        // 5. 非成员/不存在租户：OpenAPI 抛出 TENANT_NOT_JOINED（映射 404 B000300），控制台保持 PERMISSION_DENIED（A000952）
+        UserContext openApiContext = new UserContext().setUserId(100L).setAuthType(AuthTypeEnum.OPENAPI_KEY);
+        ClientException openApiNotJoined = assertThrows(ClientException.class,
+                () -> policy.resolveFilter(openApiContext, 9999L, UsageGranularity.DAY,
+                        null, null, null, null, null));
+        assertEquals(TenantErrorCodeEnum.TENANT_NOT_JOINED.code(), openApiNotJoined.getErrorCode());
+
+        ClientException openApiCheckNotJoined = assertThrows(ClientException.class,
+                () -> policy.check(new Object[]{openApiContext, 9999L}));
+        assertEquals(TenantErrorCodeEnum.TENANT_NOT_JOINED.code(), openApiCheckNotJoined.getErrorCode());
+
+        UserContext consoleContext = new UserContext().setUserId(100L).setAuthType(AuthTypeEnum.JWT).setRole("MEMBER");
+        ClientException consoleNotJoined = assertThrows(ClientException.class,
+                () -> policy.resolveFilter(consoleContext, 9999L, UsageGranularity.DAY,
+                        null, null, null, null, null));
+        assertEquals(UsageReportingErrorCodeEnum.PERMISSION_DENIED.code(), consoleNotJoined.getErrorCode());
+
+        // 6. 截断后同秒区间（from == to）在策略层直接拒绝为 RANGE_INVALID
+        when(membershipPort.isUserJoinedTenant(100L, 2001L)).thenReturn(true);
+        when(membershipPort.getRoleByUserIdAndTenantId(100L, 2001L)).thenReturn("ADMIN");
+        LocalDateTime sameSecond = LocalDateTime.of(2026, 12, 25, 10, 0, 0);
+        ClientException rangeInvalid = assertThrows(ClientException.class,
+                () -> policy.resolveFilter(openApiContext, 2001L, UsageGranularity.HOUR,
+                        sameSecond, sameSecond, null, null, null));
+        assertEquals(UsageReportingErrorCodeEnum.RANGE_INVALID.code(), rangeInvalid.getErrorCode());
     }
 
     private UsageReportRespDTO sampleReport(String from, String to, String updatedAt, String bucket) {
