@@ -52,8 +52,12 @@ public class TenantOpenApiErrorStatusContributor implements OpenApiErrorStatusCo
             Map.entry(TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(), OpenApiErrorResolution.of(HttpStatus.FORBIDDEN)),
             Map.entry(TenantPlanErrorCodeEnum.PLAN_MEMBER_LIMIT_EXCEEDED.code(), OpenApiErrorResolution.of(HttpStatus.FORBIDDEN)),
             Map.entry(TenantPlanErrorCodeEnum.PLAN_ADMIN_LIMIT_EXCEEDED.code(), OpenApiErrorResolution.of(HttpStatus.FORBIDDEN)),
+            Map.entry(TenantPlanErrorCodeEnum.PLAN_LLM_SERVICE_LIMIT_EXCEEDED.code(), OpenApiErrorResolution.of(HttpStatus.FORBIDDEN)),
+            Map.entry(TenantPlanErrorCodeEnum.PLAN_API_KEY_LIMIT_EXCEEDED.code(), OpenApiErrorResolution.of(HttpStatus.FORBIDDEN)),
             Map.entry(TenantPlanErrorCodeEnum.PLAN_FREE_TEAM_LIMIT_EXCEEDED.code(), OpenApiErrorResolution.of(HttpStatus.FORBIDDEN)),
             Map.entry(TenantPlanErrorCodeEnum.PLAN_RATE_LIMIT_EXCEEDS_CAP.code(), OpenApiErrorResolution.of(HttpStatus.FORBIDDEN)),
+            Map.entry(TenantPlanErrorCodeEnum.PLAN_USAGE_WINDOW_EXCEEDED.code(), OpenApiErrorResolution.of(HttpStatus.FORBIDDEN)),
+            Map.entry(TenantPlanErrorCodeEnum.PLAN_EXPORT_NOT_ALLOWED.code(), OpenApiErrorResolution.of(HttpStatus.FORBIDDEN)),
 
             // 404 Not Found（防租户存在性与类型枚举）
             Map.entry(TenantErrorCodeEnum.TENANT_NOT_EXIST.code(), MASKED_TENANT_NOT_FOUND),

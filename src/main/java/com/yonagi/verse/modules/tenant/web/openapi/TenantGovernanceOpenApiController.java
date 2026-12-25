@@ -4,6 +4,7 @@ import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.security.CurrentUser;
 import com.yonagi.verse.common.security.OpenApiEndpoint;
+import com.yonagi.verse.common.web.OpenApiTimestamps;
 import com.yonagi.verse.modules.tenant.api.TenantSettingsRespDTO;
 import com.yonagi.verse.modules.tenant.api.TenantSettingsUpdateReqDTO;
 import com.yonagi.verse.modules.tenant.service.TenantActivityQueryService;

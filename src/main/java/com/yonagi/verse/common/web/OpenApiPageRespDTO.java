@@ -1,4 +1,4 @@
-package com.yonagi.verse.modules.tenant.web.openapi.dto;
+package com.yonagi.verse.common.web;
 
 import lombok.AllArgsConstructor;
 import lombok.Data;
