@@ -30,7 +30,9 @@ import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
 import com.yonagi.verse.common.convention.exception.AbstractException;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
+import com.yonagi.verse.common.enums.RoleEnum;
 import com.yonagi.verse.modules.identity.api.UserErrorCodeEnum;
+import com.yonagi.verse.modules.tenant.api.TenantErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.LLMProviderEnum;
 import com.yonagi.verse.modules.llm.api.LlmManageErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelBudgetConfigPort;
@@ -156,11 +158,25 @@ public class LlmManageService {
     }
 
     public Boolean addLlmService(Long userId, Long tenantId, LlmServiceAddReqDTO requestParam) {
+        executeAddLlmService(userId, tenantId, requestParam, false);
+        return Boolean.TRUE;
+    }
+
+    /**
+     * 供开放平台创建模型服务，并在同一次 {@code READ_COMMITTED} 写事务提交前直接返回脱敏详情快照，
+     * 消除提交后二次回查的并发删除竞态与缓存栅栏等待。
+     */
+    public LlmServiceInfoRespDTO addLlmServiceForOpenApi(Long userId, Long tenantId, LlmServiceAddReqDTO requestParam) {
+        return executeAddLlmService(userId, tenantId, requestParam, true);
+    }
+
+    private LlmServiceInfoRespDTO executeAddLlmService(Long userId,
+                                                       Long tenantId,
+                                                       LlmServiceAddReqDTO requestParam,
+                                                       boolean returnDetail) {
         // 锁前先做非锁权限校验与纯内存参数校验，防止越权请求制造锁竞争或错误差分。
         validateTenantAndMembership(userId, tenantId);
-        if (costConfiguration != null) {
-            tenantAccess.requireAdmin(userId, tenantId);
-        }
+        tenantAccess.requireAdmin(userId, tenantId);
         String normalizedName = requestParam.getName() == null ? "" : requestParam.getName().trim();
         if (normalizedName.isEmpty()) {
             throw new ClientException("模型注册名称不能为空", BaseErrorCode.CLIENT_ERROR);
@@ -180,8 +196,8 @@ public class LlmManageService {
             if (!locked) {
                 throw new ClientException(LlmManageErrorCodeEnum.LLM_NAME_DUPLICATED);
             }
-            return Boolean.TRUE.equals(readCommittedTx.execute(status -> addLlmServiceInTransaction(
-                    userId, tenantId, normalizedName, requestParam, bindings, credentialMode.name())));
+            return readCommittedTx.execute(status -> addLlmServiceInTransaction(
+                    userId, tenantId, normalizedName, requestParam, bindings, credentialMode.name(), returnDetail));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             log.error("llm name lock interrupt for tenantId={}, name={}",
@@ -199,21 +215,23 @@ public class LlmManageService {
         }
     }
 
-    private Boolean addLlmServiceInTransaction(Long userId,
-                                               Long tenantId,
-                                               String normalizedName,
-                                               LlmServiceAddReqDTO requestParam,
-                                               List<CapabilityBindingReqDTO> bindings,
-                                               String credentialModeName) {
+    private LlmServiceInfoRespDTO addLlmServiceInTransaction(Long userId,
+                                                           Long tenantId,
+                                                           String normalizedName,
+                                                           LlmServiceAddReqDTO requestParam,
+                                                           List<CapabilityBindingReqDTO> bindings,
+                                                           String credentialModeName,
+                                                           boolean returnDetail) {
         // 全局锁序：首位加租户排他锁，早于 costConfiguration.requireAdmin（内部加 FOR SHARE），杜绝 S->X 锁升级死锁。
         TenantSnapshot tenant = tenantAccess.lockActiveTenantForUpdate(tenantId);
-        tenantAccess.requireMembership(userId, tenantId);
         if (costConfiguration != null) {
+            tenantAccess.requireMembership(userId, tenantId);
             costConfiguration.requireAdmin(tenantId, userId);
+        } else {
+            requireAdminMembership(userId, tenantId);
         }
-        if (userDirectory.lockActiveUserForShare(userId).isEmpty()) {
-            throw new ClientException(UserErrorCodeEnum.USER_ACCOUNT_CLOSED);
-        }
+        UserDirectoryPort.UserProfileView actor = userDirectory.lockActiveUserForShare(userId)
+                .orElseThrow(() -> new ClientException(UserErrorCodeEnum.USER_ACCOUNT_CLOSED));
         TenantPlanEntitlement entitlement = tenant.entitlement();
         long currentServices = llmServiceMapper.selectCount(Wrappers.lambdaQuery(LlmServiceDO.class)
                 .eq(LlmServiceDO::getTenantId, tenantId)
@@ -229,6 +247,7 @@ public class LlmManageService {
         String encryptApiKey = "API_KEY".equals(credentialModeName)
                 ? aesUtil.encrypt(requestParam.getApiKey()) : null;
         Long llmServiceId = SnowflakeIdUtil.nextId();
+        Date now = new Date();
         LlmServiceDO llmServiceDO = LlmServiceDO.builder()
                 .serviceId(llmServiceId)
                 .tenantId(tenantId)
@@ -248,6 +267,7 @@ public class LlmManageService {
                 .contextWindow(requestParam.getContextWindow())
                 .maxOutputTokens(requestParam.getMaxOutputTokens())
                 .build();
+        llmServiceDO.setCreateTime(now);
         int insert;
         try {
             insert = llmServiceMapper.insert(llmServiceDO);
@@ -279,7 +299,19 @@ public class LlmManageService {
                 .detail("provider", llmServiceDO.getProvider()).detail("modelName", llmServiceDO.getModelName()));
 
         // 查询缓存由 SQL 写拦截器统一失效，提交后按需重建。
-        return Boolean.TRUE;
+        if (!returnDetail) {
+            return null;
+        }
+        String maskedApiKey = "API_KEY".equals(credentialModeName) && requestParam.getApiKey() != null
+                ? SensitiveUtil.maskApiKey(requestParam.getApiKey())
+                : null;
+        return buildServiceInfoResp(
+                llmServiceDO,
+                actor.username() == null ? "已注销用户" : actor.username(),
+                maskedApiKey,
+                bindings,
+                requestParam.getTagCodes() == null ? List.of() : metadataService.tags(llmServiceId),
+                requestParam.getPricing() == null ? null : pricingConfigurationService.current(llmServiceId));
     }
 
     @QueryCached(name = "LlmManageServiceImpl.listLlmService", keyPrefix = LLM_SERVICE_MANAGE_LIST_KEY, seconds = HOURS_4, access = TenantQueryAccess.class,
@@ -336,18 +368,35 @@ public class LlmManageService {
     }
 
     public Boolean updateLlmService(Long userId, Long tenantId, Long serviceId, LlmServiceUpdateReqDTO requestParam) {
+        executeUpdateLlmService(userId, tenantId, serviceId, requestParam, false);
+        return Boolean.TRUE;
+    }
+
+    /**
+     * 供开放平台局部更新模型服务，并在同一次 {@code READ_COMMITTED} 写事务提交前直接返回更新后的脱敏详情快照。
+     */
+    public LlmServiceInfoRespDTO updateLlmServiceForOpenApi(Long userId,
+                                                            Long tenantId,
+                                                            Long serviceId,
+                                                            LlmServiceUpdateReqDTO requestParam) {
+        return executeUpdateLlmService(userId, tenantId, serviceId, requestParam, true);
+    }
+
+    private LlmServiceInfoRespDTO executeUpdateLlmService(Long userId,
+                                                          Long tenantId,
+                                                          Long serviceId,
+                                                          LlmServiceUpdateReqDTO requestParam,
+                                                          boolean returnDetail) {
         validateTenantAndMembership(userId, tenantId);
-        if (costConfiguration != null) {
-            tenantAccess.requireAdmin(userId, tenantId);
-        }
+        tenantAccess.requireAdmin(userId, tenantId);
         if (isEmptyUpdate(requestParam)) {
             throw new ClientException(LlmManageErrorCodeEnum.LLM_UPDATE_PARAM_EMPTY);
         }
 
         String requestedName = StrUtil.isBlank(requestParam.getName()) ? null : requestParam.getName().trim();
         if (requestedName == null) {
-            return Boolean.TRUE.equals(readCommittedTx.execute(
-                    status -> updateLlmServiceInTransaction(userId, tenantId, serviceId, requestParam, null)));
+            return readCommittedTx.execute(status -> updateLlmServiceInTransaction(
+                    userId, tenantId, serviceId, requestParam, null, returnDetail));
         }
 
         warnIfOuterTransactionActive("updateLlmService");
@@ -359,8 +408,8 @@ public class LlmManageService {
             if (!locked) {
                 throw new ClientException(LlmManageErrorCodeEnum.LLM_NAME_DUPLICATED);
             }
-            return Boolean.TRUE.equals(readCommittedTx.execute(status -> updateLlmServiceInTransaction(
-                    userId, tenantId, serviceId, requestParam, requestedName)));
+            return readCommittedTx.execute(status -> updateLlmServiceInTransaction(
+                    userId, tenantId, serviceId, requestParam, requestedName, returnDetail));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             log.error("llm name lock interrupt for tenantId={}, name={}",
@@ -378,16 +427,23 @@ public class LlmManageService {
         }
     }
 
-    private Boolean updateLlmServiceInTransaction(Long userId,
-                                                  Long tenantId,
-                                                  Long serviceId,
-                                                  LlmServiceUpdateReqDTO requestParam,
-                                                  String requestedName) {
+    private LlmServiceInfoRespDTO updateLlmServiceInTransaction(Long userId,
+                                                                Long tenantId,
+                                                                Long serviceId,
+                                                                LlmServiceUpdateReqDTO requestParam,
+                                                                String requestedName,
+                                                                boolean returnDetail) {
         TenantSnapshot tenant = tenantAccess.lockActiveTenantForShare(tenantId);
-        tenantAccess.requireMembership(userId, tenantId);
         if (costConfiguration != null) {
+            tenantAccess.requireMembership(userId, tenantId);
             costConfiguration.requireAdmin(tenantId, userId);
             costConfiguration.lockService(tenantId, serviceId);
+        } else {
+            requireAdminMembership(userId, tenantId);
+            if (userDirectory.lockActiveUserForShare(userId).isEmpty()) {
+                throw new ClientException(UserErrorCodeEnum.USER_ACCOUNT_CLOSED);
+            }
+            llmServiceMapper.lockByServiceId(tenantId, serviceId);
         }
         // 查询对应的服务是否存在 or 是否启用
         LlmServiceDO llmServiceDO = llmServiceMapper.selectOne(Wrappers.lambdaQuery(LlmServiceDO.class)
@@ -461,7 +517,18 @@ public class LlmManageService {
                     .detail("changedFields", changedFields)
                     .detail("credentialChanged", StrUtil.isNotBlank(requestParam.getApiKey())));
         }
-        return Boolean.TRUE;
+        if (!returnDetail) {
+            return null;
+        }
+        LlmServiceDO latest = llmServiceMapper.selectOne(Wrappers.lambdaQuery(LlmServiceDO.class)
+                .eq(LlmServiceDO::getServiceId, serviceId)
+                .eq(LlmServiceDO::getTenantId, tenantId)
+                .eq(LlmServiceDO::getDelFlag, 0));
+        if (latest == null) {
+            throw new ClientException(LlmManageErrorCodeEnum.LLM_SERVICE_IS_NOT_EXIST);
+        }
+        String plainOverride = StrUtil.isNotBlank(requestParam.getApiKey()) ? requestParam.getApiKey() : null;
+        return assembleServiceInfo(latest, plainOverride);
     }
 
     private boolean isEmptyUpdate(LlmServiceUpdateReqDTO requestParam) {
@@ -655,24 +722,49 @@ public class LlmManageService {
                 .eq(LlmServiceDO::getServiceId, serviceId)
                 .eq(LlmServiceDO::getTenantId, tenantId)
                 .eq(LlmServiceDO::getDelFlag, 0));
-        if (llmServiceDO == null) throw new ClientException(LlmManageErrorCodeEnum.LLM_SERVICE_IS_NOT_EXIST);
+        if (llmServiceDO == null) {
+            throw new ClientException(LlmManageErrorCodeEnum.LLM_SERVICE_IS_NOT_EXIST);
+        }
+        return assembleServiceInfo(llmServiceDO, null);
+    }
 
-        Long createdByUserId = llmServiceDO.getCreatedBy();
-        String createUsername = userDirectory.findActiveUser(createdByUserId)
+    private LlmServiceInfoRespDTO assembleServiceInfo(LlmServiceDO llmServiceDO, String plainApiKeyOverride) {
+        Long serviceId = llmServiceDO.getServiceId();
+        String createUsername = userDirectory.findActiveUser(llmServiceDO.getCreatedBy())
                 .map(UserDirectoryPort.UserProfileView::username)
                 .orElse("已注销用户");
-        String maskedApiKey = llmServiceDO.getApiKey() == null ? null
-                : SensitiveUtil.maskApiKey(aesUtil.decrypt(llmServiceDO.getApiKey()));
+        String maskedApiKey;
+        if (llmServiceDO.getApiKey() == null) {
+            maskedApiKey = null;
+        } else if (plainApiKeyOverride != null) {
+            maskedApiKey = SensitiveUtil.maskApiKey(plainApiKeyOverride);
+        } else {
+            maskedApiKey = SensitiveUtil.maskApiKey(aesUtil.decrypt(llmServiceDO.getApiKey()));
+        }
+        return buildServiceInfoResp(
+                llmServiceDO,
+                createUsername,
+                maskedApiKey,
+                getCapabilities(serviceId),
+                metadataService.tags(serviceId),
+                pricingConfigurationService.current(serviceId));
+    }
 
+    private LlmServiceInfoRespDTO buildServiceInfoResp(LlmServiceDO llmServiceDO,
+                                                       String createUsername,
+                                                       String maskedApiKey,
+                                                       List<CapabilityBindingReqDTO> capabilities,
+                                                       List<String> tagCodes,
+                                                       com.yonagi.verse.modules.llm.api.PricingConfigRespDTO pricing) {
         LlmServiceInfoRespDTO respDTO = new LlmServiceInfoRespDTO();
         // 供应商配置在实体中是 JSON 字符串，跳过自动复制，随后显式解析为 Map。
         BeanUtil.copyProperties(llmServiceDO, respDTO, "providerSettings");
         respDTO.setCreatedByUsername(createUsername);
         respDTO.setApiKey(maskedApiKey);
         respDTO.setProviderSettings(parseSettings(llmServiceDO.getProviderSettings()));
-        respDTO.setCapabilities(getCapabilities(serviceId));
-        respDTO.setTagCodes(metadataService.tags(serviceId));
-        respDTO.setPricing(pricingConfigurationService.current(serviceId));
+        respDTO.setCapabilities(capabilities);
+        respDTO.setTagCodes(tagCodes);
+        respDTO.setPricing(pricing);
         return respDTO;
     }
 
@@ -713,7 +805,13 @@ public class LlmManageService {
 
     @Transactional(rollbackFor = Exception.class, isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public Boolean disableLlmService(Long userId, Long tenantId, Long serviceId) {
-        validateTenantAndMembership(userId, tenantId);
+        // 全局锁序：t_tenant(S) -> 管理员成员核验 -> t_user(S) -> t_llm_service(X)
+        tenantAccess.lockActiveTenantForShare(tenantId);
+        requireAdminMembership(userId, tenantId);
+        if (userDirectory.lockActiveUserForShare(userId).isEmpty()) {
+            throw new ClientException(UserErrorCodeEnum.USER_ACCOUNT_CLOSED);
+        }
+        llmServiceMapper.lockByServiceId(tenantId, serviceId);
         LlmServiceDO llmServiceDO = llmServiceMapper.selectOne(Wrappers.lambdaQuery(LlmServiceDO.class)
                 .eq(LlmServiceDO::getServiceId, serviceId)
                 .eq(LlmServiceDO::getTenantId, tenantId)
@@ -727,8 +825,19 @@ public class LlmManageService {
                 .eq(LlmServiceDO::getServiceId, serviceId)
                 .eq(LlmServiceDO::getTenantId, tenantId)
                 .eq(LlmServiceDO::getDelFlag, 0)
+                .eq(LlmServiceDO::getStatus, 1)
                 .set(LlmServiceDO::getStatus, 0));
         if (update < 1) {
+            LlmServiceDO latest = llmServiceMapper.selectOne(Wrappers.lambdaQuery(LlmServiceDO.class)
+                    .eq(LlmServiceDO::getServiceId, serviceId)
+                    .eq(LlmServiceDO::getTenantId, tenantId)
+                    .eq(LlmServiceDO::getDelFlag, 0));
+            if (latest == null) {
+                throw new ClientException(LlmManageErrorCodeEnum.LLM_SERVICE_IS_NOT_EXIST);
+            }
+            if (Integer.valueOf(0).equals(latest.getStatus())) {
+                throw new ClientException(LlmManageErrorCodeEnum.LLM_HAS_BEEN_DISABLED);
+            }
             log.error("disable llm failed: serviceId {}", serviceId);
             throw new ServerException(LlmManageErrorCodeEnum.LLM_DISABLE_FAILED);
         }
@@ -745,7 +854,13 @@ public class LlmManageService {
 
     @Transactional(rollbackFor = Exception.class, isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public Boolean enableLlmService(Long userId, Long tenantId, Long serviceId) {
-        validateTenantAndMembership(userId, tenantId);
+        // 全局锁序：t_tenant(S) -> 管理员成员核验 -> t_user(S) -> t_llm_service(X)
+        tenantAccess.lockActiveTenantForShare(tenantId);
+        requireAdminMembership(userId, tenantId);
+        if (userDirectory.lockActiveUserForShare(userId).isEmpty()) {
+            throw new ClientException(UserErrorCodeEnum.USER_ACCOUNT_CLOSED);
+        }
+        llmServiceMapper.lockByServiceId(tenantId, serviceId);
         LlmServiceDO llmServiceDO = llmServiceMapper.selectOne(Wrappers.lambdaQuery(LlmServiceDO.class)
                 .eq(LlmServiceDO::getServiceId, serviceId)
                 .eq(LlmServiceDO::getTenantId, tenantId)
@@ -759,8 +874,19 @@ public class LlmManageService {
                 .eq(LlmServiceDO::getServiceId, serviceId)
                 .eq(LlmServiceDO::getTenantId, tenantId)
                 .eq(LlmServiceDO::getDelFlag, 0)
+                .eq(LlmServiceDO::getStatus, 0)
                 .set(LlmServiceDO::getStatus, 1));
         if (update < 1) {
+            LlmServiceDO latest = llmServiceMapper.selectOne(Wrappers.lambdaQuery(LlmServiceDO.class)
+                    .eq(LlmServiceDO::getServiceId, serviceId)
+                    .eq(LlmServiceDO::getTenantId, tenantId)
+                    .eq(LlmServiceDO::getDelFlag, 0));
+            if (latest == null) {
+                throw new ClientException(LlmManageErrorCodeEnum.LLM_SERVICE_IS_NOT_EXIST);
+            }
+            if (Integer.valueOf(1).equals(latest.getStatus())) {
+                throw new ClientException(LlmManageErrorCodeEnum.LLM_HAS_BEEN_ENABLED);
+            }
             log.error("enable llm failed: serviceId {}", serviceId);
             throw new ServerException(LlmManageErrorCodeEnum.LLM_ENABLE_FAILED);
         }
@@ -771,7 +897,7 @@ public class LlmManageService {
     }
 
     public LlmServiceRemovePreRespDTO prepareRemoveLlmService(Long userId, Long tenantId, Long serviceId) {
-        validateTenantAndMembership(userId, tenantId);
+        tenantAccess.requireAdmin(userId, tenantId);
         LlmServiceDO llmServiceDO = llmServiceMapper.selectOne(Wrappers.lambdaQuery(LlmServiceDO.class)
                 .eq(LlmServiceDO::getServiceId, serviceId)
                 .eq(LlmServiceDO::getTenantId, tenantId)
@@ -793,7 +919,7 @@ public class LlmManageService {
 
     @Transactional(rollbackFor = Exception.class, isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public Boolean removeLlmService(Long userId, Long tenantId, Long serviceId, LlmServiceRemoveReqDTO requestParam) {
-        validateTenantAndMembership(userId, tenantId);
+        tenantAccess.requireAdmin(userId, tenantId);
         String requestToken = requestParam.getToken();
         String cachedToken = stringRedisTemplate.opsForValue().get(RedisKeyConstant.LLM_REMOVE_TOKEN_KEY + serviceId);
         if (cachedToken == null || !cachedToken.equals(requestToken)) {
@@ -888,6 +1014,19 @@ public class LlmManageService {
 
     private void validateTenantAndMembership(Long userId, Long tenantId) {
         tenantAccess.requireMember(userId, tenantId);
+    }
+
+    /** 事务已锁租户后校验成员关系及管理员身份（先 TENANT_NOT_JOINED 后 TENANT_PERMISSION_DENIED）。 */
+    private void requireAdminMembership(Long userId, Long tenantId) {
+        TenantAccessPort.TenantMembershipSnapshot membership = tenantAccess.requireMembership(userId, tenantId);
+        String role = membership == null ? null : membership.role();
+        try {
+            if (role == null || !RoleEnum.valueOf(role).isAdmin()) {
+                throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+            }
+        } catch (IllegalArgumentException ex) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+        }
     }
 
     /** 原子替换能力绑定；服务更新事务同时清除路由缓存。 */
