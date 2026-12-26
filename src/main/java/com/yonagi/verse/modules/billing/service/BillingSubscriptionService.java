@@ -66,6 +66,19 @@ public class BillingSubscriptionService {
         return toRespDto(sub, actor.getUserId(), eligibility);
     }
 
+    /** 供 OpenAPI 使用的无状态团队自动续费订阅只读查询（不依赖 currentTenantId，个人租户统一返 404）。 */
+    public BillingSubscriptionCurrentRespDTO getCurrentSubscriptionForOpenApi(Long userId, Long tenantId) {
+        TenantAccessPort.TenantSnapshot tenant = tenantAccess.requireMember(userId, tenantId);
+        tenantAccess.requireAdmin(userId, tenantId);
+        if (TENANT_TYPE_PERSONAL.equals(tenant.type())) {
+            throw new ClientException(BillingErrorCodeEnum.BILLING_SUBSCRIPTION_NOT_FOUND);
+        }
+        BillingSubscriptionDO sub = resolveVisibleSubscription(tenantId);
+        Map<String, BillingSubscriptionCurrentRespDTO.TierDiscountEligibilityDTO> eligibility =
+                buildFirstMonthDiscountEligibility(tenantId);
+        return toRespDto(sub, userId, eligibility);
+    }
+
     /** 团队管理员在平台侧主动关闭自动续费订阅（先校验参数再防抖 + 事务内加锁冻结 + 事务外异常隔离远程解约）。 */
     public BillingSubscriptionCurrentRespDTO cancelSubscription(UserContext actor,
                                                                 BillingSubscriptionCancelReqDTO request) {
