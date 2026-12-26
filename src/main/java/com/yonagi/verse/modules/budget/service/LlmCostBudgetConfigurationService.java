@@ -48,7 +48,7 @@ public class LlmCostBudgetConfigurationService implements ModelBudgetConfigPort 
             throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
         String role = budgets.role(tenantId, userId);
         if (!List.of("MEMBER", "ADMIN", "SUPER_ADMIN").contains(role == null ? "" : role))
-            throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+            throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
         return role;
     }
     public void requireAdmin(Long tenantId, Long userId) {
@@ -139,6 +139,105 @@ public class LlmCostBudgetConfigurationService implements ModelBudgetConfigPort 
         if (patch.getCostLimit() == null && patch.getCostWarning() == null) throw new ClientException(CostBudgetErrorCodeEnum.INVALID_CONFIG);
         mergeForEdit(userId, tenantId, serviceId, patch.getCostLimit(), patch.getCostWarning(), null);
         return view(tenantId, serviceId, true);
+    }
+
+    /**
+     * 供 OpenAPI 使用的模型成本预算局部更新（PATCH 语义）：
+     * 使用独立顶层 {@code expectedVersion}（支持仅更新预警），在副本上完成校验并支持同值幂等重交。
+     */
+    @Transactional(rollbackFor = Exception.class, isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public LlmCostStatusRespDTO updateForOpenApi(Long userId,
+                                                 Long tenantId,
+                                                 Long serviceId,
+                                                 String expectedVersion,
+                                                 CostLimitPatch limit,
+                                                 CostWarningPatch warning) {
+        requireAdmin(tenantId, userId);
+        lockService(tenantId, serviceId);
+        if (limit == null && warning == null) {
+            throw new ClientException(CostBudgetErrorCodeEnum.INVALID_CONFIG);
+        }
+        LlmCostBudgetDO current = ledger.lock(tenantId, serviceId);
+        LlmCostBudgetDO target = copyBudget(current);
+        String previous = canonicalBudgetState(current);
+        boolean oldWarningEnabled = Boolean.TRUE.equals(current.getWarningEnabled());
+        List<String> oldChannels = LlmCostBudgetLedger.channels(current);
+
+        if (limit != null) {
+            if (limit.getEnabled() != null) {
+                target.setCostLimitEnabled(limit.getEnabled());
+            }
+            if (limit.isDailyPresent()) {
+                target.setDailyLimitFen(decimal(limit.getDailyLimitFen()));
+            }
+            if (limit.isWeeklyPresent()) {
+                target.setWeeklyLimitFen(decimal(limit.getWeeklyLimitFen()));
+            }
+            if (limit.isMonthlyPresent()) {
+                target.setMonthlyLimitFen(decimal(limit.getMonthlyLimitFen()));
+            }
+        }
+        if (warning != null) {
+            if (warning.getEnabled() != null) {
+                target.setWarningEnabled(warning.getEnabled());
+            }
+            if (warning.getThresholdPercent() != null) {
+                target.setWarningThresholdPercent(warning.getThresholdPercent());
+            }
+            if (warning.getChannels() != null) {
+                target.setWarningChannels(JSON.toJSONString(warning.getChannels()));
+            }
+        }
+
+        validateWarningPlanDelta(tenantId, oldWarningEnabled, oldChannels,
+                Boolean.TRUE.equals(target.getWarningEnabled()), LlmCostBudgetLedger.channels(target));
+
+        boolean enabled = Boolean.TRUE.equals(target.getCostLimitEnabled());
+        boolean eligible = pricing.eligible(tenantId, serviceId);
+        if (enabled) {
+            if (!eligible) {
+                throw new ClientException(CostBudgetErrorCodeEnum.LLM_PRICE_REQUIRED);
+            }
+            if (target.getDailyLimitFen() == null && target.getWeeklyLimitFen() == null && target.getMonthlyLimitFen() == null) {
+                throw new ClientException(CostBudgetErrorCodeEnum.INVALID_CONFIG);
+            }
+            boolean onlyWarningOff = (limit == null || (limit.getEnabled() == null
+                    && !limit.isDailyPresent() && !limit.isWeeklyPresent() && !limit.isMonthlyPresent()))
+                    && warning != null && Boolean.FALSE.equals(warning.getEnabled());
+            if (!onlyWarningOff && !ledger.ready(target, time.now())) {
+                throw new ClientException(CostBudgetErrorCodeEnum.NOT_READY);
+            }
+        }
+        boolean explicitWarningOn = warning != null && Boolean.TRUE.equals(warning.getEnabled());
+        if ((explicitWarningOn || (enabled && Boolean.TRUE.equals(target.getWarningEnabled())))
+                && (!enabled || !eligible || LlmCostBudgetLedger.channels(target).isEmpty())) {
+            throw new ClientException(CostBudgetErrorCodeEnum.WARNING_INVALID);
+        }
+
+        String next = canonicalBudgetState(target);
+        if (previous.equals(next)) {
+            return view(tenantId, serviceId, true);
+        }
+        if (expectedVersion == null || !String.valueOf(current.getConfigVersion()).equals(expectedVersion)) {
+            throw new ClientException(CostBudgetErrorCodeEnum.VERSION_CONFLICT);
+        }
+        target.setConfigVersion(Math.addExact(current.getConfigVersion(), 1));
+        target.setUpdateTime(time.local(time.now()));
+        save(target);
+        ledger.capture(target);
+        return view(tenantId, serviceId, true);
+    }
+
+    private LlmCostBudgetDO copyBudget(LlmCostBudgetDO row) {
+        return JSON.parseObject(JSON.toJSONString(row), LlmCostBudgetDO.class);
+    }
+
+    private String canonicalBudgetState(LlmCostBudgetDO row) {
+        return JSON.toJSONString(List.of(
+                LlmCostBudgetLedger.config(row),
+                Boolean.TRUE.equals(row.getWarningEnabled()),
+                row.getWarningThresholdPercent(),
+                LlmCostBudgetLedger.channels(row)));
     }
     @Override
     public void lockService(Long tenantId, Long serviceId) {

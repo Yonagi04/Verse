@@ -49,6 +49,72 @@ public class TenantCostBudgetConfigurationService {
                 full.asOf(), full.limits(), "LIMITED".equals(full.budgetState()) ? "此租户调用成本已达到限额，请联系管理员或等待相关周期重置"
                 : "UNKNOWN".equals(full.budgetState()) ? "预算校验暂不可用，请稍后重试" : null);
     }
+
+    /** 供 OpenAPI 使用的租户成本水位实时查询（严格区分不存在/非成员 404、账号停用 401、管理员 Full 与成员 Summary）。 */
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+    public TenantCostStatusRespDTO statusForOpenApi(Long userId, Long tenantId) {
+        TenantSettingsPort.LockedTenantSettingsOpenApi tenant = settings.lockTenantForSettingsOpenApi(userId, tenantId, false);
+        TenantCostStatusRespDTO.Full full = ledger.snapshot(ledger.lock(tenantId), String.valueOf(tenant.settingsVersion()));
+        if (RoleEnum.valueOf(tenant.memberRole()).isAdmin()) {
+            return full;
+        }
+        return new TenantCostStatusRespDTO.Summary(full.tenantId(), "SUMMARY", full.budgetState(), full.retryAt(), full.timezone(),
+                full.asOf(), full.limits(), "LIMITED".equals(full.budgetState()) ? "此租户调用成本已达到限额，请联系管理员或等待相关周期重置"
+                : "UNKNOWN".equals(full.budgetState()) ? "预算校验暂不可用，请稍后重试" : null);
+    }
+
+    /**
+     * 供 OpenAPI 使用的租户成本预算独立局部更新（PATCH + 单步显式确认语义）。
+     *
+     * <p>保持与整份设置相同的全局锁序（租户 -> 用户 -> 成员 -> 租户预算行），先拒绝空补丁与非法配置，
+     * 支持同值幂等重交，校验顶层 {@code expectedVersion}；凡开启或变更限额金额时，校验费用就绪性并强制要求
+     * {@code acknowledgeImmediateLimit = true}，提交后原子同步递增预算版本与基础设置版本并返回最新快照。</p>
+     */
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+    public TenantCostStatusRespDTO.Full updateBudgetForOpenApi(Long userId,
+                                                               Long tenantId,
+                                                               String expectedVersion,
+                                                               CostLimitPatch costLimit,
+                                                               CostWarningPatch costWarning,
+                                                               Boolean acknowledgeImmediateLimit) {
+        if (costLimit == null && costWarning == null) {
+            throw new ClientException(CostBudgetErrorCodeEnum.INVALID_CONFIG);
+        }
+        TenantSettingsPort.LockedTenantSettingsOpenApi tenant = settings.lockTenantForSettingsOpenApi(userId, tenantId, true);
+        TenantCostBudgetDO current = ledger.lock(tenantId);
+        TenantCostBudgetDO target = copy(current);
+        merge(target, costLimit, costWarning);
+        validatePlanDelta(tenant.entitlement(), current, target);
+
+        if (costCanonical(current).equals(costCanonical(target))) {
+            return ledger.snapshot(current, String.valueOf(tenant.settingsVersion()));
+        }
+        if (expectedVersion == null || !String.valueOf(current.getConfigVersion()).equals(expectedVersion)) {
+            throw new ClientException(CostBudgetErrorCodeEnum.VERSION_CONFLICT);
+        }
+        if (needsConfirmation(current, target)) {
+            CostBudgetDecision impact = ledger.preview(target);
+            if (impact.unavailable()) {
+                throw new ClientException(CostBudgetErrorCodeEnum.NOT_READY);
+            }
+            if (!Boolean.TRUE.equals(acknowledgeImmediateLimit)) {
+                throw new ClientException(CostBudgetErrorCodeEnum.BUDGET_CONFIRMATION_REQUIRED);
+            }
+        }
+
+        target.setConfigVersion(Math.addExact(current.getConfigVersion(), 1));
+        target.setUpdateTime(time.local(time.now()));
+        persist(target);
+        long nextSettingsVersion = Math.addExact(tenant.settingsVersion(), 1);
+        settings.bumpSettingsVersion(tenantId, tenant.settingsVersion(), nextSettingsVersion);
+        activities.record(tenantId, com.yonagi.verse.modules.tenant.api.TenantActivityDraft
+                .of(TenantActivityType.TENANT_SETTINGS_UPDATED)
+                .actor(userId)
+                .target(TenantActivityTargetType.TENANT, tenantId, tenant.tenantName())
+                .detail("changedFields", List.of("costLimit", "costWarning")));
+        ledger.capture(target);
+        return ledger.snapshot(target, String.valueOf(nextSettingsVersion));
+    }
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public TenantSettingsSaveRespDTO save(Long userId, Long tenantId, TenantSettingsSaveReqDTO request) {
         var tenant = settings.lockTenantForSettings(userId, tenantId, true);

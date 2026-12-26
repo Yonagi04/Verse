@@ -50,6 +50,8 @@ public class ApiKeyOpenApiErrorStatusContributor implements OpenApiErrorStatusCo
                     OpenApiErrorResolution.of(HttpStatus.CONFLICT)),
             Map.entry(CostBudgetErrorCodeEnum.SETTINGS_VERSION_CONFLICT.code(),
                     OpenApiErrorResolution.of(HttpStatus.CONFLICT)),
+            Map.entry(CostBudgetErrorCodeEnum.BUDGET_CONFIRMATION_REQUIRED.code(),
+                    OpenApiErrorResolution.of(HttpStatus.CONFLICT)),
 
             // 429 Too Many Requests
             Map.entry(CostBudgetErrorCodeEnum.LIMIT_EXCEEDED.code(),
