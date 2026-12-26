@@ -3,7 +3,10 @@ package com.yonagi.verse.modules.llm.web.openapi;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.security.CurrentUser;
+import com.yonagi.verse.common.security.OpenApiAccess;
 import com.yonagi.verse.common.security.OpenApiEndpoint;
+import com.yonagi.verse.common.security.OpenApiScopeEnum;
+import com.yonagi.verse.common.security.OpenApiTenantScopeMode;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.common.web.OpenApiPageRespDTO;
@@ -35,6 +38,7 @@ public class LlmAuditOpenApiController {
     private final LlmAuditService llmAuditService;
 
     /** #18 分页查询指定租户的模型调用审计记录（管理员可按 userId 筛选，普通成员强制限定本人）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.AUDIT_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/llm-audits")
     public Result<OpenApiPageRespDTO<OpenApiLlmAuditItemRespDTO>> listAudits(
             @CurrentUser UserContext context,
@@ -57,6 +61,7 @@ public class LlmAuditOpenApiController {
     }
 
     /** #19 查询指定模型调用审计详情（回源对象存储完整内容；Playground 来源自动置空）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.AUDIT_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/llm-audits/{auditId}")
     public Result<OpenApiLlmAuditDetailRespDTO> getAuditDetail(
             @CurrentUser UserContext context,

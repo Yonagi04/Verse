@@ -3,7 +3,10 @@ package com.yonagi.verse.modules.tenant.web.openapi;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.security.CurrentUser;
+import com.yonagi.verse.common.security.OpenApiAccess;
 import com.yonagi.verse.common.security.OpenApiEndpoint;
+import com.yonagi.verse.common.security.OpenApiScopeEnum;
+import com.yonagi.verse.common.security.OpenApiTenantScopeMode;
 import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.common.web.OpenApiPageRespDTO;
 import com.yonagi.verse.common.web.OpenApiTimestamps;
@@ -42,6 +45,7 @@ public class TenantInviteOpenApiController {
     private final TenantInviteService tenantInviteService;
 
     /** #10 分页查询指定团队租户的邀请码列表（仅管理员）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/invites")
     public Result<OpenApiPageRespDTO<OpenApiTenantInviteItemRespDTO>> listInvites(
             @CurrentUser Long userId,
@@ -62,6 +66,7 @@ public class TenantInviteOpenApiController {
     }
 
     /** #11 为指定团队租户创建邀请码（请求体可省略，表示永久有效）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PostMapping("/{tenantId}/invites")
     public ResponseEntity<Result<OpenApiTenantInviteCreatedRespDTO>> createInvite(
             @CurrentUser Long userId,
@@ -81,6 +86,7 @@ public class TenantInviteOpenApiController {
     }
 
     /** #12 停用指定邀请码。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PostMapping("/{tenantId}/invites/{inviteId}/deactivate")
     public Result<OpenApiTenantInviteStatusRespDTO> deactivateInvite(
             @CurrentUser Long userId,
@@ -91,6 +97,7 @@ public class TenantInviteOpenApiController {
     }
 
     /** #13 重新启用指定邀请码。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PostMapping("/{tenantId}/invites/{inviteId}/activate")
     public Result<OpenApiTenantInviteStatusRespDTO> activateInvite(
             @CurrentUser Long userId,

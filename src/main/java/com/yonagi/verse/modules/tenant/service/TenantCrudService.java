@@ -222,7 +222,7 @@ public class TenantCrudService {
     @QueryCached(name = "TenantCrudService.listTenantsForOpenApi", keyPrefix = OPENAPI_TENANT_LIST_KEY, seconds = HOURS_4,
             access = NoQueryAccess.class, tables = {"t_tenant", "t_user_tenant"})
     public List<TenantInfoListRespDTO> listTenantsForOpenApi(Long userId) {
-        List<UserTenantDO> userTenants = userTenantService.listActiveMembershipsForOpenApi(userId, 10L);
+        List<UserTenantDO> userTenants = userTenantService.listActiveMembershipsForOpenApi(userId, 100L);
         if (userTenants.isEmpty()) {
             return List.of();
         }

@@ -3,7 +3,10 @@ package com.yonagi.verse.modules.tenant.web.openapi;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.security.CurrentUser;
+import com.yonagi.verse.common.security.OpenApiAccess;
 import com.yonagi.verse.common.security.OpenApiEndpoint;
+import com.yonagi.verse.common.security.OpenApiScopeEnum;
+import com.yonagi.verse.common.security.OpenApiTenantScopeMode;
 import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.common.web.OpenApiPageRespDTO;
 import com.yonagi.verse.common.web.OpenApiTimestamps;
@@ -38,6 +41,7 @@ public class TenantApprovalOpenApiController {
     private final TenantApprovalService tenantApprovalService;
 
     /** #14 分页查询指定团队租户的加入申请列表（仅管理员）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/join-requests")
     public Result<OpenApiPageRespDTO<OpenApiTenantJoinRequestRespDTO>> listJoinRequests(
             @CurrentUser Long userId,
@@ -58,6 +62,7 @@ public class TenantApprovalOpenApiController {
     }
 
     /** #15 批准指定加入申请。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PostMapping("/{tenantId}/join-requests/{requestId}/approve")
     public Result<OpenApiTenantJoinDecisionRespDTO> approveJoinRequest(
             @CurrentUser Long userId,
@@ -70,6 +75,7 @@ public class TenantApprovalOpenApiController {
     }
 
     /** #16 拒绝指定加入申请（请求体可省略）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PostMapping("/{tenantId}/join-requests/{requestId}/reject")
     public Result<OpenApiTenantJoinDecisionRespDTO> rejectJoinRequest(
             @CurrentUser Long userId,

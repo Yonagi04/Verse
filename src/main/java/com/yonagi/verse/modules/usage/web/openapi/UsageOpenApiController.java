@@ -4,7 +4,10 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.security.CurrentUser;
+import com.yonagi.verse.common.security.OpenApiAccess;
 import com.yonagi.verse.common.security.OpenApiEndpoint;
+import com.yonagi.verse.common.security.OpenApiScopeEnum;
+import com.yonagi.verse.common.security.OpenApiTenantScopeMode;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.common.web.OpenApiTimestamps;
 import com.yonagi.verse.modules.usage.api.UsageBreakdownDimension;
@@ -40,6 +43,7 @@ public class UsageOpenApiController {
     private final UsageReportService usageReportService;
 
     /** #6 查询工作台用量组合（今日汇总 + 近 24 小时 + 近 7 天）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.USAGE_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/usage/dashboard")
     public Result<UsageDashboardRespDTO> dashboard(
             @CurrentUser UserContext context,
@@ -48,6 +52,7 @@ public class UsageOpenApiController {
     }
 
     /** #7 查询指定时间范围的用量汇总指标。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.USAGE_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/usage/overview")
     public Result<UsageReportRespDTO.UsageMetrics> overview(
             @CurrentUser UserContext context,
@@ -65,6 +70,7 @@ public class UsageOpenApiController {
     }
 
     /** #8 查询按小时、日、周或月聚合的时间序列用量。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.USAGE_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/usage/timeseries")
     public Result<UsageReportRespDTO> timeseries(
             @CurrentUser UserContext context,
@@ -84,6 +90,7 @@ public class UsageOpenApiController {
     }
 
     /** #9 查询按模型、API Key 或成员维度的用量排行。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.USAGE_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/usage/breakdown")
     public Result<UsageBreakdownRespDTO> breakdown(
             @CurrentUser UserContext context,
@@ -108,6 +115,7 @@ public class UsageOpenApiController {
     }
 
     /** #10 查询当前用户在目标租户内可用的用量筛选项枚举。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.USAGE_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/usage/filters")
     public Result<UsageFilterOptionsRespDTO> filters(
             @CurrentUser UserContext context,

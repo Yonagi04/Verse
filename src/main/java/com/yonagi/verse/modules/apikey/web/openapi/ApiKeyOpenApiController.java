@@ -3,7 +3,10 @@ package com.yonagi.verse.modules.apikey.web.openapi;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.security.CurrentUser;
+import com.yonagi.verse.common.security.OpenApiAccess;
 import com.yonagi.verse.common.security.OpenApiEndpoint;
+import com.yonagi.verse.common.security.OpenApiScopeEnum;
+import com.yonagi.verse.common.security.OpenApiTenantScopeMode;
 import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.common.web.OpenApiPageRespDTO;
 import com.yonagi.verse.common.web.OpenApiTimestamps;
@@ -54,6 +57,7 @@ public class ApiKeyOpenApiController {
     private final ApiKeyService apiKeyService;
 
     /** #1 分页查询当前用户在指定租户下本人名下的未吊销 LLM API Key 列表（ACTIVE / EXPIRED）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.APIKEY_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/api-keys")
     public Result<OpenApiPageRespDTO<OpenApiApiKeyItemRespDTO>> listApiKeys(
             @CurrentUser Long userId,
@@ -74,6 +78,7 @@ public class ApiKeyOpenApiController {
     }
 
     /** #2 创建新的 LLM API Key（201 Created + 禁缓存头，仅本次返回完整 sk_ 明文）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.APIKEY_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PostMapping("/{tenantId}/api-keys")
     public ResponseEntity<Result<OpenApiApiKeyCreatedRespDTO>> createApiKey(
             @CurrentUser Long userId,
@@ -93,6 +98,7 @@ public class ApiKeyOpenApiController {
     }
 
     /** #3 全量更新本人名下有效或已过期的 LLM API Key 配置（PUT 语义）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.APIKEY_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PutMapping("/{tenantId}/api-keys/{apiKeyId}")
     public Result<OpenApiApiKeyUpdatedRespDTO> updateApiKey(
             @CurrentUser Long userId,
@@ -110,6 +116,7 @@ public class ApiKeyOpenApiController {
     }
 
     /** #4 吊销本人名下的 LLM API Key（立即生效，不可恢复）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.APIKEY_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @DeleteMapping("/{tenantId}/api-keys/{apiKeyId}")
     public Result<OpenApiApiKeyRemovedRespDTO> revokeApiKey(
             @CurrentUser Long userId,
@@ -123,6 +130,7 @@ public class ApiKeyOpenApiController {
     }
 
     /** #5 查询本人名下指定 LLM API Key 的实时成本预算水位（不缓存）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.APIKEY_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/api-keys/{apiKeyId}/cost-status")
     public Result<OpenApiApiKeyCostStatusRespDTO> getCostStatus(
             @CurrentUser Long userId,

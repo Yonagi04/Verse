@@ -3,7 +3,11 @@ package com.yonagi.verse.modules.tenant.web.openapi;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.security.CurrentUser;
+import com.yonagi.verse.common.security.OpenApiAccess;
 import com.yonagi.verse.common.security.OpenApiEndpoint;
+import com.yonagi.verse.common.security.OpenApiScopeEnum;
+import com.yonagi.verse.common.security.OpenApiTenantScopeMode;
+import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.common.web.OpenApiTimestamps;
 import com.yonagi.verse.modules.tenant.service.TenantCrudService;
 import com.yonagi.verse.modules.tenant.service.TenantOverviewService;
@@ -32,6 +36,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * 开放平台租户基础生命周期、概览与公告控制器（接口 #1 ~ #6）。
@@ -45,17 +50,23 @@ public class TenantOpenApiController {
     private final TenantCrudService tenantCrudService;
     private final TenantOverviewService tenantOverviewService;
 
-    /** #1 查询当前用户已加入的租户列表（纯只读无状态，不读写浏览器活跃租户）。 */
+    /** #1 查询当前用户已加入的租户列表（纯只读无状态；受限密钥按租户白名单交集过滤且不修改缓存列表）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_READ, tenantScope = OpenApiTenantScopeMode.FILTERED_TENANT_LIST)
     @GetMapping
-    public Result<List<OpenApiTenantSummaryRespDTO>> listTenants(@CurrentUser Long userId) {
-        List<TenantInfoListRespDTO> rows = tenantCrudService.listTenantsForOpenApi(userId);
-        List<OpenApiTenantSummaryRespDTO> items = rows.stream()
-                .map(this::toSummary)
-                .toList();
+    public Result<List<OpenApiTenantSummaryRespDTO>> listTenants(@CurrentUser UserContext context) {
+        List<TenantInfoListRespDTO> rows = tenantCrudService.listTenantsForOpenApi(context.getUserId());
+        Set<Long> allowedTenants = context.getOpenApiAllowedTenantIds();
+        List<OpenApiTenantSummaryRespDTO> items = rows == null
+                ? List.of()
+                : rows.stream()
+                        .filter(row -> allowedTenants == null || allowedTenants.contains(row.getTenantId()))
+                        .map(this::toSummary)
+                        .toList();
         return Results.success(items);
     }
 
-    /** #2 创建新的团队租户（返回新建 tenantId，不修改浏览器活跃租户）。 */
+    /** #2 创建新的团队租户（返回新建 tenantId，不修改浏览器活跃租户；租户受限密钥禁止创建）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.ACCOUNT_UNSCOPED)
     @PostMapping
     public ResponseEntity<Result<OpenApiTenantDetailRespDTO>> createTenant(
             @CurrentUser Long userId,
@@ -68,6 +79,7 @@ public class TenantOpenApiController {
     }
 
     /** #3 查询指定租户详情。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}")
     public Result<OpenApiTenantDetailRespDTO> getTenant(@CurrentUser Long userId,
                                                         @PathVariable Long tenantId) {
@@ -76,6 +88,7 @@ public class TenantOpenApiController {
     }
 
     /** #4 局部更新指定租户基础资料（支持三态 PATCH：省略字段保留原值，description 显式 null 清空）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PatchMapping("/{tenantId}")
     public Result<OpenApiTenantDetailRespDTO> patchTenant(
             @CurrentUser Long userId,
@@ -92,6 +105,7 @@ public class TenantOpenApiController {
     }
 
     /** #5 查询指定租户近 30 天聚合概览。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/overview")
     public Result<OpenApiTenantOverviewRespDTO> getTenantOverview(@CurrentUser Long userId,
                                                                   @PathVariable Long tenantId) {
@@ -99,7 +113,8 @@ public class TenantOpenApiController {
         return Results.success(toOverview(detail));
     }
 
-    /** #6 向指定团队租户内成员发送公告通知。 */
+    /** #6 向指定团队租户内成员发送公告通知（独立归属 notification:write）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.NOTIFICATION_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PostMapping("/{tenantId}/notifications")
     public ResponseEntity<Result<OpenApiTenantNotificationSentRespDTO>> sendNotification(
             @CurrentUser Long userId,

@@ -3,7 +3,10 @@ package com.yonagi.verse.modules.tenant.web.openapi;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.security.CurrentUser;
+import com.yonagi.verse.common.security.OpenApiAccess;
 import com.yonagi.verse.common.security.OpenApiEndpoint;
+import com.yonagi.verse.common.security.OpenApiScopeEnum;
+import com.yonagi.verse.common.security.OpenApiTenantScopeMode;
 import com.yonagi.verse.common.web.OpenApiTimestamps;
 import com.yonagi.verse.modules.tenant.api.TenantSettingsRespDTO;
 import com.yonagi.verse.modules.tenant.api.TenantSettingsUpdateReqDTO;
@@ -43,6 +46,7 @@ public class TenantGovernanceOpenApiController {
     private final TenantActivityQueryService tenantActivityQueryService;
 
     /** #17 查询指定租户基础与治理设置快照。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/settings")
     public Result<OpenApiTenantSettingsRespDTO> getSettings(@CurrentUser Long userId,
                                                             @PathVariable Long tenantId) {
@@ -50,6 +54,7 @@ public class TenantGovernanceOpenApiController {
     }
 
     /** #18 全量更新指定租户设置快照（幂等 PUT 语义，仅管理员）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PutMapping("/{tenantId}/settings")
     public Result<OpenApiTenantSettingsRespDTO> updateSettings(
             @CurrentUser Long userId,
@@ -59,6 +64,7 @@ public class TenantGovernanceOpenApiController {
     }
 
     /** #19 查询指定租户当前套餐权益、实时配额水位与软超限诊断（只读）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/plan")
     public Result<OpenApiTenantPlanRespDTO> getPlan(@CurrentUser Long userId,
                                                     @PathVariable Long tenantId) {
@@ -66,6 +72,7 @@ public class TenantGovernanceOpenApiController {
     }
 
     /** #20 游标分页查询指定租户的操作动态审计流。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/activities")
     public Result<OpenApiCursorPageRespDTO<OpenApiTenantActivityItemRespDTO>> listActivities(
             @CurrentUser Long userId,

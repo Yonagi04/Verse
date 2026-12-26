@@ -4,7 +4,10 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.security.CurrentUser;
+import com.yonagi.verse.common.security.OpenApiAccess;
 import com.yonagi.verse.common.security.OpenApiEndpoint;
+import com.yonagi.verse.common.security.OpenApiScopeEnum;
+import com.yonagi.verse.common.security.OpenApiTenantScopeMode;
 import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.common.web.OpenApiPageRespDTO;
 import com.yonagi.verse.common.web.OpenApiTimestamps;
@@ -47,6 +50,7 @@ public class LlmServiceOpenApiController {
     private final LlmManageService llmManageService;
 
     /** #11 查询全局可用模型标签目录。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.LLM_READ, tenantScope = OpenApiTenantScopeMode.GLOBAL_CATALOG)
     @GetMapping("/llm/tags")
     public Result<List<TagInfoRespDTO>> listTags() {
         List<TagInfoRespDTO> tags = llmManageService.listTags();
@@ -54,6 +58,7 @@ public class LlmServiceOpenApiController {
     }
 
     /** #12 分页查询指定租户下的模型服务列表。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.LLM_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/tenants/{tenantId}/llm-services")
     public Result<OpenApiPageRespDTO<OpenApiLlmServiceItemRespDTO>> listServices(
             @CurrentUser Long userId,
@@ -77,6 +82,7 @@ public class LlmServiceOpenApiController {
     }
 
     /** #13 查询指定模型服务详情（上游密钥脱敏返回）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.LLM_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/tenants/{tenantId}/llm-services/{serviceId}")
     public Result<OpenApiLlmServiceDetailRespDTO> getService(
             @CurrentUser Long userId,
@@ -87,6 +93,7 @@ public class LlmServiceOpenApiController {
     }
 
     /** #14 注册新的租户模型服务（仅管理员；同事务返回脱敏详情快照，201 Created）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.LLM_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PostMapping("/tenants/{tenantId}/llm-services")
     public ResponseEntity<Result<OpenApiLlmServiceDetailRespDTO>> createService(
             @CurrentUser Long userId,
@@ -113,6 +120,7 @@ public class LlmServiceOpenApiController {
     }
 
     /** #15 局部更新启用中的租户模型服务（仅管理员；同事务返回更新后脱敏详情快照）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.LLM_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PatchMapping("/tenants/{tenantId}/llm-services/{serviceId}")
     public Result<OpenApiLlmServiceDetailRespDTO> patchService(
             @CurrentUser Long userId,
@@ -141,6 +149,7 @@ public class LlmServiceOpenApiController {
     }
 
     /** #16 停用指定租户模型服务（仅管理员）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.LLM_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PostMapping("/tenants/{tenantId}/llm-services/{serviceId}/disable")
     public Result<OpenApiLlmServiceStatusRespDTO> disableService(
             @CurrentUser Long userId,
@@ -151,6 +160,7 @@ public class LlmServiceOpenApiController {
     }
 
     /** #17 启用指定租户模型服务（仅管理员）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.LLM_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PostMapping("/tenants/{tenantId}/llm-services/{serviceId}/enable")
     public Result<OpenApiLlmServiceStatusRespDTO> enableService(
             @CurrentUser Long userId,

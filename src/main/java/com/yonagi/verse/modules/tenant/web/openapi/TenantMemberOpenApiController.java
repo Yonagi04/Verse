@@ -4,7 +4,10 @@ import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.security.CurrentUser;
+import com.yonagi.verse.common.security.OpenApiAccess;
 import com.yonagi.verse.common.security.OpenApiEndpoint;
+import com.yonagi.verse.common.security.OpenApiScopeEnum;
+import com.yonagi.verse.common.security.OpenApiTenantScopeMode;
 import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.common.web.OpenApiPageRespDTO;
 import com.yonagi.verse.common.web.OpenApiTimestamps;
@@ -41,6 +44,7 @@ public class TenantMemberOpenApiController {
     private final TenantMembershipService tenantMembershipService;
 
     /** #7 分页查询指定团队租户下的有效成员列表。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @GetMapping("/{tenantId}/members")
     public Result<OpenApiPageRespDTO<OpenApiTenantMemberRespDTO>> listMembers(
             @CurrentUser Long userId,
@@ -61,6 +65,7 @@ public class TenantMemberOpenApiController {
     }
 
     /** #8 变更指定成员在团队租户中的角色（ADMIN / MEMBER）。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @PatchMapping("/{tenantId}/members/{memberId}/role")
     public Result<OpenApiTenantMemberRoleRespDTO> updateMemberRole(
             @CurrentUser Long userId,
@@ -80,6 +85,7 @@ public class TenantMemberOpenApiController {
     }
 
     /** #9 将指定成员移出团队租户。 */
+    @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
     @DeleteMapping("/{tenantId}/members/{memberId}")
     public Result<OpenApiTenantMemberRemovedRespDTO> removeMember(
             @CurrentUser Long userId,
