@@ -95,7 +95,7 @@ public class GlobalExceptionHandler {
         return Results.failure(BaseErrorCode.CLIENT_ERROR.code(), exceptionMessage);
     }
 
-    /** 保留领域错误响应，日志以错误码定位业务失败。 */
+    /** 保留领域错误响应，日志以错误码定位业务失败；对 OpenAPI 路径提供真实 HTTP 状态码纵深兜底。 */
     @ExceptionHandler(value = {AbstractException.class})
     public Result<Void> abstractException(HttpServletRequest request, AbstractException ex) {
         if (ex.getCause() != null) {
@@ -103,6 +103,10 @@ public class GlobalExceptionHandler {
         } else {
             log.error("[{}] {} 业务请求失败: code={}, type={}", request.getMethod(), routePattern(request),
                     ex.getErrorCode(), ex.getClass().getSimpleName());
+        }
+        if (OpenApiPaths.isOpenApiPath(request)) {
+            OpenApiHttpStatusMapper.ResolvedError resolved = openApiHttpStatusMapper.resolve(ex);
+            return writeOpenApiPreRoutingStatus(request, resolved);
         }
         return Results.failure(ex);
     }

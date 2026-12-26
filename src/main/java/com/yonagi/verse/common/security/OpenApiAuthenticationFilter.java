@@ -133,6 +133,9 @@ public class OpenApiAuthenticationFilter extends OncePerRequestFilter {
                             .setUsername(result.username())
                             .setAuthType(AuthTypeEnum.OPENAPI_KEY)
                             .setOpenApiKeyId(result.openApiKeyId())
+                            .setOpenApiLegacyFullAccess(result.legacyFullAccess())
+                            .setOpenApiScopes(result.scopes())
+                            .setOpenApiAllowedTenantIds(result.allowedTenantIds())
                             .setAuthorities(List.of());
                     UserContextHolder.set(ctx);
                     SecurityContextHolder.getContext().setAuthentication(

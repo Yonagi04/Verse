@@ -9,6 +9,7 @@ import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyCreateRespDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyPageRespDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyRenameReqDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyRenameRespDTO;
+import com.yonagi.verse.modules.openapi.web.dto.OpenApiScopeCatalogRespDTO;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.CacheControl;
@@ -31,6 +32,14 @@ import org.springframework.web.bind.annotation.RestController;
 public class OpenApiKeyController {
 
     private final OpenApiKeyService openApiKeyService;
+
+    /**
+     * 查询控制台 OpenAPI 权限 Scope 目录与推荐预设模板（纯内存只读，单一真相源）。
+     */
+    @GetMapping("/scopes")
+    public Result<OpenApiScopeCatalogRespDTO> listScopeCatalog() {
+        return Results.success(openApiKeyService.listScopeCatalog());
+    }
 
     /**
      * 创建新的 OpenAPI 密钥；响应头强制禁用缓存，完整明文仅返回一次。

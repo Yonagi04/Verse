@@ -43,6 +43,8 @@ public class OpenApiHttpStatusMapper {
             Map.entry(OpenApiGatewayErrorCode.OPENAPI_METHOD_NOT_ALLOWED.code(), HttpStatus.METHOD_NOT_ALLOWED),
             Map.entry(OpenApiGatewayErrorCode.OPENAPI_MEDIA_TYPE_NOT_SUPPORTED.code(), HttpStatus.UNSUPPORTED_MEDIA_TYPE),
             Map.entry(OpenApiGatewayErrorCode.OPENAPI_MEDIA_TYPE_NOT_ACCEPTABLE.code(), HttpStatus.NOT_ACCEPTABLE),
+            Map.entry(OpenApiGatewayErrorCode.OPENAPI_SCOPE_INSUFFICIENT.code(), HttpStatus.FORBIDDEN),
+            Map.entry(OpenApiGatewayErrorCode.OPENAPI_TENANT_NOT_ALLOWED.code(), HttpStatus.FORBIDDEN),
             Map.entry(OpenApiGatewayErrorCode.OPENAPI_AUTH_UNAVAILABLE.code(), HttpStatus.SERVICE_UNAVAILABLE),
             Map.entry(OpenApiGatewayErrorCode.OPENAPI_DISABLED.code(), HttpStatus.SERVICE_UNAVAILABLE)
     );

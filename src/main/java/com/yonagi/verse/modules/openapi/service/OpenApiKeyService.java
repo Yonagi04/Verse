@@ -6,6 +6,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
+import com.yonagi.verse.common.security.OpenApiScopeEnum;
 import com.yonagi.verse.common.security.UserSecuritySerialized;
 import com.yonagi.verse.common.util.AesUtil;
 import com.yonagi.verse.common.util.SnowflakeIdUtil;
@@ -16,6 +17,7 @@ import com.yonagi.verse.modules.openapi.api.OpenApiErrorCodeEnum;
 import com.yonagi.verse.modules.openapi.domain.OpenApiKeyExpiryPolicy;
 import com.yonagi.verse.modules.openapi.domain.OpenApiKeyGenerator;
 import com.yonagi.verse.modules.openapi.domain.OpenApiKeyRevokeReasonEnum;
+import com.yonagi.verse.modules.openapi.domain.OpenApiKeyScopeCodec;
 import com.yonagi.verse.modules.openapi.domain.OpenApiKeyStatusEnum;
 import com.yonagi.verse.modules.openapi.infra.config.OpenApiProperties;
 import com.yonagi.verse.modules.openapi.infra.entity.OpenApiKeyDO;
@@ -26,8 +28,10 @@ import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyItemRespDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyPageRespDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyRenameReqDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyRenameRespDTO;
-import lombok.RequiredArgsConstructor;
+import com.yonagi.verse.modules.openapi.web.dto.OpenApiScopeCatalogRespDTO;
+import com.yonagi.verse.modules.tenant.api.TenantMembershipPort;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -36,15 +40,17 @@ import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * OpenAPI 用户级密钥生命周期管理服务。
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class OpenApiKeyService {
 
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
@@ -61,11 +67,106 @@ public class OpenApiKeyService {
     private final OpenApiKeyGenerator keyGenerator;
     private final AesUtil aesUtil;
     private final OpenApiProperties properties;
+    private final TenantMembershipPort tenantMembershipPort;
     private Clock clock = Clock.system(SHANGHAI);
+
+    /** 兼容既有 5 参单元测试构造器。 */
+    public OpenApiKeyService(OpenApiKeyMapper openApiKeyMapper,
+                             UserDirectoryPort userDirectory,
+                             OpenApiKeyGenerator keyGenerator,
+                             AesUtil aesUtil,
+                             OpenApiProperties properties) {
+        this(openApiKeyMapper, userDirectory, keyGenerator, aesUtil, properties, null);
+    }
+
+    /** Spring 主构造器，注入租户成员端口用于创建时核验租户白名单归属。 */
+    @Autowired
+    public OpenApiKeyService(OpenApiKeyMapper openApiKeyMapper,
+                             UserDirectoryPort userDirectory,
+                             OpenApiKeyGenerator keyGenerator,
+                             AesUtil aesUtil,
+                             OpenApiProperties properties,
+                             TenantMembershipPort tenantMembershipPort) {
+        this.openApiKeyMapper = openApiKeyMapper;
+        this.userDirectory = userDirectory;
+        this.keyGenerator = keyGenerator;
+        this.aesUtil = aesUtil;
+        this.properties = properties;
+        this.tenantMembershipPort = tenantMembershipPort;
+    }
 
     /** 供单元测试注入固定时钟。 */
     void setClock(Clock clock) {
         this.clock = clock;
+    }
+
+    /**
+     * 返回控制台 OpenAPI 权限 Scope 目录与推荐预设模板（纯内存静态配置，零外部 IO）。
+     *
+     * @return Scope 目录与预设响应
+     */
+    public OpenApiScopeCatalogRespDTO listScopeCatalog() {
+        List<OpenApiScopeCatalogRespDTO.ScopeItemDTO> scopes = Arrays.stream(OpenApiScopeEnum.values())
+                .map(scope -> new OpenApiScopeCatalogRespDTO.ScopeItemDTO(
+                        scope.code(),
+                        scope.group(),
+                        scope.label(),
+                        scope.description(),
+                        scope.isWrite()))
+                .toList();
+
+        List<OpenApiScopeCatalogRespDTO.PresetDTO> presets = List.of(
+                new OpenApiScopeCatalogRespDTO.PresetDTO(
+                        "READ_ONLY_MONITOR",
+                        "只读观测（不含 Prompt 审计）",
+                        "适用于监控看板与巡检脚本，可读取身份、租户、API Key、用量、模型、预算、通知与账单，不含写权限及敏感 Prompt 内容",
+                        List.of(
+                                OpenApiScopeEnum.IDENTITY_READ.code(),
+                                OpenApiScopeEnum.TENANT_READ.code(),
+                                OpenApiScopeEnum.APIKEY_READ.code(),
+                                OpenApiScopeEnum.USAGE_READ.code(),
+                                OpenApiScopeEnum.LLM_READ.code(),
+                                OpenApiScopeEnum.BUDGET_READ.code(),
+                                OpenApiScopeEnum.NOTIFICATION_READ.code(),
+                                OpenApiScopeEnum.BILLING_READ.code())),
+                new OpenApiScopeCatalogRespDTO.PresetDTO(
+                        "FINOPS_BUDGET",
+                        "FinOps 用量与预算治理",
+                        "适用于成本核算、限额自动化调整与财务对账脚本",
+                        List.of(
+                                OpenApiScopeEnum.IDENTITY_READ.code(),
+                                OpenApiScopeEnum.TENANT_READ.code(),
+                                OpenApiScopeEnum.USAGE_READ.code(),
+                                OpenApiScopeEnum.BUDGET_READ.code(),
+                                OpenApiScopeEnum.BUDGET_WRITE.code(),
+                                OpenApiScopeEnum.NOTIFICATION_READ.code(),
+                                OpenApiScopeEnum.BILLING_READ.code())),
+                new OpenApiScopeCatalogRespDTO.PresetDTO(
+                        "GATEWAY_AUTOMATION",
+                        "网关密钥与模型运维",
+                        "适用于 CI/CD 自动轮换推理 API Key 与维护租户模型服务配置",
+                        List.of(
+                                OpenApiScopeEnum.IDENTITY_READ.code(),
+                                OpenApiScopeEnum.TENANT_READ.code(),
+                                OpenApiScopeEnum.APIKEY_READ.code(),
+                                OpenApiScopeEnum.APIKEY_WRITE.code(),
+                                OpenApiScopeEnum.LLM_READ.code(),
+                                OpenApiScopeEnum.LLM_WRITE.code(),
+                                OpenApiScopeEnum.USAGE_READ.code(),
+                                OpenApiScopeEnum.BUDGET_READ.code())),
+                new OpenApiScopeCatalogRespDTO.PresetDTO(
+                        "TENANT_ADMIN",
+                        "租户、成员与公告治理",
+                        "适用于企业 OA/HR 入离职同步、审批流集成及租户公告机器人（发送公告需 notification:write）",
+                        List.of(
+                                OpenApiScopeEnum.IDENTITY_READ.code(),
+                                OpenApiScopeEnum.TENANT_READ.code(),
+                                OpenApiScopeEnum.TENANT_WRITE.code(),
+                                OpenApiScopeEnum.NOTIFICATION_READ.code(),
+                                OpenApiScopeEnum.NOTIFICATION_WRITE.code()))
+        );
+
+        return new OpenApiScopeCatalogRespDTO(scopes, presets, OpenApiKeyScopeCodec.MAX_ALLOWED_TENANTS);
     }
 
     /**
@@ -87,6 +188,18 @@ public class OpenApiKeyService {
         if (userDirectory.lockActiveUserForUpdate(userId).isEmpty()) {
             throw new ClientException(UserErrorCodeEnum.USER_ACCOUNT_CLOSED);
         }
+
+        Set<Long> activeTenantIds = null;
+        if (requestParam.getAllowedTenantIds() != null) {
+            List<Long> joined = tenantMembershipPort == null
+                    ? List.of()
+                    : tenantMembershipPort.listActiveTenantIdsByUser(userId);
+            activeTenantIds = joined == null ? Set.of() : new HashSet<>(joined);
+        }
+        OpenApiKeyScopeCodec.EncodedPermissions permissions = OpenApiKeyScopeCodec.normalizeAndEncode(
+                requestParam.getScopes(),
+                requestParam.getAllowedTenantIds(),
+                activeTenantIds);
 
         LocalDateTime now = LocalDateTime.now(clock);
         int maxActive = properties.getKey().getMaxActivePerUser();
@@ -111,6 +224,8 @@ public class OpenApiKeyService {
         entity.setExpiryPolicy(policy.name());
         entity.setStatus(OpenApiKeyStatusEnum.STORED_ACTIVE);
         entity.setExpiresAt(expiresAt);
+        entity.setScopesJson(permissions.scopesJson());
+        entity.setAllowedTenantIdsJson(permissions.allowedTenantIdsJson());
         entity.setCreateTime(now);
         entity.setUpdateTime(now);
 
@@ -120,8 +235,10 @@ public class OpenApiKeyService {
             throw new ServerException(OpenApiErrorCodeEnum.OPENAPI_KEY_CREATE_FAILED);
         }
 
-        log.info("[openapi-key] 密钥已创建: userId={}, keyId={}, keyPrefix={}, expiryPolicy={}",
-                userId, entity.getOpenApiKeyId(), keyPrefix, policy.name());
+        log.info("[openapi-key] 密钥已创建: userId={}, keyId={}, keyPrefix={}, expiryPolicy={}, legacyFullAccess={}, scopeCount={}, tenantAllowlistCount={}",
+                userId, entity.getOpenApiKeyId(), keyPrefix, policy.name(), permissions.legacyFullAccess(),
+                permissions.scopes() == null ? 0 : permissions.scopes().size(),
+                permissions.allowedTenantIds() == null ? 0 : permissions.allowedTenantIds().size());
 
         OpenApiKeyCreateRespDTO resp = new OpenApiKeyCreateRespDTO();
         resp.setOpenApiKeyId(String.valueOf(entity.getOpenApiKeyId()));
@@ -132,6 +249,9 @@ public class OpenApiKeyService {
         resp.setStatus(OpenApiKeyStatusEnum.ACTIVE.name());
         resp.setExpiresAt(formatTime(expiresAt));
         resp.setCreatedAt(formatTime(now));
+        resp.setScopes(permissions.scopes());
+        resp.setAllowedTenantIds(permissions.allowedTenantIds());
+        resp.setLegacyFullAccess(permissions.legacyFullAccess());
         resp.setSecurityNotice(SECURITY_NOTICE);
         return resp;
     }
@@ -163,6 +283,8 @@ public class OpenApiKeyService {
                         OpenApiKeyDO::getExpiryPolicy,
                         OpenApiKeyDO::getStatus,
                         OpenApiKeyDO::getExpiresAt,
+                        OpenApiKeyDO::getScopesJson,
+                        OpenApiKeyDO::getAllowedTenantIdsJson,
                         OpenApiKeyDO::getLastUsedAt,
                         OpenApiKeyDO::getLastUsedIp,
                         OpenApiKeyDO::getRevokedAt,
@@ -326,6 +448,8 @@ public class OpenApiKeyService {
 
     private OpenApiKeyItemRespDTO toItemDto(OpenApiKeyDO row, LocalDateTime now) {
         OpenApiKeyStatusEnum status = OpenApiKeyStatusEnum.resolve(row.getStatus(), row.getExpiresAt(), now);
+        OpenApiKeyScopeCodec.DecodedViewPermissions viewPermissions = OpenApiKeyScopeCodec.decodeForView(
+                row.getScopesJson(), row.getAllowedTenantIdsJson(), row.getOpenApiKeyId());
         OpenApiKeyItemRespDTO dto = new OpenApiKeyItemRespDTO();
         dto.setOpenApiKeyId(String.valueOf(row.getOpenApiKeyId()));
         dto.setName(row.getName());
@@ -337,6 +461,9 @@ public class OpenApiKeyService {
         dto.setLastUsedIp(row.getLastUsedIp());
         dto.setRevokedAt(formatTime(row.getRevokedAt()));
         dto.setCreatedAt(formatTime(row.getCreateTime()));
+        dto.setScopes(viewPermissions.scopes());
+        dto.setAllowedTenantIds(viewPermissions.allowedTenantIds());
+        dto.setLegacyFullAccess(viewPermissions.legacyFullAccess());
         return dto;
     }
 

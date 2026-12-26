@@ -22,6 +22,11 @@ public interface TenantMembershipPort {
         return List.of();
     }
 
+    /** 列出指定用户当前有效加入且启用中（未停用、未删除）的全部租户 ID（不截断，用于 OpenAPI 白名单归属核验）。 */
+    default List<Long> listActiveTenantIdsByUser(Long userId) {
+        return List.of();
+    }
+
     /** 读取指定用户的有效成员关系快照。 */
     Optional<TenantAccessPort.TenantMembershipSnapshot> findActiveMembership(Long userId, Long tenantId);
 

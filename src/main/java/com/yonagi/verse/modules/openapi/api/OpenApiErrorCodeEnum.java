@@ -25,6 +25,12 @@ public enum OpenApiErrorCodeEnum implements IErrorCode {
     /** 密钥状态筛选参数不在允许枚举集合内。 */
     OPENAPI_KEY_STATUS_FILTER_INVALID("A002315", "不支持的密钥状态筛选条件"),
 
+    /** 密钥权限 Scope 参数不合法（空列表、超上限、含未知编码或无 Scope 却限定租户）。 */
+    OPENAPI_KEY_SCOPES_INVALID("A002316", "OpenAPI 密钥权限 Scope 配置无效"),
+
+    /** 密钥租户白名单参数不合法（空数组、超上限、格式错误或包含未加入/已停用的租户）。 */
+    OPENAPI_KEY_TENANT_ALLOWLIST_INVALID("A002317", "OpenAPI 密钥租户白名单配置无效"),
+
     /** 持久化写入 OpenAPI 密钥失败。 */
     OPENAPI_KEY_CREATE_FAILED("B002310", "OpenAPI 密钥创建失败"),
 

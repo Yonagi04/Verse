@@ -29,6 +29,12 @@ public enum OpenApiGatewayErrorCode implements IErrorCode {
     /** 请求 Accept 响应媒体类型不可接受。 */
     OPENAPI_MEDIA_TYPE_NOT_ACCEPTABLE("A002307", "响应媒体类型不可接受"),
 
+    /** 当前 OpenAPI 密钥缺少访问目标接口所需的权限 Scope。 */
+    OPENAPI_SCOPE_INSUFFICIENT("A002308", "当前 OpenAPI 密钥缺少访问该接口所需的权限 Scope"),
+
+    /** 当前 OpenAPI 密钥的租户白名单不允许访问目标租户或跨租户个人资源。 */
+    OPENAPI_TENANT_NOT_ALLOWED("A002309", "当前 OpenAPI 密钥的租户白名单不允许访问此资源"),
+
     /** 鉴权或限流基础设施暂不可用。 */
     OPENAPI_AUTH_UNAVAILABLE("B002300", "开放平台鉴权服务暂不可用，请稍后重试"),
 

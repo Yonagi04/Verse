@@ -3,6 +3,8 @@ package com.yonagi.verse.modules.openapi.web.dto;
 import lombok.Data;
 import lombok.ToString;
 
+import java.util.List;
+
 /**
  * 创建 OpenAPI 密钥成功响应（完整明文仅在本次返回一次）。
  */
@@ -33,6 +35,15 @@ public class OpenApiKeyCreateRespDTO {
 
     /** 创建时间（上海时区 ISO-8601 字符串）。 */
     private String createdAt;
+
+    /** 授权的规范化 Scope 编码列表（兼容历史全权模式为 null）。 */
+    private List<String> scopes;
+
+    /** 允许访问的租户 ID 白名单（不限租户为 null）。 */
+    private List<String> allowedTenantIds;
+
+    /** 是否为历史全权模式（仅 scopes_json 为 NULL 时为 true）。 */
+    private Boolean legacyFullAccess;
 
     /** 一次性明文保存安全提示文案。 */
     private String securityNotice;

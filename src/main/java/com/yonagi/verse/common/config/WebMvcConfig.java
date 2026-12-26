@@ -1,6 +1,8 @@
 package com.yonagi.verse.common.config;
 
 import com.yonagi.verse.common.security.CurrentUserArgumentResolver;
+import com.yonagi.verse.common.security.OpenApiAuthorizationInterceptor;
+import com.yonagi.verse.common.security.OpenApiPaths;
 import com.yonagi.verse.common.security.TenantContextInterceptor;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Configuration;
@@ -22,6 +24,7 @@ public class WebMvcConfig implements WebMvcConfigurer {
 
     private final CurrentUserArgumentResolver currentUserArgumentResolver;
     private final TenantContextInterceptor tenantContextInterceptor;
+    private final OpenApiAuthorizationInterceptor openApiAuthorizationInterceptor;
 
     @Override
     public void addCorsMappings(CorsRegistry registry) {
@@ -39,5 +42,7 @@ public class WebMvcConfig implements WebMvcConfigurer {
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(tenantContextInterceptor).addPathPatterns("/api/**");
+        registry.addInterceptor(openApiAuthorizationInterceptor)
+                .addPathPatterns(OpenApiPaths.PREFIX, OpenApiPaths.PREFIX_SLASH + "**");
     }
 }

@@ -19,8 +19,8 @@ public interface OpenApiKeyMapper extends BaseMapper<OpenApiKeyDO> {
     @Select("SELECT open_api_key_id FROM t_openapi_key WHERE key_hash = #{keyHash}")
     Long selectKeyIdByHash(@Param("keyHash") String keyHash);
 
-    /** 鉴权每次按业务主键实时复核状态与到期时间，不信任缓存中的状态。 */
-    @Select("SELECT open_api_key_id, user_id, key_prefix, status, expires_at "
+    /** 鉴权每次按业务主键实时复核状态、到期时间、权限 Scope 与租户白名单，不信任缓存中的状态。 */
+    @Select("SELECT open_api_key_id, user_id, key_prefix, status, expires_at, scopes_json, allowed_tenant_ids_json "
             + "FROM t_openapi_key WHERE open_api_key_id = #{openApiKeyId} AND key_hash = #{keyHash}")
     OpenApiKeyDO selectAuthState(@Param("openApiKeyId") Long openApiKeyId, @Param("keyHash") String keyHash);
 
@@ -29,9 +29,9 @@ public interface OpenApiKeyMapper extends BaseMapper<OpenApiKeyDO> {
             + "AND (expires_at IS NULL OR expires_at > #{now})")
     long countActiveKeysByUser(@Param("userId") Long userId, @Param("now") LocalDateTime now);
 
-    /** 按业务 ID 与归属用户查询单条密钥状态，用于改名/吊销前区分失败原因。 */
+    /** 按业务 ID 与归属用户查询单条密钥状态与权限元数据，用于改名/吊销与 /users/me 实时自检。 */
     @Select("SELECT open_api_key_id, user_id, name, key_prefix, key_suffix, expiry_policy, status, expires_at, "
-            + "last_used_at, last_used_ip, revoked_at, create_time, update_time "
+            + "scopes_json, allowed_tenant_ids_json, last_used_at, last_used_ip, revoked_at, create_time, update_time "
             + "FROM t_openapi_key WHERE open_api_key_id = #{openApiKeyId} AND user_id = #{userId}")
     OpenApiKeyDO selectOwnedKey(@Param("openApiKeyId") Long openApiKeyId, @Param("userId") Long userId);
 
