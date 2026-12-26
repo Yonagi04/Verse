@@ -131,6 +131,27 @@ class TenantOpenApiControllersMockMvcTest {
                 .andExpect(jsonPath("$.data[0].tenantId").value("2001"))
                 .andExpect(jsonPath("$.data[0].joinedAt").value("2026-12-01T10:00:00+08:00"));
 
+        // #1b GET /openapi/v1/tenants filters by allowedTenantIds without mutating cached source list
+        TenantInfoListRespDTO otherTenant = new TenantInfoListRespDTO();
+        otherTenant.setTenantId(2099L);
+        otherTenant.setName("Other Team");
+        otherTenant.setType("TEAM");
+        otherTenant.setPlanTier("FREE");
+        otherTenant.setRole("MEMBER");
+        otherTenant.setJoinedAt(Date.from(Instant.parse("2026-11-01T02:00:00Z")));
+        List<TenantInfoListRespDTO> cachedSource = new java.util.ArrayList<>(List.of(summary, otherTenant));
+        when(tenantCrudService.listTenantsForOpenApi(100L)).thenReturn(cachedSource);
+        UserContextHolder.set(new UserContext()
+                .setUserId(100L)
+                .setUsername("alice")
+                .setOpenApiAllowedTenantIds(java.util.Set.of(2001L)));
+        mvc.perform(get("/openapi/v1/tenants"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].tenantId").value("2001"));
+        org.junit.jupiter.api.Assertions.assertEquals(2, cachedSource.size());
+        UserContextHolder.set(new UserContext().setUserId(100L).setUsername("alice"));
+
         // #2 POST /openapi/v1/tenants -> 201 Created
         TenantInfoRespDTO created = detail(2002L, "New Team", "Desc", 1);
         when(tenantCrudService.createTeamTenantForOpenApi(eq(100L), any())).thenReturn(created);

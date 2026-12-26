@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
 import com.yonagi.verse.common.convention.exception.ClientException;
+import com.yonagi.verse.common.security.OpenApiScopeEnum;
 import com.yonagi.verse.common.util.AesUtil;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.identity.api.UserErrorCodeEnum;
@@ -19,6 +20,8 @@ import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyCreateReqDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyCreateRespDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyPageRespDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyRenameReqDTO;
+import com.yonagi.verse.modules.openapi.web.dto.OpenApiScopeCatalogRespDTO;
+import com.yonagi.verse.modules.tenant.api.TenantMembershipPort;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -34,6 +37,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -55,6 +59,7 @@ class OpenApiKeyServiceTest {
     private OpenApiKeyGenerator generator;
     private AesUtil aesUtil;
     private OpenApiProperties properties;
+    private TenantMembershipPort tenantMembershipPort;
     private OpenApiKeyService service;
 
     @BeforeAll
@@ -73,7 +78,8 @@ class OpenApiKeyServiceTest {
         String pepper = Base64.getEncoder().encodeToString("0123456789abcdef".getBytes());
         aesUtil = new AesUtil(key, pepper);
         properties = new OpenApiProperties();
-        service = new OpenApiKeyService(mapper, userDirectory, generator, aesUtil, properties);
+        tenantMembershipPort = mock(TenantMembershipPort.class);
+        service = new OpenApiKeyService(mapper, userDirectory, generator, aesUtil, properties, tenantMembershipPort);
         service.setClock(FIXED_CLOCK);
     }
 
@@ -235,5 +241,109 @@ class OpenApiKeyServiceTest {
         ClientException concurrentRevoked = assertThrows(ClientException.class,
                 () -> service.renameKey(10L, 1003L, validRename));
         assertEquals(OpenApiErrorCodeEnum.OPENAPI_KEY_ALREADY_REVOKED.code(), concurrentRevoked.getErrorCode());
+    }
+
+    @Test
+    void createKeyNormalizesScopesAndValidatesTenantAllowlistAndHandlesCorruptRowsInList() {
+        when(userDirectory.lockActiveUserForUpdate(10L)).thenReturn(Optional.of(
+                new UserDirectoryPort.UserContactView(10L, "alice", "Alice", null, null, null, null, 1, 0, null)));
+        when(mapper.countActiveKeysByUser(eq(10L), any())).thenReturn(0L);
+        when(mapper.insert(any(OpenApiKeyDO.class))).thenReturn(1);
+        when(tenantMembershipPort.listActiveTenantIdsByUser(10L)).thenReturn(List.of(2002L, 2001L));
+
+        // Scoped + allowlisted key: deduplicates & canonicalizes scopes and tenant IDs
+        OpenApiKeyCreateReqDTO scoped = new OpenApiKeyCreateReqDTO();
+        scoped.setName("监控只读");
+        scoped.setExpiryPolicy("ONE_MONTH");
+        scoped.setScopes(List.of("usage:read", "tenant:read", "usage:read"));
+        scoped.setAllowedTenantIds(List.of("2002", "2001", "2002"));
+
+        OpenApiKeyCreateRespDTO created = service.createKey(10L, scoped);
+        assertEquals(List.of("tenant:read", "usage:read"), created.getScopes());
+        assertEquals(List.of("2001", "2002"), created.getAllowedTenantIds());
+        assertEquals(Boolean.FALSE, created.getLegacyFullAccess());
+
+        ArgumentCaptor<OpenApiKeyDO> captor = ArgumentCaptor.forClass(OpenApiKeyDO.class);
+        verify(mapper).insert(captor.capture());
+        assertEquals("[\"tenant:read\",\"usage:read\"]", captor.getValue().getScopesJson());
+        assertEquals("[2001,2002]", captor.getValue().getAllowedTenantIdsJson());
+
+        // Reject empty scopes, unknown scope, hybrid null-scopes + non-null allowlist, empty allowlist, unjoined tenant
+        OpenApiKeyCreateReqDTO emptyScopes = new OpenApiKeyCreateReqDTO();
+        emptyScopes.setName("bad");
+        emptyScopes.setExpiryPolicy("ONE_MONTH");
+        emptyScopes.setScopes(List.of());
+        assertEquals(OpenApiErrorCodeEnum.OPENAPI_KEY_SCOPES_INVALID.code(),
+                assertThrows(ClientException.class, () -> service.createKey(10L, emptyScopes)).getErrorCode());
+
+        OpenApiKeyCreateReqDTO unknownScope = new OpenApiKeyCreateReqDTO();
+        unknownScope.setName("bad");
+        unknownScope.setExpiryPolicy("ONE_MONTH");
+        unknownScope.setScopes(List.of("unknown:scope"));
+        assertEquals(OpenApiErrorCodeEnum.OPENAPI_KEY_SCOPES_INVALID.code(),
+                assertThrows(ClientException.class, () -> service.createKey(10L, unknownScope)).getErrorCode());
+
+        OpenApiKeyCreateReqDTO hybrid = new OpenApiKeyCreateReqDTO();
+        hybrid.setName("hybrid");
+        hybrid.setExpiryPolicy("ONE_MONTH");
+        hybrid.setAllowedTenantIds(List.of("2001"));
+        assertEquals(OpenApiErrorCodeEnum.OPENAPI_KEY_SCOPES_INVALID.code(),
+                assertThrows(ClientException.class, () -> service.createKey(10L, hybrid)).getErrorCode());
+
+        OpenApiKeyCreateReqDTO emptyAllowlist = new OpenApiKeyCreateReqDTO();
+        emptyAllowlist.setName("bad");
+        emptyAllowlist.setExpiryPolicy("ONE_MONTH");
+        emptyAllowlist.setScopes(List.of("tenant:read"));
+        emptyAllowlist.setAllowedTenantIds(List.of());
+        assertEquals(OpenApiErrorCodeEnum.OPENAPI_KEY_TENANT_ALLOWLIST_INVALID.code(),
+                assertThrows(ClientException.class, () -> service.createKey(10L, emptyAllowlist)).getErrorCode());
+
+        OpenApiKeyCreateReqDTO unjoinedTenant = new OpenApiKeyCreateReqDTO();
+        unjoinedTenant.setName("bad");
+        unjoinedTenant.setExpiryPolicy("ONE_MONTH");
+        unjoinedTenant.setScopes(List.of("tenant:read"));
+        unjoinedTenant.setAllowedTenantIds(List.of("9999"));
+        assertEquals(OpenApiErrorCodeEnum.OPENAPI_KEY_TENANT_ALLOWLIST_INVALID.code(),
+                assertThrows(ClientException.class, () -> service.createKey(10L, unjoinedTenant)).getErrorCode());
+
+        // listKeys tolerates corrupt DB JSON so broken row stays revocable in UI
+        OpenApiKeyDO corruptRow = new OpenApiKeyDO();
+        corruptRow.setOpenApiKeyId(3001L);
+        corruptRow.setUserId(10L);
+        corruptRow.setName("Corrupt Key");
+        corruptRow.setKeyPrefix("vok_bad123");
+        corruptRow.setKeySuffix("9999");
+        corruptRow.setExpiryPolicy("ONE_MONTH");
+        corruptRow.setStatus(OpenApiKeyStatusEnum.STORED_ACTIVE);
+        corruptRow.setScopesJson("{broken json");
+        corruptRow.setCreateTime(LocalDateTime.of(2026, 12, 25, 12, 0));
+
+        OpenApiKeyDO legacyRow = new OpenApiKeyDO();
+        legacyRow.setOpenApiKeyId(3002L);
+        legacyRow.setUserId(10L);
+        legacyRow.setName("Legacy Key");
+        legacyRow.setKeyPrefix("vok_leg123");
+        legacyRow.setKeySuffix("1111");
+        legacyRow.setExpiryPolicy("NEVER");
+        legacyRow.setStatus(OpenApiKeyStatusEnum.STORED_ACTIVE);
+        legacyRow.setCreateTime(LocalDateTime.of(2026, 12, 25, 11, 0));
+
+        Page<OpenApiKeyDO> page = new Page<>(1, 20);
+        page.setRecords(List.of(corruptRow, legacyRow));
+        page.setTotal(2);
+        when(mapper.selectPage(any(), any())).thenReturn(page);
+
+        OpenApiKeyPageRespDTO listResp = service.listKeys(10L, 1, 20, "ALL");
+        assertEquals(2, listResp.getItems().size());
+        assertFalse(listResp.getItems().get(0).getLegacyFullAccess());
+        assertEquals(List.of(), listResp.getItems().get(0).getScopes());
+        assertTrue(listResp.getItems().get(1).getLegacyFullAccess());
+        assertNull(listResp.getItems().get(1).getScopes());
+
+        // Scope catalog matches OpenApiScopeEnum
+        OpenApiScopeCatalogRespDTO catalog = service.listScopeCatalog();
+        assertEquals(OpenApiScopeEnum.values().length, catalog.getScopes().size());
+        assertEquals(4, catalog.getPresets().size());
+        assertEquals(20, catalog.getMaxAllowedTenants());
     }
 }

@@ -139,7 +139,7 @@ class TenantOpenApiSecurityHardeningTest {
 
         UserTenantDO rel = membership(10L, 200L, "ADMIN");
         rel.setJoinedAt(new Date(1700000000000L));
-        when(userTenantService.listActiveMembershipsForOpenApi(10L, 10L)).thenReturn(List.of(rel));
+        when(userTenantService.listActiveMembershipsForOpenApi(10L, 100L)).thenReturn(List.of(rel));
         when(tenantMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(tenant(200L, "TEAM", "STANDARD")));
 
         List<TenantInfoListRespDTO> rows = service.listTenantsForOpenApi(10L);

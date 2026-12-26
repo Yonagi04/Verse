@@ -218,6 +218,24 @@ class OpenApiExceptionHandlerTest {
         assertEquals(BaseErrorCode.SERVICE_ERROR.message(), err500.getBody().getMessage());
 
         assertThrows(OutOfMemoryError.class, () -> handler.handleThrowable(req, new OutOfMemoryError("fatal")));
+
+        // Defense-in-depth: GlobalExceptionHandler.abstractException preserves real HTTP status + X-Request-Id on /openapi/**
+        GlobalExceptionHandler globalHandler = new GlobalExceptionHandler(mapper);
+        MockHttpServletRequest openApiReq = new MockHttpServletRequest("GET", "/openapi/v1/tenants/100/members");
+        openApiReq.setServletPath("/openapi/v1/tenants/100/members");
+        MockHttpServletResponse openApiResp = new MockHttpServletResponse();
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                new org.springframework.web.context.request.ServletRequestAttributes(openApiReq, openApiResp));
+        try {
+            Result<Void> fallback = globalHandler.abstractException(
+                    openApiReq, new ClientException(OpenApiGatewayErrorCode.OPENAPI_SCOPE_INSUFFICIENT));
+            assertEquals(403, openApiResp.getStatus());
+            assertNotNull(openApiResp.getHeader(OpenApiRequestIds.HEADER_NAME));
+            assertEquals(OpenApiGatewayErrorCode.OPENAPI_SCOPE_INSUFFICIENT.code(), fallback.getCode());
+            assertNotNull(fallback.getRequestId());
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
     }
 
     @OpenApiEndpoint

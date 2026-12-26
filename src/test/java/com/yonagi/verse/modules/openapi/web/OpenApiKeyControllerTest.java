@@ -11,6 +11,7 @@ import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyCreateRespDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyItemRespDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyPageRespDTO;
 import com.yonagi.verse.modules.openapi.web.dto.OpenApiKeyRenameRespDTO;
+import com.yonagi.verse.modules.openapi.web.dto.OpenApiScopeCatalogRespDTO;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -162,5 +163,23 @@ class OpenApiKeyControllerTest {
         mvc.perform(post("/api/v1/openapi-keys/9999/revoke"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(OpenApiErrorCodeEnum.OPENAPI_KEY_NOT_FOUND.code()));
+    }
+
+    @Test
+    void listScopeCatalogReturnsAuthoritativeScopesAndPresets() throws Exception {
+        OpenApiScopeCatalogRespDTO catalog = new OpenApiScopeCatalogRespDTO(
+                List.of(new OpenApiScopeCatalogRespDTO.ScopeItemDTO(
+                        "tenant:read", "tenant", "租户与成员只读", "desc", false)),
+                List.of(new OpenApiScopeCatalogRespDTO.PresetDTO(
+                        "READ_ONLY_MONITOR", "只读观测", "desc", List.of("tenant:read"))),
+                20);
+        when(openApiKeyService.listScopeCatalog()).thenReturn(catalog);
+
+        mvc.perform(get("/api/v1/openapi-keys/scopes"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("0"))
+                .andExpect(jsonPath("$.data.maxAllowedTenants").value(20))
+                .andExpect(jsonPath("$.data.scopes[0].code").value("tenant:read"))
+                .andExpect(jsonPath("$.data.presets[0].code").value("READ_ONLY_MONITOR"));
     }
 }

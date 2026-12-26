@@ -266,6 +266,52 @@ class OpenApiKeyAuthenticatorTest {
     }
 
     @Test
+    void decodesScopedKeyPermissionsAndFailsClosedOnCorruptOrEmptyJson() {
+        stubCacheRead(1002L);
+        when(userDirectory.findActiveUser(42L)).thenReturn(Optional.of(activeUser(42L, "alice")));
+        when(rateLimiter.acquire(1002L, false)).thenReturn(new OpenApiRateLimiter.AcquireResult(
+                true, new OpenApiKeyAuthPort.RateLimitInfo(120, 119, 60)));
+
+        // Legacy null -> legacyFullAccess=true
+        OpenApiKeyDO legacy = activeState(1002L, 42L, FIXED_NOW.plusDays(10));
+        when(openApiKeyMapper.selectAuthState(1002L, KEY_HASH)).thenReturn(legacy);
+        OpenApiKeyAuthPort.AuthResult legacyResult = authenticator.authenticate(VALID_TOKEN, false, "10.0.0.1");
+        assertEquals(OpenApiKeyAuthPort.Outcome.SUCCESS, legacyResult.outcome());
+        assertTrue(legacyResult.legacyFullAccess());
+        assertNull(legacyResult.scopes());
+        assertNull(legacyResult.allowedTenantIds());
+
+        // Scoped + allowlisted -> exact immutable sets
+        OpenApiKeyDO scoped = activeState(1002L, 42L, FIXED_NOW.plusDays(10));
+        scoped.setScopesJson("[\"tenant:read\",\"usage:read\"]");
+        scoped.setAllowedTenantIdsJson("[2001,2002]");
+        when(openApiKeyMapper.selectAuthState(1002L, KEY_HASH)).thenReturn(scoped);
+        OpenApiKeyAuthPort.AuthResult scopedResult = authenticator.authenticate(VALID_TOKEN, false, "10.0.0.1");
+        assertEquals(OpenApiKeyAuthPort.Outcome.SUCCESS, scopedResult.outcome());
+        assertFalse(scopedResult.legacyFullAccess());
+        assertEquals(java.util.Set.of("tenant:read", "usage:read"), scopedResult.scopes());
+        assertEquals(java.util.Set.of(2001L, 2002L), scopedResult.allowedTenantIds());
+
+        // Empty array [] or corrupt JSON or unknown scope -> Fail-Closed INVALID
+        for (String[] badPair : new String[][]{
+                {"[]", null},
+                {"{\"not\":\"array\"}", null},
+                {"[\"unknown:scope\"]", null},
+                {null, "[2001]"},
+                {"[\"tenant:read\"]", "[]"},
+                {"[\"tenant:read\"]", "[0]"},
+                {"[\"tenant:read\"]", "not-json"}
+        }) {
+            OpenApiKeyDO corrupt = activeState(1002L, 42L, FIXED_NOW.plusDays(10));
+            corrupt.setScopesJson(badPair[0]);
+            corrupt.setAllowedTenantIdsJson(badPair[1]);
+            when(openApiKeyMapper.selectAuthState(1002L, KEY_HASH)).thenReturn(corrupt);
+            OpenApiKeyAuthPort.AuthResult denied = authenticator.authenticate(VALID_TOKEN, false, "10.0.0.1");
+            assertEquals(OpenApiKeyAuthPort.Outcome.INVALID, denied.outcome());
+        }
+    }
+
+    @Test
     void closedUserCleanerRunsAtOrder15AndDelegates() {
         OpenApiKeyService service = mock(OpenApiKeyService.class);
         OpenApiKeyUserClosedAsyncCleaner cleaner = new OpenApiKeyUserClosedAsyncCleaner(service);
