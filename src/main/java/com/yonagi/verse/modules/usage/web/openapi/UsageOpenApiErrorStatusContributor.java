@@ -3,6 +3,7 @@ package com.yonagi.verse.modules.usage.web.openapi;
 import com.yonagi.verse.common.web.OpenApiErrorResolution;
 import com.yonagi.verse.common.web.OpenApiErrorStatusContributor;
 import com.yonagi.verse.modules.usage.api.UsageReportingErrorCodeEnum;
+import com.yonagi.verse.modules.usage.domain.UserModelActivityCalendarErrorCode;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
@@ -28,6 +29,8 @@ public class UsageOpenApiErrorStatusContributor implements OpenApiErrorStatusCon
             Map.entry(UsageReportingErrorCodeEnum.DIMENSION_INVALID.code(),
                     OpenApiErrorResolution.of(HttpStatus.BAD_REQUEST)),
             Map.entry(UsageReportingErrorCodeEnum.EXPORT_INVALID.code(),
+                    OpenApiErrorResolution.of(HttpStatus.BAD_REQUEST)),
+            Map.entry(UserModelActivityCalendarErrorCode.INVALID_RANGE.code(),
                     OpenApiErrorResolution.of(HttpStatus.BAD_REQUEST)),
 
             // 403 Forbidden
