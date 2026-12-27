@@ -4,10 +4,26 @@ import com.yonagi.verse.common.resilience.CircuitBreaker;
 import com.yonagi.verse.modules.llm.api.ModelResolver;
 import com.yonagi.verse.modules.llm.domain.FallbackExecutor;
 import com.yonagi.verse.modules.llm.domain.RateLimiter;
+import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmPricingPeakPeriodMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServicePricingMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceRouteProfileMapper;
+import com.yonagi.verse.modules.llm.infra.routing.ModelCatalogRegistry;
+import com.yonagi.verse.modules.llm.infra.routing.ModelRuntimeMetricsTracker;
+import com.yonagi.verse.modules.llm.domain.routing.HardConstraintFilter;
+import com.yonagi.verse.modules.llm.domain.routing.HeuristicComplexityClassifier;
+import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfileResolver;
+import com.yonagi.verse.modules.llm.domain.routing.MultiObjectiveRouteScorer;
+import com.yonagi.verse.modules.llm.domain.routing.RequestFeatureExtractor;
+import com.yonagi.verse.modules.llm.service.LlmMetadataService;
+import com.yonagi.verse.modules.llm.service.OpenAiModelListCacheReader;
+import com.yonagi.verse.modules.llm.service.TenantPricingRulesCacheReader;
+import com.yonagi.verse.modules.llm.service.routing.LlmRoutingShadowCoordinator;
+import com.yonagi.verse.modules.llm.service.routing.RouteCandidateCacheReader;
+import com.yonagi.verse.modules.llm.service.routing.SmartModelRouter;
 import com.yonagi.verse.modules.llm.infra.config.LlmHttpClientConfig;
 import com.yonagi.verse.modules.llm.infra.provider.AdapterRegistry;
 import com.yonagi.verse.modules.llm.infra.provider.AnthropicChatAdapter;
@@ -61,7 +77,8 @@ class CoreQueryCacheStartupTest {
             .withBean(RateLimiter.class, () -> mock(RateLimiter.class))
             .withBean(CircuitBreaker.class, () -> mock(CircuitBreaker.class))
             .withBean(TenantAccessPort.class, () -> mock(TenantAccessPort.class))
-            .withBean(FallbackExecutor.class, () -> mock(FallbackExecutor.class));
+            .withBean(FallbackExecutor.class, () -> mock(FallbackExecutor.class))
+            .withBean(LlmMetadataService.class, () -> mock(LlmMetadataService.class));
 
     private final ApplicationContextRunner context = dependencies
             .withBean(QueryCache.class, () -> mock(QueryCache.class))
@@ -69,7 +86,9 @@ class CoreQueryCacheStartupTest {
             .withBean(LlmServiceCapabilityMapper.class, () -> mock(LlmServiceCapabilityMapper.class))
             .withBean(TenantMapper.class, () -> mock(TenantMapper.class))
             .withBean(LlmServicePricingMapper.class, () -> mock(LlmServicePricingMapper.class))
-            .withBean(LlmPricingPeakPeriodMapper.class, () -> mock(LlmPricingPeakPeriodMapper.class));
+            .withBean(LlmPricingPeakPeriodMapper.class, () -> mock(LlmPricingPeakPeriodMapper.class))
+            .withBean(LlmRoutePolicyMapper.class, () -> mock(LlmRoutePolicyMapper.class))
+            .withBean(LlmServiceRouteProfileMapper.class, () -> mock(LlmServiceRouteProfileMapper.class));
 
     @Test void modelResolverAndFinalNativeAdaptersCanStartWithCacheEnabled() {
         context.run(application -> {
@@ -119,7 +138,12 @@ class CoreQueryCacheStartupTest {
             RoutingProviderAdapter.class, LlmForwardGuard.class, LlmUsageAuditPublisher.class,
             LlmBlockingExecutionPipeline.class, LlmJsonForwardOrchestrator.class,
             LlmStreamForwardOrchestrator.class, LlmMediaForwardOrchestrator.class,
-            DefaultLlmForwardService.class, PricingResolver.class,
+            DefaultLlmForwardService.class, OpenAiModelListCacheReader.class,
+            TenantPricingRulesCacheReader.class, PricingResolver.class,
+            LlmRoutingProperties.class, ModelCatalogRegistry.class, ModelCapabilityProfileResolver.class,
+            RequestFeatureExtractor.class, HeuristicComplexityClassifier.class, HardConstraintFilter.class,
+            MultiObjectiveRouteScorer.class, ModelRuntimeMetricsTracker.class,
+            RouteCandidateCacheReader.class, SmartModelRouter.class, LlmRoutingShadowCoordinator.class,
             CostCalculator.class, UsageNormalizerRegistry.class, Resilience4jTimeLimiter.class})
     static class StartupConfiguration { }
 }

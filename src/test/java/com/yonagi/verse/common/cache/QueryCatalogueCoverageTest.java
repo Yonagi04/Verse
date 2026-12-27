@@ -152,6 +152,8 @@ class QueryCatalogueCoverageTest {
                     "/api/v1/tenants/{tenantId}/invites",
                     // 租户套餐、跨模块实时配额及软锁定状态按当前权益实时聚合，不走查询缓存。
                     "/api/v1/tenants/{tenantId}/plan",
+                    // 租户智能路由策略与启用模型合并画像为低频控制面读，需实时聚合套餐权益、活跃定价与最新覆写，显式不缓存。
+                    "/api/v1/llm-routing/policy",
                     // 支付渠道目录仅读内存配置，订单状态、列表与自动续费订阅实时态要求强实时 0 陈旧，显式不缓存。
                     "/api/v1/billing/providers",
                     "/api/v1/billing/orders/list",

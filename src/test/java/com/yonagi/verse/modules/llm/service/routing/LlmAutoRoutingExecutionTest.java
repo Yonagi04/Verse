@@ -1,0 +1,581 @@
+package com.yonagi.verse.modules.llm.service.routing;
+
+import com.alibaba.fastjson2.JSON;
+import com.yonagi.verse.common.convention.exception.ClientException;
+import com.yonagi.verse.common.resilience.CircuitBreaker;
+import com.yonagi.verse.common.security.UserContext;
+import com.yonagi.verse.common.util.AesUtil;
+import com.yonagi.verse.modules.apikey.api.ApiKeyCostStatusRespDTO;
+import com.yonagi.verse.modules.llm.api.BudgetInvocationMode;
+import com.yonagi.verse.modules.llm.api.CostBudgetDecision;
+import com.yonagi.verse.modules.llm.api.CostLimitExceededException;
+import com.yonagi.verse.modules.llm.api.ForwardResult;
+import com.yonagi.verse.modules.llm.api.InvocationBudgetPort;
+import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
+import com.yonagi.verse.modules.llm.api.ModelOperation;
+import com.yonagi.verse.modules.llm.api.ModelResolver;
+import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
+import com.yonagi.verse.modules.llm.api.RouteResponseHeaders;
+import com.yonagi.verse.modules.llm.api.StreamForwardResult;
+import com.yonagi.verse.modules.llm.api.UpstreamAttemptControl;
+import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import com.yonagi.verse.modules.llm.domain.FallbackExecutor;
+import com.yonagi.verse.modules.llm.domain.RateLimiter;
+import com.yonagi.verse.modules.llm.domain.routing.ComplexityAssessment;
+import com.yonagi.verse.modules.llm.domain.routing.ComplexityTier;
+import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfile;
+import com.yonagi.verse.modules.llm.domain.routing.MultiObjectiveRouteScorer;
+import com.yonagi.verse.modules.llm.domain.routing.RequestFeatureExtractor;
+import com.yonagi.verse.modules.llm.domain.routing.RouteCandidateDescriptor;
+import com.yonagi.verse.modules.llm.domain.routing.RoutePolicyConfig;
+import com.yonagi.verse.modules.llm.domain.routing.RouteStrategy;
+import com.yonagi.verse.modules.llm.domain.routing.TaskDomain;
+import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
+import com.yonagi.verse.modules.llm.infra.config.LlmUpstreamProperties;
+import com.yonagi.verse.modules.llm.infra.entity.LlmPricingPeakPeriodDO;
+import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
+import com.yonagi.verse.modules.llm.infra.entity.LlmServicePricingDO;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmPricingPeakPeriodMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmServicePricingMapper;
+import com.yonagi.verse.modules.llm.infra.provider.AdapterExchange;
+import com.yonagi.verse.modules.llm.infra.provider.ProviderAdapter;
+import com.yonagi.verse.modules.llm.infra.resilience.Resilience4jTimeLimiter;
+import com.yonagi.verse.modules.llm.infra.routing.ModelRuntimeMetricsTracker;
+import com.yonagi.verse.modules.llm.service.ForwardContext;
+import com.yonagi.verse.modules.llm.service.InFlightRequestCoalescer;
+import com.yonagi.verse.modules.llm.service.LlmBlockingExecutionPipeline;
+import com.yonagi.verse.modules.llm.service.LlmForwardGuard;
+import com.yonagi.verse.modules.llm.service.LlmMediaForwardOrchestrator;
+import com.yonagi.verse.modules.llm.service.LlmStreamForwardOrchestrator;
+import com.yonagi.verse.modules.llm.service.LlmUsageAuditPublisher;
+import com.yonagi.verse.modules.llm.service.PricingResolver;
+import com.yonagi.verse.modules.llm.service.TenantPricingRulesCacheReader;
+import com.yonagi.verse.modules.llm.service.UpstreamFailureException;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
+import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
+import com.yonagi.verse.modules.usage.api.BillingMode;
+import com.yonagi.verse.modules.usage.api.PricePeriodType;
+import com.yonagi.verse.modules.usage.api.PricingSnapshot;
+import com.yonagi.verse.modules.usage.api.UpstreamExecutionOutcome;
+import com.yonagi.verse.modules.usage.api.UsageNormalizerRegistry;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.http.codec.ServerSentEvent;
+import reactor.core.publisher.Flux;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class LlmAutoRoutingExecutionTest {
+
+    private ModelResolver modelResolver;
+    private ProviderAdapter providerAdapter;
+    private RateLimiter rateLimiter;
+    private CircuitBreaker circuitBreaker;
+    private Resilience4jTimeLimiter timeLimiter;
+    private InvocationBudgetPort budgets;
+    private LlmUsageAuditPublisher publisher;
+    private LlmForwardGuard guard;
+    private ModelRuntimeMetricsTracker metricsTracker;
+    private LlmBlockingExecutionPipeline pipeline;
+    private TenantAccessPort tenantAccess;
+
+    @BeforeEach
+    void setUp() {
+        modelResolver = mock(ModelResolver.class);
+        providerAdapter = mock(ProviderAdapter.class);
+        rateLimiter = mock(RateLimiter.class);
+        circuitBreaker = mock(CircuitBreaker.class);
+        timeLimiter = mock(Resilience4jTimeLimiter.class);
+        budgets = mock(InvocationBudgetPort.class);
+        publisher = mock(LlmUsageAuditPublisher.class);
+        tenantAccess = mock(TenantAccessPort.class);
+        AesUtil aesUtil = mock(AesUtil.class);
+        when(aesUtil.decrypt(any())).thenReturn("sk-test");
+        guard = new LlmForwardGuard(tenantAccess, aesUtil, rateLimiter);
+        metricsTracker = new ModelRuntimeMetricsTracker(new LlmRoutingProperties(), null);
+        LlmUpstreamProperties upstreamProps = new LlmUpstreamProperties();
+        upstreamProps.setMaxRetries(1);
+        pipeline = new LlmBlockingExecutionPipeline(
+                modelResolver, providerAdapter, rateLimiter, circuitBreaker,
+                mock(FallbackExecutor.class), timeLimiter,
+                new UsageNormalizerRegistry(List.of()), budgets, upstreamProps, guard, publisher);
+        pipeline.setMetricsTracker(metricsTracker);
+        when(timeLimiter.execute(any(), any())).thenAnswer(inv -> {
+            @SuppressWarnings("unchecked")
+            Callable<String> callable = inv.getArgument(1);
+            return callable.call();
+        });
+    }
+
+    @Test
+    void syncAutoFailoverHandlesLlmBudgetAtBeginAndPermitWithNotSentCompleteAndFreshOutputBody() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+
+        LlmServiceDO m1 = service(101L, "m1-cb", 200L);
+        LlmServiceDO m2 = service(102L, "m2-begin-llm-budget", 256L);
+        LlmServiceDO m3 = service(103L, "m3-permit-llm-budget", 512L);
+        LlmServiceDO m4 = service(104L, "m4-ok", 1024L);
+        RoutingPlan plan = buildPlan(List.of(m1, m2, m3, m4), 5);
+
+        when(circuitBreaker.isOpen("101")).thenReturn(true);
+        when(circuitBreaker.isOpen("102")).thenReturn(false);
+        when(circuitBreaker.isOpen("103")).thenReturn(false);
+        when(circuitBreaker.isOpen("104")).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+
+        // m2 在 begin 命中单模型 LLM 预算 -> 安全切到 m3；m3 begin 成功，permit 命中 LLM 预算 -> 必须 complete(NOT_SENT) 后切 m4
+        doThrow(budgetException("LLM"))
+                .when(budgets).begin(ctx, 102L, "req-sync-1", Instant.EPOCH);
+        UpstreamAttemptControl ctrlM3 = mock(UpstreamAttemptControl.class);
+        UpstreamAttemptControl ctrlM4 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-sync-1")).thenReturn(ctrlM3, ctrlM4);
+        doThrow(budgetException("LLM")).when(budgets).permit(ctx, 103L, "req-sync-1", ctrlM3);
+        when(providerAdapter.forward(any())).thenReturn("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}");
+
+        LlmBlockingExecutionPipeline.AutoBlockingExecutionResult result = pipeline.executeAutoCandidates(
+                ctx, tenant, plan,
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-sync-1", Instant.EPOCH);
+
+        // 1. 租户/Key 限流只校验一次
+        verify(rateLimiter, times(1)).checkTenantAndKey(any());
+        // 2. m3 permit 命中 LLM 预算前调用了 control.complete(NOT_SENT)，随后 m4 成功执行
+        verify(ctrlM3).complete(UpstreamExecutionOutcome.NOT_SENT);
+        verify(ctrlM4).complete(UpstreamExecutionOutcome.COMPLETED);
+        assertSame(m4, result.actualService());
+        assertEquals(4, result.attemptIndex());
+        assertEquals("m4-ok", result.routeHeaders().routedModel());
+        assertEquals(4, result.routeHeaders().attempts());
+
+        // 3. m4 的请求体基于原始体计算（max_tokens=1024，未被 m3 的 512 污染）
+        ArgumentCaptor<ForwardContext> ctxCaptor = ArgumentCaptor.forClass(ForwardContext.class);
+        verify(providerAdapter).forward(ctxCaptor.capture());
+        assertEquals(1024, JSON.parseObject(ctxCaptor.getValue().getBody()).getIntValue("max_tokens"));
+    }
+
+    @Test
+    void syncAutoDoesNotFailoverOnUnknownOutcomeAndAttributesTenantBudgetFailureToLastUpstream() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        LlmServiceDO m1 = service(101L, "m1-unknown", 1024L);
+        LlmServiceDO m2 = service(102L, "m2-never", 1024L);
+
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+        UpstreamAttemptControl ctrl1 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-unk")).thenReturn(ctrl1);
+        when(budgets.blocksAmbiguousRetry(UpstreamExecutionOutcome.UNKNOWN)).thenReturn(true);
+        when(providerAdapter.forward(any())).thenThrow(new UpstreamFailureException(
+                "read timeout", LlmForwardErrorCodeEnum.UPSTREAM_TIMEOUT, true, UpstreamExecutionOutcome.UNKNOWN, true, 504, null));
+
+        // 1. UNKNOWN 结果严禁切到 m2（防止双扣费），直接抛错
+        assertThrows(UpstreamFailureException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, buildPlan(List.of(m1, m2), 3),
+                "{\"model\":\"auto\",\"messages\":[]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-unk", Instant.EPOCH));
+        verify(providerAdapter, times(1)).forward(any());
+        verify(publisher).publishFailureUsage(eq(ctx), eq(tenant), eq(m1), eq("req-unk"), anyLong(),
+                eq(ModelOperation.CHAT_COMPLETIONS), any(), any());
+
+        // 2. m1 上游可安全重试失败(NOT_SENT)后，m2 触发 TENANT 预算超限 -> 必须归因到 lastUpstreamService(m1) 而非 m2
+        UpstreamAttemptControl ctrlA = mock(UpstreamAttemptControl.class);
+        UpstreamAttemptControl ctrlB = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-tenant-budget")).thenReturn(ctrlA, ctrlB);
+        when(budgets.hasUpstream("req-tenant-budget")).thenReturn(true);
+        doThrow(new UpstreamFailureException(
+                "connect refused", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true, UpstreamExecutionOutcome.NOT_SENT, true, 503, null))
+                .when(providerAdapter).forward(any());
+        doThrow(budgetException("TENANT")).when(budgets).permit(ctx, 102L, "req-tenant-budget", ctrlB);
+
+        assertThrows(CostLimitExceededException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, buildPlan(List.of(m1, m2), 3),
+                "{\"model\":\"auto\",\"messages\":[]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-tenant-budget", Instant.EPOCH));
+        verify(publisher).settleRejectedAttempt(eq(ctx), eq(tenant), eq(m1), eq("req-tenant-budget"),
+                anyLong(), eq(ModelOperation.CHAT_COMPLETIONS), eq(UpstreamExecutionOutcome.NOT_SENT), any());
+    }
+
+    @Test
+    void streamAutoFailoverInPrologueDoesNotAbandonOnLlmOnlyBudgetAndCancelDoesNotPenalizeTelemetry() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        when(tenantAccess.requireActiveTenant(10L)).thenReturn(tenant);
+
+        LlmServiceDO m1 = service(201L, "stream-m1", 512L);
+        LlmServiceDO m2 = service(202L, "stream-m2", 1024L);
+        SmartModelRouter mockRouter = mock(SmartModelRouter.class);
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.CHAT_COMPLETIONS), anyString(),
+                eq("auto"), eq(RouteRequestOptions.EMPTY), any(), eq(false)))
+                .thenReturn(buildPlan(List.of(m1, m2), 3));
+
+        LlmStreamForwardOrchestrator streamOrch = new LlmStreamForwardOrchestrator(
+                modelResolver, providerAdapter, mock(LlmServiceMapper.class),
+                rateLimiter, circuitBreaker, new UsageNormalizerRegistry(List.of()),
+                budgets, new LlmUpstreamProperties(), guard, publisher);
+        streamOrch.setSmartModelRouter(mockRouter);
+        streamOrch.setMetricsTracker(metricsTracker);
+
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+        // m1 在 prepareStream 命中单模型 LLM 预算 -> 严禁调用 abandon()，直接对 m2 调用 prepareStream
+        doThrow(budgetException("LLM")).when(budgets).prepareStream(ctx, 201L, "req-stream-1");
+        when(providerAdapter.stream(any())).thenReturn(Flux.just(
+                ServerSentEvent.builder("{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}").build(),
+                ServerSentEvent.builder("[DONE]").build()));
+
+        StreamForwardResult res = streamOrch.chatCompletionStreamWithHeaders(
+                ctx, "{\"model\":\"auto\",\"stream\":true,\"messages\":[]}",
+                RouteRequestOptions.EMPTY, "req-stream-1", Instant.now());
+
+        verify(budgets, never()).abandon(any(), eq("req-stream-1"));
+        verify(budgets, times(1)).begin(eq(ctx), eq(201L), eq("req-stream-1"), any(), eq(BudgetInvocationMode.STREAM));
+        verify(budgets).prepareStream(ctx, 202L, "req-stream-1");
+        assertEquals("stream-m2", res.routeHeaders().routedModel());
+        assertEquals(2, res.routeHeaders().attempts());
+
+        // 客户端取消流不污染遥测错误率
+        res.stream().take(1).blockLast();
+        assertEquals(1.0D, metricsTracker.snapshot(202L).successRate());
+    }
+
+    @Test
+    void mediaOrchestratorRejectsAutoAliasWithA000807() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        when(tenantAccess.requireActiveTenant(10L)).thenReturn(standardTenant());
+        LlmMediaForwardOrchestrator media = new LlmMediaForwardOrchestrator(
+                modelResolver, providerAdapter, rateLimiter, circuitBreaker,
+                new UsageNormalizerRegistry(List.of()), budgets, guard, publisher);
+        ClientException ex = assertThrows(ClientException.class, () -> media.media(
+                ctx, ModelOperation.SPEECH, "auto",
+                new AdapterExchange.BinaryRequest(ModelOperation.SPEECH, null, new byte[0]), "req-media", Instant.now()));
+        assertEquals(LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED.code(), ex.getErrorCode());
+    }
+
+    @Test
+    void coalescerPropagatesRouteHeadersAndSeparatesDifferentStrategyFingerprints() throws Exception {
+        InFlightRequestCoalescer coalescer = new InFlightRequestCoalescer();
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger executions = new AtomicInteger();
+
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            RouteResponseHeaders h1 = new RouteResponseHeaders("auto", "m-fast", "COST_FIRST", "L1_SIMPLE", 2L, 1);
+            Future<InFlightRequestCoalescer.CoalescedResult<ForwardResult>> f1 = pool.submit(() ->
+                    coalescer.executeTyped(ctx, ModelOperation.CHAT_COMPLETIONS, "application/json",
+                            "COST_FIRST|s1", "{\"model\":\"auto\"}", "req-1", () -> {
+                                executions.incrementAndGet();
+                                entered.countDown();
+                                try {
+                                    release.await();
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new RuntimeException(e);
+                                }
+                                return new ForwardResult("{\"id\":\"1\"}", h1);
+                            }));
+            entered.await();
+
+            // 同指纹并发调用合并，拿到完全一致的 RouteResponseHeaders
+            Future<InFlightRequestCoalescer.CoalescedResult<ForwardResult>> f2 = pool.submit(() ->
+                    coalescer.executeTyped(ctx, ModelOperation.CHAT_COMPLETIONS, "application/json",
+                            "COST_FIRST|s1", "{\"model\":\"auto\"}", "req-2", () -> {
+                                executions.incrementAndGet();
+                                return new ForwardResult("{\"id\":\"should-not-run\"}", null);
+                            }));
+
+            // 不同策略指纹不合并，独立执行
+            RouteResponseHeaders h3 = new RouteResponseHeaders("auto", "m-strong", "QUALITY_FIRST", "L1_SIMPLE", 3L, 1);
+            Future<InFlightRequestCoalescer.CoalescedResult<ForwardResult>> f3 = pool.submit(() ->
+                    coalescer.executeTyped(ctx, ModelOperation.CHAT_COMPLETIONS, "application/json",
+                            "QUALITY_FIRST|s1", "{\"model\":\"auto\"}", "req-3", () -> {
+                                executions.incrementAndGet();
+                                return new ForwardResult("{\"id\":\"3\"}", h3);
+                            }));
+
+            // 确认 f3 立即完成而不被 f1 阻塞
+            var r3 = f3.get();
+            assertEquals("m-strong", r3.payload().routeHeaders().routedModel());
+
+            release.countDown();
+            var r1 = f1.get();
+            var r2 = f2.get();
+            assertEquals("req-1", r2.requestId());
+            assertEquals("m-fast", r2.payload().routeHeaders().routedModel());
+            assertEquals(r1.payload(), r2.payload());
+            assertNotEquals(r1.requestId(), r3.requestId());
+            assertEquals(2, executions.get());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void runtimeMetricsTrackerAppliesCooldownFor429And401AndIgnoresClient400() {
+        ModelRuntimeMetricsTracker tracker = new ModelRuntimeMetricsTracker(new LlmRoutingProperties(), null);
+
+        // 客户端 400 不应影响健康度或触发冷却
+        tracker.recordFailure(1L, new UpstreamFailureException(
+                "bad request", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, false, UpstreamExecutionOutcome.REJECTED, false, 400, null));
+        assertEquals(0L, tracker.snapshot(1L).cooldownRemainingMs());
+        assertEquals(1.0D, tracker.snapshot(1L).successRate());
+
+        // 429 触发冷却
+        tracker.recordFailure(2L, new UpstreamFailureException(
+                "rate limited", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true, UpstreamExecutionOutcome.REJECTED, true, 429, null));
+        assertTrue(tracker.snapshot(2L).cooldownRemainingMs() > 0L);
+
+        // 401 触发长冷却（默认 60s，高于 429 的 20s 冷却）
+        tracker.recordFailure(3L, new UpstreamFailureException(
+                "unauthorized", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, false, UpstreamExecutionOutcome.REJECTED, false, 401, null));
+        assertTrue(tracker.snapshot(3L).cooldownRemainingMs() > tracker.snapshot(2L).cooldownRemainingMs());
+
+        // 成功样本更新 EWMA
+        tracker.recordSuccess(4L, 120L, 480L);
+        tracker.recordSuccess(4L, 220L, 580L);
+        assertEquals(2L, tracker.snapshot(4L).samples());
+        assertTrue(tracker.snapshot(4L).ewmaTtftMs() > 120D);
+        assertTrue(tracker.snapshot(4L).ewmaE2eMs() > 480D);
+
+        // 连续 3 次 5xx 触发服务级短暂冷却
+        UpstreamFailureException err500 = new UpstreamFailureException(
+                "internal error", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true, UpstreamExecutionOutcome.REJECTED, true, 500, null);
+        tracker.recordFailure(5L, err500);
+        tracker.recordFailure(5L, err500);
+        assertEquals(0L, tracker.snapshot(5L).cooldownRemainingMs());
+        tracker.recordFailure(5L, err500);
+        assertTrue(tracker.snapshot(5L).cooldownRemainingMs() > 0L);
+
+        // Redis 批量刷新与读取容错降级
+        org.springframework.data.redis.core.StringRedisTemplate redis =
+                mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        org.springframework.data.redis.core.HashOperations<String, Object, Object> hashOps =
+                mock(org.springframework.data.redis.core.HashOperations.class);
+        when(redis.opsForHash()).thenReturn(hashOps);
+        when(hashOps.entries(anyString())).thenReturn(Map.of(
+                "ttft", "300", "e2e", "900", "samples", "20", "sr", "0.95",
+                "cdUntil", "0", "lastCdEnd", "0",
+                "updatedAt", String.valueOf(System.currentTimeMillis())));
+        ModelRuntimeMetricsTracker clusterTracker = new ModelRuntimeMetricsTracker(new LlmRoutingProperties(), redis);
+        clusterTracker.recordSuccess(6L, 100L, 400L);
+        clusterTracker.flushDirtyMetricsToRedis();
+        verify(hashOps).putAll(anyString(), any());
+        assertEquals(20L, clusterTracker.snapshot(7L).samples());
+        assertEquals(300D, clusterTracker.snapshot(7L).ewmaTtftMs());
+    }
+
+    @Test
+    void pricingResolverBatchResolvesPeakBaseAndUnpricedInSingleTenantPass() {
+        LlmServicePricingMapper priceMapper = mock(LlmServicePricingMapper.class);
+        LlmPricingPeakPeriodMapper peakMapper = mock(LlmPricingPeakPeriodMapper.class);
+        TenantPricingRulesCacheReader batchReader = new TenantPricingRulesCacheReader(priceMapper, peakMapper);
+        PricingResolver resolver = new PricingResolver(priceMapper, peakMapper, mock(com.yonagi.verse.common.cache.QueryCache.class));
+        resolver.setTenantRulesCacheReader(batchReader);
+
+        LlmServicePricingDO p1 = new LlmServicePricingDO();
+        p1.setPricingId(11L);
+        p1.setServiceId(101L);
+        p1.setBillingMode(BillingMode.TOKEN.name());
+        p1.setCurrency("CNY");
+        p1.setEffectiveFrom(LocalDateTime.parse("2026-11-01T00:00:00"));
+        p1.setBaseCacheMissInputPriceFen(new BigDecimal("20"));
+        p1.setBaseOutputPriceFen(new BigDecimal("40"));
+
+        LlmServicePricingDO futureP2 = new LlmServicePricingDO();
+        futureP2.setPricingId(12L);
+        futureP2.setServiceId(102L);
+        futureP2.setBillingMode(BillingMode.TOKEN.name());
+        futureP2.setCurrency("CNY");
+        futureP2.setEffectiveFrom(LocalDateTime.parse("2026-12-01T00:00:00"));
+        futureP2.setBaseCacheMissInputPriceFen(new BigDecimal("50"));
+        futureP2.setBaseOutputPriceFen(new BigDecimal("100"));
+
+        LlmPricingPeakPeriodDO mondayPeak = new LlmPricingPeakPeriodDO();
+        mondayPeak.setPricingId(11L);
+        mondayPeak.setPeriodId(5L);
+        mondayPeak.setWeekdayMask(1); // Monday
+        mondayPeak.setStartMinute(9 * 60);
+        mondayPeak.setEndMinute(10 * 60);
+        mondayPeak.setPeakCacheMissInputPriceFen(new BigDecimal("80"));
+        mondayPeak.setPeakOutputPriceFen(new BigDecimal("160"));
+
+        when(priceMapper.selectList(any())).thenReturn(List.of(p1, futureP2));
+        when(peakMapper.selectList(any())).thenReturn(List.of(mondayPeak));
+
+        // 2026-11-02 09:30 Asia/Shanghai = 2026-11-02T01:30:00Z (Monday Peak)
+        Map<Long, PricingSnapshot> resolved = resolver.resolveBatch(
+                10L, List.of(101L, 102L, 103L), Instant.parse("2026-11-02T01:30:00Z"));
+
+        assertEquals(PricePeriodType.PEAK, resolved.get(101L).periodType());
+        assertEquals(new BigDecimal("80"), resolved.get(101L).cacheMissInputPriceFen());
+        assertFalse(resolved.get(102L).priced(), "未到生效时间的未来版本应视为未定价");
+        assertFalse(resolved.get(103L).priced(), "无定价行服务应返回 unpriced 快照");
+        verify(priceMapper, times(1)).selectList(any());
+        verify(peakMapper, times(1)).selectList(any());
+    }
+
+    @Test
+    void jsonOrchestratorRejectsAutoForEmbeddingsAndRunsAutoPreflightAndCompletionOnce() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        when(tenantAccess.requireActiveTenant(10L)).thenReturn(tenant);
+
+        SmartModelRouter mockRouter = mock(SmartModelRouter.class);
+        LlmBlockingExecutionPipeline mockPipeline = mock(LlmBlockingExecutionPipeline.class);
+        com.yonagi.verse.modules.llm.service.LlmJsonForwardOrchestrator jsonOrch =
+                new com.yonagi.verse.modules.llm.service.LlmJsonForwardOrchestrator(
+                        modelResolver, budgets, guard, mockPipeline, publisher);
+        jsonOrch.setSmartModelRouter(mockRouter);
+
+        // 1. Embeddings 使用 auto 直接被编排器拒绝 400 A000807（不查路由也不查模型解析器）
+        ClientException embEx = assertThrows(ClientException.class, () -> jsonOrch.jsonCompletionWithHeaders(
+                ctx, ModelOperation.EMBEDDINGS, "{\"model\":\"auto\",\"input\":\"hi\"}",
+                RouteRequestOptions.EMPTY, "req-emb", Instant.now()));
+        assertEquals(LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED.code(), embEx.getErrorCode());
+
+        // 2. Chat preflight 仅走无状态 preflightAutoRequest，不触发 plan()
+        jsonOrch.preflight(ctx, ModelOperation.CHAT_COMPLETIONS,
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                RouteRequestOptions.of("COST_FIRST", "s1"));
+        verify(mockRouter).preflightAutoRequest(eq(tenant), eq(ModelOperation.CHAT_COMPLETIONS),
+                anyString(), eq("auto"), eq(RouteRequestOptions.of("COST_FIRST", "s1")));
+        verify(mockRouter, never()).plan(any(), any(), any(), any(), any(), any(), any(), eq(false));
+
+        // 3. Chat 正式执行单次路由并返回精确路由头，同时刷新会话粘性
+        LlmServiceDO selected = service(101L, "fast-mini", 1024L);
+        RoutingPlan plan = buildPlan(List.of(selected), 3);
+        RouteResponseHeaders expectedHeaders = new RouteResponseHeaders("auto", "fast-mini", "BALANCED", "L1_SIMPLE", 2L, 1);
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.CHAT_COMPLETIONS), anyString(),
+                eq("auto"), any(), any(), eq(false))).thenReturn(plan);
+        when(mockPipeline.executeAutoCandidates(eq(ctx), eq(tenant), eq(plan), anyString(),
+                eq(ModelOperation.CHAT_COMPLETIONS), eq("req-chat-auto"), any()))
+                .thenReturn(new LlmBlockingExecutionPipeline.AutoBlockingExecutionResult(
+                        selected, guard.buildRateContext(ctx, tenant, selected),
+                        "{\"model\":\"gpt-4o-mini\",\"choices\":[]}", 1, expectedHeaders));
+        when(publisher.settleAndPublish(eq(ctx), eq(tenant), eq(selected), any(), anyString(),
+                anyString(), eq("req-chat-auto"), anyLong(), eq(ModelOperation.CHAT_COMPLETIONS), eq(expectedHeaders)))
+                .thenReturn("{\"model\":\"gpt-4o-mini\",\"choices\":[]}");
+
+        ForwardResult res = jsonOrch.jsonCompletionWithHeaders(
+                ctx, ModelOperation.CHAT_COMPLETIONS,
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                RouteRequestOptions.EMPTY, "req-chat-auto", Instant.now());
+        assertEquals(expectedHeaders, res.routeHeaders());
+        verify(mockRouter).recordSessionStickiness(eq(10L), eq(99L), any(), eq(101L), eq(ComplexityTier.L1_SIMPLE), eq(plan.policy()));
+    }
+
+    @Test
+    void auditEventHandlerPersistsRoutingFieldsAndHandlesDuplicateRequestIdIdempotently() {
+        com.yonagi.verse.modules.llm.infra.mapper.LlmAuditLogMapper auditMapper =
+                mock(com.yonagi.verse.modules.llm.infra.mapper.LlmAuditLogMapper.class);
+        software.amazon.awssdk.services.s3.S3Client s3 = mock(software.amazon.awssdk.services.s3.S3Client.class);
+        com.yonagi.verse.modules.llm.service.LlmAuditEventHandler handler =
+                new com.yonagi.verse.modules.llm.service.LlmAuditEventHandler(auditMapper, s3);
+
+        com.yonagi.verse.modules.llm.service.LlmAuditEvent event = new com.yonagi.verse.modules.llm.service.LlmAuditEvent();
+        event.setRequestId("req-audit-dup");
+        event.setTenantId(10L);
+        event.setUserId(1L);
+        event.setApiKeyId(99L);
+        event.setServiceId(101L);
+        event.setModel("deepseek-chat");
+        event.setStatus("SUCCESS");
+        event.setRequestedModel("auto:cost");
+        event.setRouteStrategy("COST_FIRST");
+        event.setRouteComplexity("L1_SIMPLE");
+        event.setRouteLatencyMs(4);
+
+        handler.onEvent(event);
+        ArgumentCaptor<com.yonagi.verse.modules.llm.infra.entity.LlmAuditLogDO> saved =
+                ArgumentCaptor.forClass(com.yonagi.verse.modules.llm.infra.entity.LlmAuditLogDO.class);
+        verify(auditMapper).insert(saved.capture());
+        assertEquals("auto:cost", saved.getValue().getRequestedModel());
+        assertEquals("COST_FIRST", saved.getValue().getRouteStrategy());
+        assertEquals("L1_SIMPLE", saved.getValue().getRouteComplexity());
+        assertEquals(4, saved.getValue().getRouteLatencyMs());
+
+        // 重复投递触发 DuplicateKeyException 且表内已存在 requestId -> 幂等忽略不抛错
+        doThrow(new org.springframework.dao.DuplicateKeyException("uk_request_id"))
+                .when(auditMapper).insert(any());
+        when(auditMapper.countByRequestId("req-audit-dup")).thenReturn(1L);
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> handler.onEvent(event));
+    }
+
+    private TenantSnapshot standardTenant() {
+        return new TenantSnapshot(10L, "team", "TEAM", TenantPlanTier.STANDARD, 1L, 1L, 1, 600, 100_000, 1, 1, 1);
+    }
+
+    private LlmServiceDO service(Long id, String name, Long maxOut) {
+        LlmServiceDO s = LlmServiceDO.builder()
+                .serviceId(id).tenantId(10L).name(name).provider("openai").modelName("gpt-4o-mini")
+                .apiKey("enc").apiUrl("https://api.example.invalid").status(1).maxOutputTokens(maxOut).build();
+        s.setDelFlag(0);
+        return s;
+    }
+
+    private RoutingPlan buildPlan(List<LlmServiceDO> services, int maxFailover) {
+        List<RoutingPlan.PlannedCandidate> list = services.stream().map(s -> {
+            RouteCandidateDescriptor desc = new RouteCandidateDescriptor(
+                    s.getServiceId(), s.getName(), s.getProvider(), s.getModelName(), null,
+                    128_000L, s.getMaxOutputTokens(), null, null,
+                    Map.of(ModelOperation.CHAT_COMPLETIONS, UpstreamProtocol.OPENAI_COMPAT),
+                    Set.of(), true, null, null, null, null, 0);
+            MultiObjectiveRouteScorer.ScoredCandidate scored = new MultiObjectiveRouteScorer.ScoredCandidate(
+                    desc, new ModelCapabilityProfile(2, 80, 80, 80, 80, 0, "CATALOG"),
+                    80D, 1D, false, 0.8D, 0.8D, 0.8D, 1.0D, 0D, 0.85D, false, false);
+            return new RoutingPlan.PlannedCandidate(s, UpstreamProtocol.OPENAI_COMPAT, scored);
+        }).toList();
+        RoutePolicyConfig policy = new RoutePolicyConfig(
+                true, RouteStrategy.BALANCED, null, true, 1800, maxFailover,
+                com.yonagi.verse.modules.llm.domain.routing.UnpricedModelPolicy.MEDIAN_FALLBACK,
+                false, 1L, true);
+        return new RoutingPlan(
+                "auto", RouteStrategy.BALANCED, RouteStrategy.BALANCED.defaultWeights(),
+                new ComplexityAssessment(ComplexityTier.L1_SIMPLE, TaskDomain.GENERAL, 10, 0.9D, false),
+                new RequestFeatureExtractor().extract(
+                        "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                        ModelOperation.CHAT_COMPLETIONS),
+                policy, list, List.of(), 2L, null, false);
+    }
+
+    private CostLimitExceededException budgetException(String scope) {
+        ApiKeyCostStatusRespDTO.Hit hit = new ApiKeyCostStatusRespDTO.Hit(
+                scope, "DAY", "2026-12-28T00:00:00+08:00");
+        return new CostLimitExceededException(new CostBudgetDecision(List.of(hit), false));
+    }
+}

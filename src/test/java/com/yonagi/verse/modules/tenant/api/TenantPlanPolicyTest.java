@@ -23,6 +23,7 @@ class TenantPlanPolicyTest {
         assertEquals(0, fromPremium.maxInviteCodesPerDay());
         assertEquals(0, fromPremium.maxNotificationsPerDay());
         assertFalse(fromPremium.multimodalEnabled());
+        assertFalse(fromPremium.smartRoutingEnabled());
         assertFalse(fromPremium.tenantCostLimitEnabled());
         assertEquals(fromPremium, fromStandard);
     }
@@ -63,6 +64,9 @@ class TenantPlanPolicyTest {
         assertTrue(standard.fallbackEnabled());
         assertFalse(standard.peakPricingEnabled());
         assertTrue(premium.peakPricingEnabled());
+        assertFalse(free.smartRoutingEnabled());
+        assertTrue(standard.smartRoutingEnabled());
+        assertTrue(premium.smartRoutingEnabled());
 
         // 限流硬顶与 Key
         assertEquals(5, free.maxApiKeys());

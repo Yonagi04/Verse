@@ -51,6 +51,17 @@ class TokenUsageEventHandlerTest {
         assertEquals("openai-compatible", fact.getUsageParser());
         assertEquals(new BigDecimal("0.1"), fact.getEstimatedCostFen());
         assertEquals(LocalDateTime.of(2026,9,6,9,2,3),fact.getRequestStartedAt());
+        assertNull(fact.getRequestedModel());
+        assertNull(fact.getRouteStrategy());
+
+        TokenUsageEvent routedEvent = validEvent();
+        routedEvent.setRequestedModel("auto:cost");
+        routedEvent.setRouteStrategy("COST_FIRST");
+        handler.onEvent(routedEvent);
+        ArgumentCaptor<TokenUsageDO> routedCaptor = ArgumentCaptor.forClass(TokenUsageDO.class);
+        verify(mapper, times(2)).insert(routedCaptor.capture());
+        assertEquals("auto:cost", routedCaptor.getAllValues().get(1).getRequestedModel());
+        assertEquals("COST_FIRST", routedCaptor.getAllValues().get(1).getRouteStrategy());
     }
 
     @Test

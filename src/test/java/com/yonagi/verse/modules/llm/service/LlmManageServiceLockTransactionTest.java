@@ -427,6 +427,25 @@ class LlmManageServiceLockTransactionTest {
         assertEquals(TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE.code(), fbEx.getErrorCode());
     }
 
+    @Test
+    void addAndUpdateRejectReservedAutoRoutingAliasesBeforeLocking() {
+        ClientException addAuto = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, validAddRequest("auto")));
+        assertEquals(LlmManageErrorCodeEnum.LLM_NAME_RESERVED.code(), addAuto.getErrorCode());
+
+        ClientException addPrefixed = assertThrows(ClientException.class,
+                () -> service.addLlmService(1L, 2L, validAddRequest("AUTO:cost")));
+        assertEquals(LlmManageErrorCodeEnum.LLM_NAME_RESERVED.code(), addPrefixed.getErrorCode());
+
+        LlmServiceUpdateReqDTO renameToAuto = new LlmServiceUpdateReqDTO();
+        renameToAuto.setName(" auto:quality ");
+        ClientException updateAuto = assertThrows(ClientException.class,
+                () -> service.updateLlmService(1L, 2L, 3L, renameToAuto));
+        assertEquals(LlmManageErrorCodeEnum.LLM_NAME_RESERVED.code(), updateAuto.getErrorCode());
+
+        verifyNoInteractions(redissonClient);
+    }
+
     private LlmServiceAddReqDTO validAddRequest(String name) {
         LlmServiceAddReqDTO request = new LlmServiceAddReqDTO();
         request.setName(name);
