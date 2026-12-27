@@ -44,6 +44,7 @@ class TenantApprovalServiceTest {
     private MySqlTestDatabase database;
     private JdbcTemplate jdbc;
     private TenantJoinRequestMapper requests;
+    private TenantAccessPolicy tenantAccess;
     private UserTenantService memberships;
     private com.yonagi.verse.modules.tenant.api.TenantNotificationPort notifications;
     private TenantInviteService invites;
@@ -87,7 +88,7 @@ class TenantApprovalServiceTest {
         tenant.setType("TEAM");
         tenant.setPlanTier("FREE");
         when(validation.validateTenantTeamActive(eq(20L), any())).thenReturn(tenant);
-        TenantAccessPolicy tenantAccess = mock(TenantAccessPolicy.class);
+        tenantAccess = mock(TenantAccessPolicy.class);
         when(tenantAccess.lockActiveTenantForUpdateEntity(20L)).thenReturn(tenant);
         when(tenantAccess.requireTeamAdminEntity(anyLong(), eq(20L), any())).thenReturn(tenant);
         memberships = mock(UserTenantService.class);
@@ -191,6 +192,8 @@ class TenantApprovalServiceTest {
     void revokedMembershipCannotReview(boolean approve) {
         insertRequest(40L, 20L, 30L, "PENDING");
         when(memberships.isUserJoinedTenant(10L, 20L)).thenReturn(false);
+        when(tenantAccess.requireTeamAdminEntity(eq(10L), eq(20L), any()))
+                .thenThrow(new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED));
         assertClientError(TenantErrorCodeEnum.TENANT_NOT_JOINED, approve, 10L, 40L);
         assertUnreviewed(40L);
         assertNoReviewSideEffects();
