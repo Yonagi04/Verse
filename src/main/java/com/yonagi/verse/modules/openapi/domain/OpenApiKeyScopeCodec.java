@@ -110,27 +110,67 @@ public final class OpenApiKeyScopeCodec {
      * @return 解析结果，失败返回空
      */
     public static Optional<DecodedAuthPermissions> decodeForAuth(String scopesJson, String allowedTenantIdsJson) {
+        return parseStrict(scopesJson, allowedTenantIdsJson).map(parsed -> {
+            if (parsed.legacyFullAccess()) {
+                return new DecodedAuthPermissions(true, null, null);
+            }
+            Set<String> scopeCodes = Set.copyOf(parsed.scopes().stream().map(OpenApiScopeEnum::code).toList());
+            Set<Long> allowedTenants = parsed.allowedTenantIds() == null
+                    ? null
+                    : Set.copyOf(parsed.allowedTenantIds());
+            return new DecodedAuthPermissions(false, scopeCodes, allowedTenants);
+        });
+    }
+
+    /**
+     * 密钥自检视图严格反序列化（Fail-Closed）：单次解析并校验权限 JSON，
+     * 损坏、空数组或非法混合态一律返回 {@link Optional#empty()}，合法时直接返回规范有序视图。
+     *
+     * @param scopesJson           数据库 {@code scopes_json}
+     * @param allowedTenantIdsJson 数据库 {@code allowed_tenant_ids_json}
+     * @return 规范化展示权限摘要，失败返回空
+     */
+    public static Optional<DecodedViewPermissions> decodeStrictForView(String scopesJson,
+                                                                       String allowedTenantIdsJson) {
+        return parseStrict(scopesJson, allowedTenantIdsJson).map(parsed -> {
+            if (parsed.legacyFullAccess()) {
+                return new DecodedViewPermissions(true, null, null);
+            }
+            List<String> scopes = parsed.scopes().stream().map(OpenApiScopeEnum::code).toList();
+            List<String> tenants = parsed.allowedTenantIds() == null
+                    ? null
+                    : parsed.allowedTenantIds().stream().map(String::valueOf).toList();
+            return new DecodedViewPermissions(false, scopes, tenants);
+        });
+    }
+
+    private static Optional<ParsedPermissions> parseStrict(String scopesJson, String allowedTenantIdsJson) {
         if (scopesJson == null) {
             if (allowedTenantIdsJson != null) {
                 return Optional.empty();
             }
-            return Optional.of(new DecodedAuthPermissions(true, null, null));
+            return Optional.of(new ParsedPermissions(true, null, null));
         }
 
         Optional<EnumSet<OpenApiScopeEnum>> parsedScopes = parseScopesJson(scopesJson);
         if (parsedScopes.isEmpty()) {
             return Optional.empty();
         }
-        Set<String> scopeCodes = Set.copyOf(parsedScopes.get().stream().map(OpenApiScopeEnum::code).toList());
 
         if (allowedTenantIdsJson == null) {
-            return Optional.of(new DecodedAuthPermissions(false, scopeCodes, null));
+            return Optional.of(new ParsedPermissions(false, parsedScopes.get(), null));
         }
         Optional<TreeSet<Long>> parsedTenants = parseAllowedTenantIdsJson(allowedTenantIdsJson);
         if (parsedTenants.isEmpty()) {
             return Optional.empty();
         }
-        return Optional.of(new DecodedAuthPermissions(false, scopeCodes, Set.copyOf(parsedTenants.get())));
+        return Optional.of(new ParsedPermissions(false, parsedScopes.get(), parsedTenants.get()));
+    }
+
+    private record ParsedPermissions(
+            boolean legacyFullAccess,
+            EnumSet<OpenApiScopeEnum> scopes,
+            TreeSet<Long> allowedTenantIds) {
     }
 
     /**

@@ -6,6 +6,7 @@ import com.yonagi.verse.common.convention.errorcode.OpenApiGatewayErrorCode;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
+import com.yonagi.verse.common.util.LogSanitizer;
 import com.yonagi.verse.common.web.OpenApiRequestIds;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.FilterChain;
@@ -87,7 +88,8 @@ public class OpenApiAuthenticationFilter extends OncePerRequestFilter {
             if (!StringUtils.hasText(token)) {
                 recordMetric("missing");
                 log.warn("[openapi-auth] 缺少密钥: requestId={}, method={}, path={}",
-                        requestId, request.getMethod(), OpenApiPaths.resolvePath(request));
+                        requestId, LogSanitizer.sanitize(request.getMethod()),
+                        LogSanitizer.sanitize(OpenApiPaths.resolvePath(request)));
                 writeError(response, HttpServletResponse.SC_UNAUTHORIZED,
                         OpenApiGatewayErrorCode.OPENAPI_KEY_MISSING, requestId);
                 return;
@@ -96,7 +98,8 @@ public class OpenApiAuthenticationFilter extends OncePerRequestFilter {
             if (!KEY_FORMAT_PATTERN.matcher(token).matches()) {
                 recordMetric("invalid");
                 log.warn("[openapi-auth] 密钥格式非法或凭证混用: requestId={}, method={}, path={}",
-                        requestId, request.getMethod(), OpenApiPaths.resolvePath(request));
+                        requestId, LogSanitizer.sanitize(request.getMethod()),
+                        LogSanitizer.sanitize(OpenApiPaths.resolvePath(request)));
                 writeError(response, HttpServletResponse.SC_UNAUTHORIZED,
                         OpenApiGatewayErrorCode.OPENAPI_KEY_INVALID, requestId);
                 return;

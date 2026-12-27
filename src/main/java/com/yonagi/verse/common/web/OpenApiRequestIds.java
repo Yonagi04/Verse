@@ -37,11 +37,11 @@ public final class OpenApiRequestIds {
             return generate();
         }
         Object existing = request.getAttribute(REQUEST_ATTR);
-        if (existing instanceof String id && !id.isBlank()) {
-            return id;
+        if (existing instanceof String id && isValid(id)) {
+            return id.replace('\r', '_').replace('\n', '_');
         }
         String header = request.getHeader(HEADER_NAME);
-        String resolved = isValid(header) ? header : generate();
+        String resolved = isValid(header) ? header.replace('\r', '_').replace('\n', '_') : generate();
         request.setAttribute(REQUEST_ATTR, resolved);
         return resolved;
     }

@@ -1,6 +1,5 @@
 package com.yonagi.verse.common.web;
 
-import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
@@ -61,15 +60,6 @@ public final class OpenApiTimestamps {
         try {
             return format(LocalDateTime.parse(trimmed));
         } catch (DateTimeParseException ignored) {
-            // 继续尝试 Instant
-        }
-        try {
-            return Instant.parse(trimmed)
-                    .atZone(SHANGHAI)
-                    .toOffsetDateTime()
-                    .truncatedTo(ChronoUnit.SECONDS)
-                    .format(FORMATTER);
-        } catch (DateTimeParseException ignored) {
             return trimmed;
         }
     }
@@ -104,15 +94,7 @@ public final class OpenApiTimestamps {
                     .toLocalDateTime()
                     .truncatedTo(ChronoUnit.SECONDS);
         } catch (DateTimeParseException ignored) {
-            // 尝试 Instant / LocalDateTime
-        }
-        try {
-            return Instant.parse(trimmed)
-                    .atZone(SHANGHAI)
-                    .toLocalDateTime()
-                    .truncatedTo(ChronoUnit.SECONDS);
-        } catch (DateTimeParseException ignored) {
-            // 尝试 LocalDateTime
+            // 尝试本地上海 LocalDateTime
         }
         try {
             return LocalDateTime.parse(trimmed)

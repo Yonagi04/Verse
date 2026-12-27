@@ -36,6 +36,7 @@ import com.yonagi.verse.modules.tenant.api.TenantPlanPolicy;
 import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import com.yonagi.verse.modules.identity.api.UserErrorCodeEnum;
 import com.yonagi.verse.common.security.JwtUtil;
+import com.yonagi.verse.common.util.LogSanitizer;
 import com.yonagi.verse.common.util.SnowflakeIdUtil;
 import com.yonagi.verse.modules.tenant.api.TenantBudgetInitializer;
 import com.yonagi.verse.modules.tenant.api.TenantNotificationPort;
@@ -545,7 +546,8 @@ public class TenantCrudService {
         tenantDO.setSettingsVersion(0L);
         int tenantInserted = tenantMapper.insert(tenantDO);
         if (tenantInserted < 1) {
-            log.error("Create tenant failed, tenantName: {}, type: {}, userId: {}", name, type, userId);
+            log.error("Create tenant failed, tenantName: {}, type: {}, userId: {}",
+                    LogSanitizer.sanitize(name), type, userId);
             throw new ServerException(TenantErrorCodeEnum.TENANT_CREATE_ERROR);
         }
 

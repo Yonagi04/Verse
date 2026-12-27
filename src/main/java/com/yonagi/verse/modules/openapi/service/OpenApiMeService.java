@@ -16,7 +16,6 @@ import org.springframework.stereotype.Service;
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.util.Optional;
 
 /**
  * OpenAPI 当前主体脱敏资料与密钥实时自检服务。
@@ -56,13 +55,9 @@ public class OpenApiMeService {
         if (key.getExpiresAt() != null && !key.getExpiresAt().isAfter(now)) {
             throw new ClientException(OpenApiGatewayErrorCode.OPENAPI_KEY_EXPIRED);
         }
-        Optional<OpenApiKeyScopeCodec.DecodedAuthPermissions> authCheck =
-                OpenApiKeyScopeCodec.decodeForAuth(key.getScopesJson(), key.getAllowedTenantIdsJson());
-        if (authCheck.isEmpty()) {
-            throw new ClientException(OpenApiGatewayErrorCode.OPENAPI_KEY_INVALID);
-        }
         OpenApiKeyScopeCodec.DecodedViewPermissions viewPermissions =
-                OpenApiKeyScopeCodec.decodeForView(key.getScopesJson(), key.getAllowedTenantIdsJson(), openApiKeyId);
+                OpenApiKeyScopeCodec.decodeStrictForView(key.getScopesJson(), key.getAllowedTenantIdsJson())
+                        .orElseThrow(() -> new ClientException(OpenApiGatewayErrorCode.OPENAPI_KEY_INVALID));
 
         UserMaskedProfilePort.MaskedUserProfileView profile = userMaskedProfilePort.getMaskedProfile(userId);
         OpenApiMeRespDTO.UserView userView = new OpenApiMeRespDTO.UserView(

@@ -8,6 +8,7 @@ import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.enums.PermissionEnum;
 import com.yonagi.verse.common.enums.RoleEnum;
+import com.yonagi.verse.common.util.LogSanitizer;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -93,7 +94,8 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
         // OpenAPI 密钥禁止访问控制台 /api/v1/**，查库前直接快拒 401。
         if (OpenApiPaths.isOpenApiKeyToken(token)) {
-            log.warn("拒绝使用 OpenAPI Key 访问非开放平台接口: method={}, path={}", request.getMethod(), path);
+            log.warn("拒绝使用 OpenAPI Key 访问非开放平台接口: method={}, path={}",
+                    LogSanitizer.sanitize(request.getMethod()), LogSanitizer.sanitize(path));
             writeErrorResponse(response, HttpServletResponse.SC_UNAUTHORIZED, BaseErrorCode.TOKEN_INVALID);
             return;
         }
