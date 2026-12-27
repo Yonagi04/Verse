@@ -181,10 +181,15 @@ class LlmOpenApiControllersMockMvcTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value(LlmManageErrorCodeEnum.LLM_FALLBACK_INVALID.code()));
 
-        // 非数字 fallbackServiceId 拒绝 -> 400
+        // 非数字与负数 fallbackServiceId 拒绝 -> 400
         mvc.perform(patch("/openapi/v1/tenants/2001/llm-services/8001")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"fallbackServiceId\":\"abc\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("A000001"));
+        mvc.perform(patch("/openapi/v1/tenants/2001/llm-services/8001")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fallbackServiceId\":\"-1\"}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("A000001"));
 

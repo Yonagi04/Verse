@@ -561,5 +561,30 @@ class OpenApiKeyServiceTest {
         OpenApiKeyScopeCodec.DecodedViewPermissions viewBadTenants =
                 OpenApiKeyScopeCodec.decodeForView("[\"tenant:read\"]", "[0]", 3L);
         assertEquals(List.of(), viewBadTenants.scopes());
+
+        // decodeStrictForView: legacy full access, unrestricted scopes, ordered tenants, and fail-closed on corrupt inputs
+        Optional<OpenApiKeyScopeCodec.DecodedViewPermissions> strictLegacy =
+                OpenApiKeyScopeCodec.decodeStrictForView(null, null);
+        assertTrue(strictLegacy.isPresent());
+        assertTrue(strictLegacy.get().legacyFullAccess());
+        assertNull(strictLegacy.get().scopes());
+        assertNull(strictLegacy.get().allowedTenantIds());
+
+        Optional<OpenApiKeyScopeCodec.DecodedViewPermissions> strictUnrestricted =
+                OpenApiKeyScopeCodec.decodeStrictForView("[\"tenant:read\"]", null);
+        assertTrue(strictUnrestricted.isPresent());
+        assertFalse(strictUnrestricted.get().legacyFullAccess());
+        assertEquals(List.of("tenant:read"), strictUnrestricted.get().scopes());
+        assertNull(strictUnrestricted.get().allowedTenantIds());
+
+        Optional<OpenApiKeyScopeCodec.DecodedViewPermissions> strictScoped =
+                OpenApiKeyScopeCodec.decodeStrictForView("[\"tenant:read\",\"identity:read\"]", "[3000,2001]");
+        assertTrue(strictScoped.isPresent());
+        assertEquals(List.of("identity:read", "tenant:read"), strictScoped.get().scopes());
+        assertEquals(List.of("2001", "3000"), strictScoped.get().allowedTenantIds());
+
+        assertTrue(OpenApiKeyScopeCodec.decodeStrictForView(null, "[2001]").isEmpty());
+        assertTrue(OpenApiKeyScopeCodec.decodeStrictForView("[]", null).isEmpty());
+        assertTrue(OpenApiKeyScopeCodec.decodeStrictForView("[\"tenant:read\"]", "[0]").isEmpty());
     }
 }

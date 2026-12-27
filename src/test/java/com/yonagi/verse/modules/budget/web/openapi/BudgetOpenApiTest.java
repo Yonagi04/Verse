@@ -521,6 +521,62 @@ class BudgetOpenApiTest {
         assertEquals(CostBudgetErrorCodeEnum.WARNING_INVALID.code(),
                 assertThrows(ClientException.class,
                         () -> realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", null, warnOn)).getErrorCode());
+
+        // Partial PATCH omitting enabled flags (limit.enabled == null & warning.enabled == null) preserves existing flags
+        current.setCostLimitEnabled(true);
+        current.setDailyLimitFen(null);
+        current.setWeeklyLimitFen(new BigDecimal("5000"));
+        current.setMonthlyLimitFen(null);
+        current.setWarningEnabled(true);
+        current.setWarningThresholdPercent(80);
+        current.setWarningChannels("[\"IN_APP\"]");
+        CostLimitPatch weeklyOnlyLimit = new CostLimitPatch();
+        weeklyOnlyLimit.setWeeklyLimitFen(JsonNodeFactory.instance.textNode("8000"));
+        var thresholdOnlyWarn = om.readValue("{\"thresholdPercent\":90}",
+                com.yonagi.verse.modules.llm.api.CostWarningPatch.class);
+        assertNotNull(realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", weeklyOnlyLimit, thresholdOnlyWarn));
+
+        // Monthly-only limit passes limit presence check
+        current.setWeeklyLimitFen(null);
+        current.setMonthlyLimitFen(new BigDecimal("20000"));
+        CostLimitPatch monthlyOnlyLimit = new CostLimitPatch();
+        monthlyOnlyLimit.setMonthlyLimitFen(JsonNodeFactory.instance.textNode("25000"));
+        assertNotNull(realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", monthlyOnlyLimit, null));
+
+        // Existing warningEnabled=true with empty channels when enabling limit -> WARNING_INVALID
+        current.setCostLimitEnabled(false);
+        current.setWarningEnabled(true);
+        current.setWarningChannels("[]");
+        assertEquals(CostBudgetErrorCodeEnum.WARNING_INVALID.code(),
+                assertThrows(ClientException.class,
+                        () -> realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", fullLimit, null)).getErrorCode());
+
+        // NOT_READY boundary for onlyWarningOff: empty costLimit {} + warning.enabled=false allowed;
+        // any field present in costLimit (enabled / daily / weekly / monthly) + warning.enabled=false rejected as NOT_READY
+        current.setCostLimitEnabled(true);
+        current.setDailyLimitFen(new BigDecimal("1000"));
+        current.setWarningEnabled(true);
+        current.setWarningChannels("[\"IN_APP\"]");
+        when(ledger.ready(any(), any())).thenReturn(false);
+        var warnOff = om.readValue("{\"enabled\":false}",
+                com.yonagi.verse.modules.llm.api.CostWarningPatch.class);
+        assertNotNull(realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", new CostLimitPatch(), warnOff));
+
+        CostLimitPatch withEnabled = new CostLimitPatch();
+        withEnabled.setEnabled(JsonNodeFactory.instance.booleanNode(true));
+        CostLimitPatch withDaily = new CostLimitPatch();
+        withDaily.setDailyLimitFen(JsonNodeFactory.instance.textNode("2000"));
+        CostLimitPatch withWeekly = new CostLimitPatch();
+        withWeekly.setWeeklyLimitFen(JsonNodeFactory.instance.textNode("6000"));
+        CostLimitPatch withMonthly = new CostLimitPatch();
+        withMonthly.setMonthlyLimitFen(JsonNodeFactory.instance.textNode("30000"));
+        for (CostLimitPatch mutatingLimit : List.of(withEnabled, withDaily, withWeekly, withMonthly)) {
+            assertEquals(CostBudgetErrorCodeEnum.NOT_READY.code(),
+                    assertThrows(ClientException.class,
+                            () -> realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", mutatingLimit, warnOff))
+                            .getErrorCode());
+        }
+        when(ledger.ready(any(), any())).thenReturn(true);
     }
 
     @Test

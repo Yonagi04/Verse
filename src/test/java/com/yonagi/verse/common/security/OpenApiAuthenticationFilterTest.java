@@ -5,6 +5,7 @@ import com.alibaba.fastjson2.JSONObject;
 import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
 import com.yonagi.verse.common.convention.errorcode.OpenApiGatewayErrorCode;
 import com.yonagi.verse.common.convention.exception.ServerException;
+import com.yonagi.verse.common.util.LogSanitizer;
 import com.yonagi.verse.common.web.OpenApiRequestIds;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.servlet.FilterChain;
@@ -267,6 +268,24 @@ class OpenApiAuthenticationFilterTest {
 
         assertNull(OpenApiScopeEnum.fromCode(null));
         assertNull(OpenApiScopeEnum.fromCode("unknown:scope"));
+
+        // LogSanitizer strips CR/LF and handles null safely
+        assertEquals("null", LogSanitizer.sanitize(null));
+        assertEquals("/openapi/v1/tenants", LogSanitizer.sanitize("/openapi/v1/tenants"));
+        assertEquals("line1_line2__line3", LogSanitizer.sanitize("line1\nline2\r\nline3"));
+
+        // OpenApiRequestIds rejects invalid pre-set request attribute and falls back to valid header or generated ID
+        MockHttpServletRequest poisonedAttrReq = new MockHttpServletRequest("GET", "/openapi/v1/tenants");
+        poisonedAttrReq.setAttribute(OpenApiRequestIds.REQUEST_ATTR, "bad\nid");
+        poisonedAttrReq.addHeader(OpenApiRequestIds.HEADER_NAME, "safe_req_01");
+        assertEquals("safe_req_01", OpenApiRequestIds.resolveOrCreate(poisonedAttrReq));
+
+        MockHttpServletRequest poisonedBothReq = new MockHttpServletRequest("GET", "/openapi/v1/tenants");
+        poisonedBothReq.setAttribute(OpenApiRequestIds.REQUEST_ATTR, "bad\r\nid");
+        poisonedBothReq.addHeader(OpenApiRequestIds.HEADER_NAME, "also\ninvalid");
+        String generated = OpenApiRequestIds.resolveOrCreate(poisonedBothReq);
+        assertTrue(OpenApiRequestIds.isValid(generated));
+        assertTrue(generated.startsWith("req_"));
     }
 
     @Test
