@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.apikey.api.CostBudgetErrorCodeEnum;
 import com.yonagi.verse.modules.apikey.api.CostLimitPatch;
+import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Getter;
 
 import java.math.BigDecimal;
@@ -68,6 +69,7 @@ public class OpenApiCostLimitPatchDTO {
     }
 
     /** 明确拒绝在嵌套对象内重复传递 expectedVersion，避免与顶层版本字段产生歧义。 */
+    @Schema(hidden = true)
     @JsonSetter("expectedVersion")
     public void rejectNestedExpectedVersion(JsonNode ignored) {
         throw invalid();

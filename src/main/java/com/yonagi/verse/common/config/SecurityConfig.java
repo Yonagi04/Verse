@@ -67,6 +67,8 @@ public class SecurityConfig {
                                 CostReconciliationSessionRoutes.BATCHES_PREFIX + "**").authenticated()
                         // 开放平台及控制台密钥管理接口均禁止通过可配置白名单绕过认证。
                         .requestMatchers("/openapi", "/openapi/**", "/api/v1/openapi-keys", "/api/v1/openapi-keys/**").authenticated()
+                        // 开放平台 OpenAPI 3.0 静态元数据契约仅开放只读 GET，不含任何业务或租户数据。
+                        .requestMatchers(HttpMethod.GET, OpenApiPaths.SPEC_PATH).permitAll()
                         // 广场读取及短效下载能力均不能绕过账号登录，优先于可配置白名单。
                         .requestMatchers("/api/v1/skills", "/api/v1/skills/**").authenticated()
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/external/flows/*/attach-current-user").authenticated()

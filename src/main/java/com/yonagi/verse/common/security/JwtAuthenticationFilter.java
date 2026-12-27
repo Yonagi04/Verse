@@ -16,6 +16,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -56,6 +57,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         String path = request.getServletPath();
         // 支付商异步回调走渠道密码学验签，绝不因代理或上游附带无关 Authorization 头被 JWT 误拦。
         if (path.startsWith("/api/v1/billing/webhooks/")) {
+            return true;
+        }
+        // 开放平台只读 OpenAPI 契约元数据端点不依赖登录态，跳过 JWT 过滤避免游离认证头误拒。
+        if (HttpMethod.GET.matches(request.getMethod()) && OpenApiPaths.isSpecPath(path)) {
             return true;
         }
         // /openapi 与 /openapi/** 走独立 OpenApiAuthenticationFilter，绝不落入 JWT 过滤链。

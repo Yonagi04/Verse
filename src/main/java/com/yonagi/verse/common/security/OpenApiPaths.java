@@ -17,6 +17,9 @@ public final class OpenApiPaths {
     /** 控制台 OpenAPI 密钥管理路由前缀（账号级，JWT 鉴权）。 */
     public static final String CONSOLE_KEY_PREFIX = "/api/v1/openapi-keys";
 
+    /** 开放平台 OpenAPI 3.0 契约 JSON 公开只读路由（仅 GET 放行，零业务数据）。 */
+    public static final String SPEC_PATH = "/api/v1/openapi-docs/spec";
+
     /** OpenAPI Key 明文前缀，用于查库前零成本识别凭证类别。 */
     public static final String KEY_TOKEN_PREFIX = "vok_";
 
@@ -55,6 +58,16 @@ public final class OpenApiPaths {
      */
     public static boolean isConsoleKeyPath(String path) {
         return CONSOLE_KEY_PREFIX.equals(path) || (path != null && path.startsWith(CONSOLE_KEY_PREFIX + "/"));
+    }
+
+    /**
+     * 判断路径是否属于开放平台 OpenAPI 3.0 契约公开端点。
+     *
+     * @param path 请求路径
+     * @return 命中契约路径返回 {@code true}
+     */
+    public static boolean isSpecPath(String path) {
+        return SPEC_PATH.equals(path);
     }
 
     /**

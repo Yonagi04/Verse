@@ -300,6 +300,20 @@ verse:
       write-rpm: ${VERSE_OPENAPI_WRITE_RPM:60}
       window-seconds: ${VERSE_OPENAPI_RATE_WINDOW_SECONDS:60}
 
+springdoc:
+  api-docs:
+    # 默认跟随开放平台总开关，也支持通过 VERSE_OPENAPI_DOCS_ENABLED 独立关闭文档契约导出。
+    enabled: ${VERSE_OPENAPI_DOCS_ENABLED:${VERSE_OPENAPI_ENABLED:true}}
+    path: /api/v1/openapi-docs/spec
+    resolve-schema-properties: true
+  swagger-ui:
+    enabled: false
+  paths-to-match:
+    - /openapi/v1/**
+  default-produces-media-type: application/json
+  default-consumes-media-type: application/json
+  writer-with-order-by-keys: false
+
 rocketmq:
   name-server: ${MQ_NAME_SRV:127.0.0.1:9876}
   producer:
