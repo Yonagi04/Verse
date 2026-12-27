@@ -112,6 +112,7 @@ class TenantAutoRenewLifecycleHooksTest {
                 inviteService, approvalService, stateService, redis, recorder, null));
 
         TenantDO team = teamTenant(200L, "STANDARD");
+        when(access.activeTenant(200L)).thenReturn(team);
         when(helper.validateTenantTeamActive(eq(200L), any())).thenReturn(team);
         when(tenantMapper.selectActiveTenantForUpdate(200L)).thenReturn(team);
         when(userTenantService.isUserJoinedTenant(anyLong(), eq(200L))).thenReturn(true);

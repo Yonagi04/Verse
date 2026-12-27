@@ -70,6 +70,7 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
 
         UserContext ctx = new UserContext()
                 .setUserId(apiKey.userId())
+                .setAuthType(AuthTypeEnum.API_KEY)
                 .setCurrentTenantId(apiKey.tenantId())
                 .setApiKeyId(apiKey.apiKeyId())
                 .setApiKeyRateLimitRpm(apiKey.rateLimitRpm())

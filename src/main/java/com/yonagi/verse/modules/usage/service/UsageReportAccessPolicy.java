@@ -10,6 +10,7 @@ import com.yonagi.verse.common.cache.QueryAccessPolicy;
 import com.yonagi.verse.modules.usage.infra.config.UsageReportingProperties;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.enums.*;
+import com.yonagi.verse.common.security.AuthTypeEnum;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import com.yonagi.verse.modules.tenant.api.TenantMembershipPort;
@@ -20,6 +21,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import java.time.*;
 import java.time.temporal.*;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /** 报表授权与过滤条件的权威实现，不依赖结果缓存或报表 Service。 */
@@ -126,14 +129,22 @@ public class UsageReportAccessPolicy implements QueryAccessPolicy {
     }
 
     private RoleEnum requireRole(UserContext context, Long tenantId) {
-        if (context == null || context.getUserId() == null || tenantId == null
-                || !userTenantService.isUserJoinedTenant(context.getUserId(), tenantId))
+        if (context == null || context.getUserId() == null || tenantId == null) {
             throw new ClientException(UsageReportingErrorCodeEnum.PERMISSION_DENIED);
+        }
+        if (!userTenantService.isUserJoinedTenant(context.getUserId(), tenantId)) {
+            if (context.getAuthType() == AuthTypeEnum.OPENAPI_KEY) {
+                throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
+            }
+            throw new ClientException(UsageReportingErrorCodeEnum.PERMISSION_DENIED);
+        }
         String current = userTenantService.getRoleByUserIdAndTenantId(context.getUserId(), tenantId);
-        if (context.getRole() != null && !context.getRole().equals(current))
+        if (context.getRole() != null && !context.getRole().equals(current)) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH);
-        try { return RoleEnum.valueOf(current); }
-        catch (IllegalArgumentException | NullPointerException error) {
+        }
+        try {
+            return RoleEnum.valueOf(current);
+        } catch (IllegalArgumentException | NullPointerException error) {
             throw new ClientException(UsageReportingErrorCodeEnum.PERMISSION_DENIED);
         }
     }
@@ -151,6 +162,30 @@ public class UsageReportAccessPolicy implements QueryAccessPolicy {
                         args.length > 6 ? (Long) args[6] : null, args.length > 7 ? (Long) args[7] : null)
                 : resolveFilter((UserContext) args[0], (Long) args[1], UsageGranularity.DAY, null, null, null, null, null);
         if (args.length == 11) checkBreakdown(filter, (UsageBreakdownDimension) args[8], (Integer) args[10]);
+    }
+
+    /**
+     * 无状态 OpenAPI 请求中 {@code UserContext.role == null}，在缓存键中补充目标租户实时角色，
+     * 避免同一用户在 ADMIN 与 MEMBER 之间切换时命中同一缓存身份段。
+     * 仅将非成员映射为 {@code "NONE"} 保持 {@link #check(Object[])} 错误顺序，绝不吞掉基础设施异常。
+     */
+    @Override
+    public void contributeParameters(List<Object> parameters, Object[] args) {
+        if (args == null || args.length < 2
+                || !(args[0] instanceof UserContext context)
+                || context.getRole() != null
+                || context.getUserId() == null
+                || !(args[1] instanceof Long tenantId)) {
+            return;
+        }
+        String resolvedRole = "NONE";
+        if (userTenantService.isUserJoinedTenant(context.getUserId(), tenantId)) {
+            String current = userTenantService.getRoleByUserIdAndTenantId(context.getUserId(), tenantId);
+            if (current != null && !current.isBlank()) {
+                resolvedRole = current;
+            }
+        }
+        parameters.add(Map.of("resolvedRole", resolvedRole));
     }
 
     private Range resolveRange(UsageGranularity granularity, LocalDateTime from, LocalDateTime to,

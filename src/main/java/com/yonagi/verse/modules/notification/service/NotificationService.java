@@ -126,6 +126,95 @@ public class NotificationService {
         return notificationInfoRespDTO;
     }
 
+    /**
+     * 严格只读查询本人收到的单条通知详情（绝不执行已读状态写库，供 OpenAPI {@code GET} 使用）。
+     *
+     * @param userId         当前用户 ID
+     * @param notificationId 通知业务 ID
+     * @return 只读通知详情（含当前已读状态与已读时间）
+     */
+    public ReadOnlyNotificationDetail getNotificationReadOnly(Long userId, Long notificationId) {
+        if (notificationId == null) {
+            throw new ClientException(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND);
+        }
+        LambdaQueryWrapper<NotificationRecipientDO> queryWrapper = Wrappers.lambdaQuery(NotificationRecipientDO.class)
+                .eq(NotificationRecipientDO::getUserId, userId)
+                .eq(NotificationRecipientDO::getNotificationId, notificationId);
+        NotificationRecipientDO recipient = notificationRecipientMapper.selectOne(queryWrapper);
+        if (recipient == null) {
+            throw new ClientException(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND);
+        }
+
+        NotificationDO notificationDO = queryCache.read(
+                "notification-content",
+                RedisKeyConstant.NOTIFICATION_INFO_KEY,
+                notificationId,
+                NotificationDO.class,
+                List.of("t_notification"),
+                java.util.concurrent.TimeUnit.SECONDS.toMillis(QueryCacheTtl.HOURS_24),
+                () -> notificationMapper.selectOne(
+                        Wrappers.lambdaQuery(NotificationDO.class).eq(NotificationDO::getNotificationId, notificationId)));
+        if (notificationDO == null) {
+            throw new ClientException(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND);
+        }
+        return new ReadOnlyNotificationDetail(
+                notificationDO.getNotificationId(),
+                notificationDO.getType(),
+                notificationDO.getSeverity(),
+                notificationDO.getTitle(),
+                notificationDO.getContent(),
+                notificationDO.getSenderId(),
+                Integer.valueOf(1).equals(recipient.getIsRead()),
+                recipient.getReadTime(),
+                recipient.getCreateTime());
+    }
+
+    /**
+     * 显式将本人收到的指定通知标记为已读（幂等：已读时重复调用直接返回成功，跨用户或不存在返回 404）。
+     *
+     * @param userId         当前用户 ID
+     * @param notificationId 通知业务 ID
+     */
+    public void markNotificationRead(Long userId, Long notificationId) {
+        if (notificationId == null) {
+            throw new ClientException(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND);
+        }
+        NotificationRecipientDO recipient = notificationRecipientMapper.selectOne(
+                Wrappers.lambdaQuery(NotificationRecipientDO.class)
+                        .eq(NotificationRecipientDO::getUserId, userId)
+                        .eq(NotificationRecipientDO::getNotificationId, notificationId));
+        if (recipient == null) {
+            throw new ClientException(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND);
+        }
+        if (Integer.valueOf(1).equals(recipient.getIsRead())) {
+            return;
+        }
+        int updated = notificationRecipientMapper.update(
+                Wrappers.lambdaUpdate(NotificationRecipientDO.class)
+                        .eq(NotificationRecipientDO::getNotificationId, notificationId)
+                        .eq(NotificationRecipientDO::getUserId, userId)
+                        .eq(NotificationRecipientDO::getIsRead, 0)
+                        .set(NotificationRecipientDO::getIsRead, 1)
+                        .set(NotificationRecipientDO::getReadTime, new Date()));
+        if (updated < 0) {
+            log.error("[notification] 标记单条通知已读失败: userId={}, notificationId={}", userId, notificationId);
+            throw new ClientException(NotificationErrorCodeEnum.NOTIFICATION_READ_FAILED);
+        }
+    }
+
+    /** 严格只读的单条通知详情快照。 */
+    public record ReadOnlyNotificationDetail(
+            /** 通知业务 ID。 */ Long notificationId,
+            /** 通知类型（SYSTEM / ANNOUNCEMENT）。 */ String type,
+            /** 通知严重级别（INFO / WARNING / CRITICAL）。 */ String severity,
+            /** 通知标题。 */ String title,
+            /** 通知正文。 */ String content,
+            /** 发送者用户 ID（系统通知为空）。 */ Long senderId,
+            /** 当前是否已读。 */ boolean read,
+            /** 已读时间（未读为空）。 */ Date readTime,
+            /** 通知送达创建时间。 */ Date createTime) {
+    }
+
     @QueryCached(name = "NotificationServiceImpl.getUnreadNotificationCount",
             keyPrefix = NOTIFICATION_UNREAD_COUNT_KEY, seconds = MINUTES_10, access = NoQueryAccess.class,
             tables = {"t_notification", "t_notification_recipient"}, behavior = HourlyCacheBehavior.class)

@@ -145,6 +145,18 @@ public class UserTenantService {
         return userTenantMapper.selectPage(page, queryWrapper).getRecords();
     }
 
+    /** OpenAPI 无状态租户列表查询：按加入时间与租户 ID 稳定倒序，不依赖前端切换时间戳。 */
+    public List<UserTenantDO> listActiveMembershipsForOpenApi(Long userId, long limit) {
+        LambdaQueryWrapper<UserTenantDO> queryWrapper = Wrappers.lambdaQuery(UserTenantDO.class)
+                .eq(UserTenantDO::getUserId, userId)
+                .isNull(UserTenantDO::getLeftAt)
+                .exists("SELECT 1 FROM t_tenant WHERE t_tenant.tenant_id = t_user_tenant.tenant_id AND status = 1 AND del_flag = 0")
+                .orderByDesc(UserTenantDO::getJoinedAt)
+                .orderByDesc(UserTenantDO::getTenantId);
+        Page<UserTenantDO> page = new Page<>(1, limit);
+        return userTenantMapper.selectPage(page, queryWrapper).getRecords();
+    }
+
     public Boolean isUserJoinedTenant(Long userId, Long tenantId) {
         LambdaQueryWrapper<UserTenantDO> queryWrapper = Wrappers.lambdaQuery(UserTenantDO.class)
                 .eq(UserTenantDO::getUserId, userId)

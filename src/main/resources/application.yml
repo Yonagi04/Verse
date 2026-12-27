@@ -288,6 +288,31 @@ verse:
     secret-key: ${S3_SECRET_KEY:}
     bucket: ${S3_BUCKET:verse}
     base-url: ${S3_BASE_URL:https://s3.amazonaws.com}
+  openapi:
+    # 开放平台紧急熔断总开关；关闭后全部 /openapi/** 请求返回 503。
+    enabled: ${VERSE_OPENAPI_ENABLED:true}
+    key:
+      # 单用户活跃且未过期的 OpenAPI 密钥硬上限。
+      max-active-per-user: ${VERSE_OPENAPI_MAX_ACTIVE_KEYS:20}
+    rate-limit:
+      # 单 OpenAPI Key 每窗口最大读/写请求次数（需 >= 1）。
+      read-rpm: ${VERSE_OPENAPI_READ_RPM:120}
+      write-rpm: ${VERSE_OPENAPI_WRITE_RPM:60}
+      window-seconds: ${VERSE_OPENAPI_RATE_WINDOW_SECONDS:60}
+
+springdoc:
+  api-docs:
+    # 默认跟随开放平台总开关，也支持通过 VERSE_OPENAPI_DOCS_ENABLED 独立关闭文档契约导出。
+    enabled: ${VERSE_OPENAPI_DOCS_ENABLED:${VERSE_OPENAPI_ENABLED:true}}
+    path: /api/v1/openapi-docs/spec
+    resolve-schema-properties: true
+  swagger-ui:
+    enabled: false
+  paths-to-match:
+    - /openapi/v1/**
+  default-produces-media-type: application/json
+  default-consumes-media-type: application/json
+  writer-with-order-by-keys: false
 
 rocketmq:
   name-server: ${MQ_NAME_SRV:127.0.0.1:9876}

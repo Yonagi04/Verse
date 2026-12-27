@@ -57,9 +57,17 @@ public class TenantAccessPolicy implements TenantAccessPort {
 
     @Override
     public void requireAdmin(Long userId, Long tenantId) {
-        requireMemberEntity(userId, tenantId);
-        if (!com.yonagi.verse.common.enums.RoleEnum.valueOf(membership(userId, tenantId).getRole()).isAdmin())
+        requireAdminEntity(userId, tenantId);
+    }
+
+    /** 校验租户启用且用户为有效管理员（遵循 存在->成员->管理员 顺序防枚举）。 */
+    public TenantDO requireAdminEntity(Long userId, Long tenantId) {
+        TenantDO tenant = activeTenant(tenantId);
+        UserTenantDO relation = membership(userId, tenantId);
+        if (!com.yonagi.verse.common.enums.RoleEnum.valueOf(relation.getRole()).isAdmin()) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+        }
+        return tenant;
     }
 
     public TenantDO requireMemberEntity(Long userId, Long tenantId) {
@@ -78,9 +86,29 @@ public class TenantAccessPolicy implements TenantAccessPort {
     }
 
     public TenantDO requireTeamMemberEntity(Long userId, Long tenantId) {
-        TenantDO tenant = requireTeamEntity(tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
-        membership(userId, tenantId);
+        // 先验租户存在与成员关系，再验 TEAM 类型，杜绝通过 403/404 枚举他人个人租户。
+        TenantDO tenant = requireMemberEntity(userId, tenantId);
+        if (!"TEAM".equals(tenant.getType())) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+        }
         return tenant;
+    }
+
+    /** 校验团队租户启用且用户为有效管理员，严格遵循 存在->成员->团队->管理员 顺序防枚举。 */
+    public TenantDO requireTeamAdminEntity(Long userId, Long tenantId, TenantErrorCodeEnum notTeamError) {
+        TenantDO tenant = activeTenant(tenantId);
+        UserTenantDO relation = membership(userId, tenantId);
+        if (!"TEAM".equals(tenant.getType())) {
+            throw new ClientException(notTeamError == null ? TenantErrorCodeEnum.TENANT_PERMISSION_DENIED : notTeamError);
+        }
+        if (!com.yonagi.verse.common.enums.RoleEnum.valueOf(relation.getRole()).isAdmin()) {
+            throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+        }
+        return tenant;
+    }
+
+    public TenantDO requireTeamAdminEntity(Long userId, Long tenantId) {
+        return requireTeamAdminEntity(userId, tenantId, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
     }
 
     public TenantDO requireTeamEntity(Long tenantId, TenantErrorCodeEnum errorCode) {
@@ -122,6 +150,11 @@ public class TenantAccessPolicy implements TenantAccessPort {
     @Override
     public TenantSnapshot requireTeamMember(Long userId, Long tenantId) {
         return toSnapshot(requireTeamMemberEntity(userId, tenantId));
+    }
+
+    @Override
+    public TenantSnapshot requireTeamAdmin(Long userId, Long tenantId, TenantErrorCodeEnum notTeamError) {
+        return toSnapshot(requireTeamAdminEntity(userId, tenantId, notTeamError));
     }
 
     @Override

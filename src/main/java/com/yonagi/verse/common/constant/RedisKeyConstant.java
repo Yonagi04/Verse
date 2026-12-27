@@ -332,4 +332,13 @@ public class RedisKeyConstant {
 
     /** 租户付费套餐到期自动降级定时任务看门狗锁。 */
     public static final String TENANT_PLAN_EXPIRATION_LOCK_KEY = "verse:tenant:lock:plan-expiration";
+
+    /** OpenAPI Key 哈希到业务 ID 的定位缓存，有效性与账号状态每次实时复核。 */
+    public static final String OPENAPI_KEY_AUTH_ID_KEY = "verse:openapi:key:auth:id:";
+
+    /** OpenAPI Key 分桶（read/write）分钟级限流键前缀。 */
+    public static final String OPENAPI_RATE_LIMIT_KEY = "verse:openapi:ratelimit:";
+
+    /** OpenAPI 无状态租户列表缓存键（仅依赖 t_tenant 与 t_user_tenant，不读/写 t_user）。 */
+    public static final String OPENAPI_TENANT_LIST_KEY = "verse:openapi:tenant:list:";
 }

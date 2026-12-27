@@ -70,6 +70,30 @@ class QueryCatalogueCoverageTest {
         add("/api/v1/usage/{tenantId}/timeseries", "UsageReportServiceImpl.query");
         add("/api/v1/usage/{tenantId}/breakdown", "UsageReportServiceImpl.breakdown");
         add("/api/v1/usage/{tenantId}/filters", "UsageReportServiceImpl.filterOptions");
+        // OpenAPI 开放平台首批次租户域读接口（复用对应 @QueryCached 策略）
+        add("/openapi/v1/tenants", "TenantCrudService.listTenantsForOpenApi");
+        add("/openapi/v1/tenants/{tenantId}", "TenantCrudServiceImpl.getTenantInfo");
+        add("/openapi/v1/tenants/{tenantId}/overview", "TenantOverviewServiceImpl.detail");
+        add("/openapi/v1/tenants/{tenantId}/members", "TenantMembershipServiceImpl.listTenantMembers");
+        add("/openapi/v1/tenants/{tenantId}/join-requests", "TenantApprovalServiceImpl.listJoinRequests");
+        add("/openapi/v1/tenants/{tenantId}/settings", "TenantSettingsServiceImpl.getSettings");
+        add("/openapi/v1/tenants/{tenantId}/activities", "TenantActivityQueryServiceImpl.listActivities");
+        // OpenAPI 开放平台第二批次网关核心三域读接口（复用对应 @QueryCached 策略）
+        add("/openapi/v1/tenants/{tenantId}/api-keys", "ApiKeyServiceImpl.listApiKeys");
+        add("/openapi/v1/tenants/{tenantId}/usage/dashboard", "UsageReportServiceImpl.dashboard");
+        add("/openapi/v1/tenants/{tenantId}/usage/overview", "UsageReportServiceImpl.query");
+        add("/openapi/v1/tenants/{tenantId}/usage/timeseries", "UsageReportServiceImpl.query");
+        add("/openapi/v1/tenants/{tenantId}/usage/breakdown", "UsageReportServiceImpl.breakdown");
+        add("/openapi/v1/tenants/{tenantId}/usage/filters", "UsageReportServiceImpl.filterOptions");
+        add("/openapi/v1/llm/tags", "LlmManageServiceImpl.listTags");
+        add("/openapi/v1/tenants/{tenantId}/llm-services", "LlmManageServiceImpl.listLlmService");
+        add("/openapi/v1/tenants/{tenantId}/llm-services/{serviceId}", "LlmManageServiceImpl.getLlmInfo");
+        add("/openapi/v1/tenants/{tenantId}/llm-audits", "LlmAuditServiceImpl.listAudit");
+        add("/openapi/v1/tenants/{tenantId}/llm-audits/{auditId}", "LlmAuditServiceImpl.getAuditDetail");
+        // OpenAPI 开放平台第三阶段站内通知读接口（复用对应 @QueryCached 策略）
+        add("/openapi/v1/notifications", "NotificationServiceImpl.getNotificationList");
+        add("/openapi/v1/notifications/unread-count", "NotificationServiceImpl.getUnreadNotificationCount");
+        add("/openapi/v1/tenants/{tenantId}/notifications/recent", "NotificationServiceImpl.getRecentNotifications");
     }
     private static void add(String path, String policy) { CORE.put(path, policy); }
 
@@ -142,7 +166,28 @@ class QueryCatalogueCoverageTest {
                     "/api/v1/cost-reconciliation-batches/{batchCode}/cases",
                     "/api/v1/cost-reconciliation-batches/{batchCode}/cases/{caseId}",
                     "/api/v1/llm-services/cost-notification-readiness",
-                    "/api/v1/usage/{tenantId}/export");
+                    "/api/v1/usage/{tenantId}/export",
+                    // 个人中心 OpenAPI 密钥列表低频有界且需实时展示自然过期、最近使用时间与来源 IP，显式不缓存；Scope 目录为纯内存常量。
+                    "/api/v1/openapi-keys",
+                    "/api/v1/openapi-keys/scopes",
+                    // OpenAPI 邀请码列表存在自然过期实时筛选、套餐接口需跨模块实时聚合配额水位，单 Key 成本水位强实时，显式不缓存。
+                    "/openapi/v1/tenants/{tenantId}/invites",
+                    "/openapi/v1/tenants/{tenantId}/plan",
+                    "/openapi/v1/tenants/{tenantId}/api-keys/{apiKeyId}/cost-status",
+                    // OpenAPI 第三阶段：密钥自检、个人活动日历、实时成本水位/渠道就绪度、个人预警、单条通知归属校验及财务账单/订阅强实时，显式不缓存。
+                    "/openapi/v1/users/me",
+                    "/openapi/v1/users/me/activity-calendar",
+                    "/openapi/v1/users/me/cost-alert",
+                    "/openapi/v1/notifications/{notificationId}",
+                    "/openapi/v1/tenants/{tenantId}/cost-status",
+                    "/openapi/v1/tenants/{tenantId}/cost-notification-readiness",
+                    "/openapi/v1/tenants/{tenantId}/llm-services/{serviceId}/cost-status",
+                    "/openapi/v1/tenants/{tenantId}/llm-services/cost-status",
+                    "/openapi/v1/tenants/{tenantId}/llm-services/cost-notification-readiness",
+                    "/openapi/v1/billing/providers",
+                    "/openapi/v1/tenants/{tenantId}/billing/orders",
+                    "/openapi/v1/tenants/{tenantId}/billing/orders/{orderNo}",
+                    "/openapi/v1/tenants/{tenantId}/billing/subscription");
 
     @Test void everyCoreGetHasPolicyAndEveryGetIsClassified() throws Exception {
         var scanner = new ClassPathScanningCandidateComponentProvider(false);
@@ -164,7 +209,7 @@ class QueryCatalogueCoverageTest {
         }
         Set<String> classified = new TreeSet<>(CORE.keySet()); classified.addAll(EXCEPTIONS);
         assertEquals(classified, routes, "新增 GET 必须明确缓存策略或业务例外");
-        assertEquals(37, CORE.size());
+        assertEquals(58, CORE.size());
         QueryCatalogue catalogue = QueryCacheTestSupport.catalogue();
         for (String entry : CORE.values()) {
             assertTrue(catalogue.policies().values().stream().anyMatch(policy -> policy.name().equals(entry)), entry);

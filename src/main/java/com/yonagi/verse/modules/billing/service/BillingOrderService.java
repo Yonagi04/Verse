@@ -4,6 +4,7 @@ import com.yonagi.verse.common.constant.RedisKeyConstant;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.common.security.UserContext;
+import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.modules.billing.domain.BillingCurrency;
 import com.yonagi.verse.modules.billing.domain.BillingCycle;
 import com.yonagi.verse.modules.billing.domain.BillingErrorCodeEnum;
@@ -356,6 +357,66 @@ public class BillingOrderService {
         }
         BillingRefundDO latestRefund = refundMapper.selectLatestByOrderNo(order.getOrderNo());
         return BillingOrderViewMapper.toDetail(order, latestRefund, true, LocalDateTime.now(clock));
+    }
+
+    /**
+     * 供 OpenAPI 使用的无状态团队历史支付订单分页查询（严格分页校验、不依赖 currentTenantId、不返回 checkoutPayload）。
+     */
+    public BillingOrderPageRespDTO listOrdersForOpenApi(Long userId, Long tenantId, Integer page, Integer size) {
+        int effectivePage = page == null ? 1 : page;
+        int effectiveSize = size == null ? DEFAULT_PAGE_SIZE : size;
+        PaginationPolicy.validate(effectivePage, effectiveSize, MAX_PAGE_SIZE, BillingErrorCodeEnum.BILLING_INVALID_REQUEST);
+        requireTeamAdminTenantForOpenApi(userId, tenantId);
+
+        long total = orderMapper.countByTenant(tenantId);
+        List<BillingOrderDetailRespDTO> items;
+        if (total == 0L) {
+            items = List.of();
+        } else {
+            long offsetLong = (long) (effectivePage - 1) * effectiveSize;
+            if (offsetLong >= total) {
+                items = List.of();
+            } else {
+                int offset = Math.toIntExact(offsetLong);
+                LocalDateTime now = LocalDateTime.now(clock);
+                List<BillingOrderDO> rows = orderMapper.selectPageByTenant(tenantId, offset, effectiveSize);
+                Map<String, BillingRefundDO> refundMap = loadLatestRefundMap(rows);
+                items = rows.stream()
+                        .map(row -> BillingOrderViewMapper.toDetail(
+                                row, refundMap.get(row.getOrderNo()), false, now))
+                        .toList();
+            }
+        }
+        BillingOrderPageRespDTO resp = new BillingOrderPageRespDTO();
+        resp.setPage(effectivePage);
+        resp.setSize(effectiveSize);
+        resp.setTotal(total);
+        resp.setItems(items);
+        return resp;
+    }
+
+    /**
+     * 供 OpenAPI 使用的无状态单笔支付订单只读详情（强制 {@code includeCheckoutPayload = false}，不暴露收银载荷）。
+     */
+    public BillingOrderDetailRespDTO getOrderDetailForOpenApi(Long userId, Long tenantId, String orderNo) {
+        requireTeamAdminTenantForOpenApi(userId, tenantId);
+        if (orderNo == null || orderNo.isBlank()) {
+            throw new ClientException(BillingErrorCodeEnum.BILLING_ORDER_NOT_FOUND);
+        }
+        BillingOrderDO order = orderMapper.selectByOrderNoAndTenant(orderNo.trim(), tenantId);
+        if (order == null) {
+            throw new ClientException(BillingErrorCodeEnum.BILLING_ORDER_NOT_FOUND);
+        }
+        BillingRefundDO latestRefund = refundMapper.selectLatestByOrderNo(order.getOrderNo());
+        return BillingOrderViewMapper.toDetail(order, latestRefund, false, LocalDateTime.now(clock));
+    }
+
+    private void requireTeamAdminTenantForOpenApi(Long userId, Long tenantId) {
+        TenantAccessPort.TenantSnapshot tenant = tenantAccess.requireMember(userId, tenantId);
+        tenantAccess.requireAdmin(userId, tenantId);
+        if (TENANT_TYPE_PERSONAL.equals(tenant.type())) {
+            throw new ClientException(BillingErrorCodeEnum.BILLING_ORDER_NOT_FOUND);
+        }
     }
 
     private Map<String, BillingRefundDO> loadLatestRefundMap(List<BillingOrderDO> rows) {

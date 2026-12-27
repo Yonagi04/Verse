@@ -76,7 +76,7 @@ class LlmCostBudgetAccessTest {
     void missingOrInvalidMembershipCannotReadBudgets(String role) {
         when(budgets.role(2L, 1L)).thenReturn(role);
         var failure = assertThrows(ClientException.class, () -> service.status(1L, 2L, 10L));
-        assertEquals(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED.code(), failure.getErrorCode());
+        assertEquals(TenantErrorCodeEnum.TENANT_NOT_JOINED.code(), failure.getErrorCode());
         verifyNoInteractions(services, ledger);
     }
 

@@ -64,7 +64,7 @@ public class TenantSettingsService {
         if (locked == null) throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_EXIST);
         if (userTenantMapper.lockActiveJoiningUser(userId) == null) throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
         UserTenantDO membership = userTenantMapper.selectActiveMembershipForUpdate(userId, tenantId);
-        if (membership == null) throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);
+        if (membership == null) throw new ClientException(TenantErrorCodeEnum.TENANT_NOT_JOINED);
         RoleEnum role = RoleEnum.valueOf(membership.getRole());
         if (!role.isAdmin()) {
             throw new ClientException(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED);

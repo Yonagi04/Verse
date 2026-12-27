@@ -2,7 +2,7 @@
 
 ## 模块化单体（Modular Monolith）目录规范
 
-后端根包 `com.yonagi.verse` 统一划分为两层：**纯技术底座 `common/*`** 与 **10 个业务模块 `modules/{domain}/*`**。禁止重新引入顶层 `controller/`、`service/`、`service/impl/`、`dao/`、`dto/`、`adapter/`、`job/`、`async/`、`resilience/` 混排结构。
+后端根包 `com.yonagi.verse` 统一划分为两层：**纯技术底座 `common/*`** 与 **11 个业务模块 `modules/{domain}/*`**。禁止重新引入顶层 `controller/`、`service/`、`service/impl/`、`dao/`、`dto/`、`adapter/`、`job/`、`async/`、`resilience/` 混排结构。
 
 ```text
 com.yonagi.verse
@@ -17,11 +17,11 @@ com.yonagi.verse
 │   ├── messaging/       # 通用 SMS/Email 外发记录、重试与投递工作器
 │   ├── persistence/     # BaseDO、审计字段自动填充等持久层底座
 │   ├── resilience/      # 通用熔断与限流抽象
-│   ├── security/        # 认证上下文、JWT/API Key 过滤器及安全端口 SPI
+│   ├── security/        # 认证上下文、JWT/API Key/OpenAPI Key 过滤器及安全端口 SPI
 │   ├── util/            # 纯工具类（加密、Snowflake、周期日历、数字解析等）
 │   ├── validation/      # 通用分页与参数校验规则
 │   └── web/             # 全局异常处理、请求上下文提取与脱敏工具
-└── modules/{domain}/    # identity, tenant, notification, apikey, usage, llm, budget, playground, skillhub, billing
+└── modules/{domain}/    # identity, tenant, openapi, notification, apikey, usage, llm, budget, playground, skillhub, billing
     ├── api/             # 模块对外公开契约（Port/SPI、事件、值对象、公共错误码）
     ├── web/             # @RestController 与 web/dto（请求/响应 DTO）
     ├── service/         # 具体业务用例 @Service 与模块内协作组件
@@ -30,13 +30,14 @@ com.yonagi.verse
     └── job/             # 定时补偿与后台任务
 ```
 
-### 10 模块无环依赖拓扑（DAG）
+### 11 模块无环依赖拓扑（DAG）
 
 跨模块依赖必须保持严格无环，且**只允许访问目标模块的 `modules.{domain}.api` 包**；下游需要反向触发上游能力时，由上游在自身 `api` 包定义 SPI，由下游在 `infra/adapter` 或 `service` 实现：
 
 ```text
 common (Layer 0, 零业务模块依赖)
 identity (Layer 1)
+  <- openapi (Layer 2, -> identity.api)
   <- tenant (Layer 2)
        <- notification (Layer 3)
        <- apikey (Layer 4)

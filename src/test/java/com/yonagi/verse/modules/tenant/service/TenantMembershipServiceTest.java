@@ -62,8 +62,9 @@ class TenantMembershipServiceTest {
     private final TenantActivityRecorder activity = mock(TenantActivityRecorder.class);
     private final TenantMapper tenantMapper = mock(TenantMapper.class);
     private final TenantInviteService inviteService = mock(TenantInviteService.class);
+    private final TenantAccessPolicy tenantAccess = mock(TenantAccessPolicy.class);
     private final TenantMembershipService service = new TenantMembershipService(
-            mock(TenantAccessPolicy.class), memberships, new com.yonagi.verse.modules.identity.infra.adapter.UserDirectoryAdapter(users), tenantMapper, validation,
+            tenantAccess, memberships, new com.yonagi.verse.modules.identity.infra.adapter.UserDirectoryAdapter(users), tenantMapper, validation,
             notifications, inviteService, mock(TenantApprovalService.class),
             currentTenant, redis, activity);
 
@@ -83,6 +84,7 @@ class TenantMembershipServiceTest {
         tenant.setDelFlag(0);
         tenant.setPlanTier("STANDARD");
         when(tenantMapper.selectActiveTenantForUpdate(20L)).thenReturn(tenant);
+        when(tenantAccess.activeTenant(20L)).thenReturn(tenant);
         when(validation.validateTenantTeamActive(eq(20L), any())).thenReturn(tenant);
         when(memberships.isUserJoinedTenant(10L, 20L)).thenReturn(true);
         when(memberships.isUserJoinedTenant(30L, 20L)).thenReturn(true);

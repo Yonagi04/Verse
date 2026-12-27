@@ -211,16 +211,16 @@ class NotificationCreationTransactionIntegrationTest {
         UserTenantDO member = new UserTenantDO();
         member.setUserId(30L);
         when(memberships.getTenantAllMembers(20L)).thenReturn(List.of(member, member));
-        TenantValidationHelper validation = mock(TenantValidationHelper.class);
         TenantDO activeTeam = new TenantDO();
         activeTeam.setTenantId(20L);
         activeTeam.setType("TEAM");
         activeTeam.setPlanTier("STANDARD");
-        when(validation.validateTenantTeamActive(20L, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED))
+        TenantAccessPolicy tenantAccess = mock(TenantAccessPolicy.class);
+        when(tenantAccess.requireTeamAdminEntity(10L, 20L, TenantErrorCodeEnum.TENANT_PERMISSION_DENIED))
                 .thenReturn(activeTeam);
-        var tenant = new TenantCrudService(mock(TenantAccessPolicy.class), mock(TenantMapper.class), mock(com.yonagi.verse.modules.tenant.api.TenantBudgetInitializer.class),
+        var tenant = new TenantCrudService(tenantAccess, mock(TenantMapper.class), mock(com.yonagi.verse.modules.tenant.api.TenantBudgetInitializer.class),
                 memberships, mock(com.yonagi.verse.modules.identity.api.UserDirectoryPort.class), mock(StringRedisTemplate.class), mock(JwtUtil.class),
-                new com.yonagi.verse.modules.notification.infra.adapter.TenantNotificationAdapter(service, notifications), validation, mock(TenantMediaService.class),
+                new com.yonagi.verse.modules.notification.infra.adapter.TenantNotificationAdapter(service, notifications), mock(TenantValidationHelper.class), mock(TenantMediaService.class),
                 mock(CurrentTenantStateService.class), mock(TenantActivityRecorder.class));
         ReflectionTestUtils.setField(tenant, "maxNotificationSendPerDay", 10);
         var request = new TenantSendNotificationReqDTO();

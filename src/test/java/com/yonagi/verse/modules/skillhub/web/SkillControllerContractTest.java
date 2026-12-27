@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yonagi.verse.common.config.SecurityConfig;
 import com.yonagi.verse.common.security.ApiKeyAuthenticationFilter;
 import com.yonagi.verse.common.security.JwtAuthenticationFilter;
+import com.yonagi.verse.common.security.OpenApiAuthenticationFilter;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.common.security.UserContextHolder;
 import com.yonagi.verse.modules.skillhub.web.dto.SkillCardRespDTO;
@@ -323,6 +324,16 @@ class SkillControllerContractTest {
         @Bean
         ApiKeyAuthenticationFilter apiKeys() throws Exception {
             ApiKeyAuthenticationFilter filter = mock(ApiKeyAuthenticationFilter.class);
+            doAnswer(invocation -> {
+                ((FilterChain) invocation.getArgument(2)).doFilter(invocation.getArgument(0), invocation.getArgument(1));
+                return null;
+            }).when(filter).doFilter(any(), any(), any());
+            return filter;
+        }
+
+        @Bean
+        OpenApiAuthenticationFilter openApiKeys() throws Exception {
+            OpenApiAuthenticationFilter filter = mock(OpenApiAuthenticationFilter.class);
             doAnswer(invocation -> {
                 ((FilterChain) invocation.getArgument(2)).doFilter(invocation.getArgument(0), invocation.getArgument(1));
                 return null;

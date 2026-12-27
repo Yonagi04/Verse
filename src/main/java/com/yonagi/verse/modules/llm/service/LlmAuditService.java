@@ -3,7 +3,6 @@ package com.yonagi.verse.modules.llm.service;
 import com.yonagi.verse.common.validation.PaginationPolicy;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
-import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
 
 import com.yonagi.verse.common.cache.QueryCached;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
@@ -12,7 +11,6 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.exception.ServerException;
 import com.yonagi.verse.modules.llm.domain.LlmAuditErrorCodeEnum;
-import com.yonagi.verse.common.enums.RoleEnum;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.llm.infra.entity.LlmAuditLogDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmAuditLogMapper;
@@ -26,7 +24,6 @@ import org.springframework.util.StringUtils;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 
-import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Date;
@@ -80,9 +77,9 @@ public class LlmAuditService {
             tables = {"t_tenant", "t_user_tenant", "t_user", "t_llm_audit_log"})
     public LlmAuditListRespDTO listAudit(UserContext ctx, Long tenantId, Integer pageNum, Integer pageSize, Long userId) {
         PaginationPolicy.validate(pageNum, pageSize);
-        TenantSnapshot tenant = auditAccess.requireAuditReadable(ctx, tenantId);
-        boolean isAdmin = isAdmin(ctx);
-        Date cutoff = cutoffDate(tenant.entitlement().auditRetentionDays());
+        LlmAuditAccessPolicy.AuditAccess access = auditAccess.requireAuditAccess(ctx, tenantId);
+        boolean isAdmin = access.role().isAdmin();
+        Date cutoff = cutoffDate(access.tenant().entitlement().auditRetentionDays());
 
         LambdaQueryWrapper<LlmAuditLogDO> wrapper = Wrappers.lambdaQuery(LlmAuditLogDO.class)
                 .eq(LlmAuditLogDO::getTenantId, tenantId)
@@ -128,9 +125,9 @@ public class LlmAuditService {
     @QueryCached(name = "LlmAuditServiceImpl.getAuditDetail", keyPrefix = LLM_AUDIT_INFO_KEY, seconds = HOURS_24, access = LlmAuditAccessPolicy.class,
             tables = {"t_tenant", "t_user_tenant", "t_user", "t_llm_audit_log"})
     public LlmAuditDetailRespDTO getAuditDetail(UserContext ctx, Long tenantId, Long auditId) {
-        TenantSnapshot tenant = auditAccess.requireAuditReadable(ctx, tenantId);
-        boolean isAdmin = isAdmin(ctx);
-        Date cutoff = cutoffDate(tenant.entitlement().auditRetentionDays());
+        LlmAuditAccessPolicy.AuditAccess access = auditAccess.requireAuditAccess(ctx, tenantId);
+        boolean isAdmin = access.role().isAdmin();
+        Date cutoff = cutoffDate(access.tenant().entitlement().auditRetentionDays());
 
         LambdaQueryWrapper<LlmAuditLogDO> wrapper = Wrappers.lambdaQuery(LlmAuditLogDO.class)
                 .eq(LlmAuditLogDO::getId, auditId)
@@ -205,20 +202,8 @@ public class LlmAuditService {
         }
     }
 
-    private void validateMembership(UserContext ctx, Long tenantId) {
-        tenantAccess.requireContext(ctx, tenantId);
-    }
-
     private Date cutoffDate(int retentionDays) {
         LocalDateTime cutoff = LocalDateTime.now(SHANGHAI).minusDays(Math.max(0, retentionDays));
         return Date.from(cutoff.atZone(SHANGHAI).toInstant());
-    }
-
-    private boolean isAdmin(UserContext ctx) {
-        String role = ctx.getRole();
-        if (role == null) {
-            return false;
-        }
-        return RoleEnum.valueOf(role).isAdmin();
     }
 }

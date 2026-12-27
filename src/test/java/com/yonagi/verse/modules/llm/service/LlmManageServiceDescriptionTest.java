@@ -95,6 +95,8 @@ class LlmManageServiceDescriptionTest {
         when(tenantMapper.selectActiveTenantForUpdate(2L)).thenReturn(tenantDO);
         when(tenantMapper.selectActiveTenantForShare(2L)).thenReturn(tenantDO);
         when(userTenantService.isUserJoinedTenant(1L, 2L)).thenReturn(true);
+        when(userTenantService.getRoleByUserIdAndTenantId(1L, 2L)).thenReturn("ADMIN");
+        when(llmServiceMapper.lockByServiceId(2L, 3L)).thenReturn(3L);
         when(users.selectActiveUserForShare(1L)).thenReturn(new com.yonagi.verse.modules.identity.infra.entity.UserDO());
     }
 
