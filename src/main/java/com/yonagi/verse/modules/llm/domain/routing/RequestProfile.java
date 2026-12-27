@@ -1,0 +1,95 @@
+package com.yonagi.verse.modules.llm.domain.routing;
+
+import com.yonagi.verse.modules.llm.api.ModelOperation;
+
+import java.util.Set;
+
+/**
+ * 从 Chat Completions 或 Responses 请求体提取的不可变结构特征快照。
+ *
+ * @param operation                     客户端操作（CHAT_COMPLETIONS / RESPONSES）
+ * @param stream                        是否流式请求
+ * @param topLevelKeys                  请求体实际出现的全部顶层 JSON 键
+ * @param messageKeys                   消息对象实际出现的全部键集合（Chat 模式）
+ * @param messageRoles                  消息角色集合（Chat 模式）
+ * @param toolChoiceKind                {@code tool_choice} 形态分类
+ * @param hasMultimodalContent          是否包含非纯文本的多模态内容块（图像/音频等）
+ * @param hasEmptyNonToolMessageContent 是否存在无 {@code tool_calls} 且 {@code content} 为空串的消息
+ * @param hasInvalidToolCallArguments   是否存在非合法 JSON 的 {@code tool_calls[].function.arguments}
+ * @param hasMissingToolParameters      是否存在缺少 {@code parameters} 的工具定义
+ * @param hasNonStringOrArrayStop       {@code stop} 字段是否存在且既非字符串也非数组
+ * @param hasToolRoleHistory            是否包含 {@code role=tool} 或 {@code function_call_output} 历史
+ * @param hasUnmatchedToolCallId        是否存在未在先前助手消息中声明的 {@code tool_call_id}
+ * @param requiredTags                  请求强制要求的能力标签集合（如 {@code tool-calling}、{@code image-understanding}）
+ * @param estimatedInputTokens          估算输入 Token 总量
+ * @param requestedMaxOutputTokens      请求显式指定的输出 Token 上限（可空，已归一化 Chat 与 Responses 字段）
+ * @param turnCount                     对话轮数（用户消息/输入条目数）
+ * @param systemPromptLength            系统指令字符长度
+ * @param toolCount                     工具定义数量
+ * @param codeSignalScore               代码/调试特征分（0~100）
+ * @param reasoningSignalScore          推理/数学/架构特征分（0~100）
+ * @param explicitReasoningEffort       是否显式请求了中/高强度推理（{@code reasoning_effort} / {@code reasoning.effort}）
+ */
+public record RequestProfile(
+        /** 客户端操作。 */
+        ModelOperation operation,
+        /** 是否流式请求。 */
+        boolean stream,
+        /** 请求体顶层 JSON 键集合。 */
+        Set<String> topLevelKeys,
+        /** 消息对象实际键集合。 */
+        Set<String> messageKeys,
+        /** 消息角色集合。 */
+        Set<String> messageRoles,
+        /** tool_choice 形态。 */
+        ToolChoiceKind toolChoiceKind,
+        /** 是否包含多模态内容块。 */
+        boolean hasMultimodalContent,
+        /** 是否存在无 tool_calls 的空字符串消息正文。 */
+        boolean hasEmptyNonToolMessageContent,
+        /** 是否存在非合法 JSON 的 tool_calls 参数。 */
+        boolean hasInvalidToolCallArguments,
+        /** 是否存在缺少 parameters 的工具定义。 */
+        boolean hasMissingToolParameters,
+        /** stop 字段是否既非字符串也非数组。 */
+        boolean hasNonStringOrArrayStop,
+        /** 是否包含工具回调历史。 */
+        boolean hasToolRoleHistory,
+        /** 是否存在未匹配前文声明的 tool_call_id。 */
+        boolean hasUnmatchedToolCallId,
+        /** 强制要求的能力标签集合。 */
+        Set<String> requiredTags,
+        /** 估算输入 Token 数。 */
+        long estimatedInputTokens,
+        /** 显式请求的输出 Token 上限（可空）。 */
+        Long requestedMaxOutputTokens,
+        /** 对话轮数。 */
+        int turnCount,
+        /** 系统指令字符数。 */
+        int systemPromptLength,
+        /** 工具定义数量。 */
+        int toolCount,
+        /** 代码与调试特征分（0~100）。 */
+        int codeSignalScore,
+        /** 深度推理特征分（0~100）。 */
+        int reasoningSignalScore,
+        /** 是否显式请求中/高推理力度。 */
+        boolean explicitReasoningEffort
+) {
+
+    /** {@code tool_choice} 字段形态分类。 */
+    public enum ToolChoiceKind {
+        /** 未传 {@code tool_choice}。 */
+        ABSENT,
+        /** 字符串 {@code "auto"}。 */
+        AUTO,
+        /** 字符串 {@code "none"}。 */
+        NONE,
+        /** 字符串 {@code "required"}。 */
+        REQUIRED,
+        /** 指定具体工具的对象形态，如 {@code {"type":"function","function":{"name":"..."}}}。 */
+        SPECIFIC_OBJECT,
+        /** 其他非标准形态。 */
+        OTHER
+    }
+}

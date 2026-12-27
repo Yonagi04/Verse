@@ -1,0 +1,217 @@
+# Verse 平台内置主流模型能力先验目录（供智能路由第 1 层画像匹配）
+# 按顺序匹配，先精确/细粒度型号，再通配兜底；租户显式画像覆盖优先级始终高于本目录。
+entries:
+  # OpenAI / Azure OpenAI
+  - provider: "openai|azure|openrouter"
+    pattern: "(^|.*/)o[134](-pro|-mini|-high)?.*"
+    tier: 4
+    generalScore: 93
+    reasoningScore: 97
+    codingScore: 95
+    speedScore: 55
+  - provider: "openai|azure|openrouter"
+    pattern: "(^|.*/)gpt-5(\\.\\d+)?(-mini|-nano).*"
+    tier: 2
+    generalScore: 84
+    reasoningScore: 84
+    codingScore: 85
+    speedScore: 90
+  - provider: "openai|azure|openrouter"
+    pattern: "(^|.*/)gpt-5.*"
+    tier: 4
+    generalScore: 96
+    reasoningScore: 97
+    codingScore: 96
+    speedScore: 72
+  - provider: "openai|azure|openrouter"
+    pattern: "(^|.*/)gpt-4\\.1-nano.*"
+    tier: 1
+    generalScore: 70
+    reasoningScore: 66
+    codingScore: 72
+    speedScore: 96
+  - provider: "openai|azure|openrouter"
+    pattern: "(^|.*/)gpt-4o-mini.*|(^|.*/)gpt-4\\.1-mini.*"
+    tier: 1
+    generalScore: 76
+    reasoningScore: 72
+    codingScore: 78
+    speedScore: 93
+  - provider: "openai|azure|openrouter"
+    pattern: "(^|.*/)gpt-4o.*|(^|.*/)gpt-4\\.1.*"
+    tier: 3
+    generalScore: 91
+    reasoningScore: 86
+    codingScore: 91
+    speedScore: 80
+
+  # Anthropic Claude (incl. Bedrock / OpenRouter)
+  - provider: "anthropic|bedrock|openrouter"
+    pattern: ".*claude.*opus.*"
+    tier: 4
+    generalScore: 96
+    reasoningScore: 95
+    codingScore: 97
+    speedScore: 62
+  - provider: "anthropic|bedrock|openrouter"
+    pattern: ".*claude.*sonnet.*"
+    tier: 3
+    generalScore: 94
+    reasoningScore: 91
+    codingScore: 96
+    speedScore: 78
+  - provider: "anthropic|bedrock|openrouter"
+    pattern: ".*claude.*haiku.*"
+    tier: 1
+    generalScore: 77
+    reasoningScore: 72
+    codingScore: 79
+    speedScore: 94
+
+  # Google Gemini
+  - provider: "gemini|openrouter"
+    pattern: "(^|.*/)gemini-2\\.5-pro.*|(^|.*/)gemini-3.*pro.*"
+    tier: 4
+    generalScore: 95
+    reasoningScore: 95
+    codingScore: 94
+    speedScore: 76
+  - provider: "gemini|openrouter"
+    pattern: "(^|.*/)gemini-2\\.5-flash-lite.*|(^|.*/)gemini-2\\.0-flash-lite.*"
+    tier: 1
+    generalScore: 72
+    reasoningScore: 68
+    codingScore: 72
+    speedScore: 96
+  - provider: "gemini|openrouter"
+    pattern: "(^|.*/)gemini-.*flash.*"
+    tier: 2
+    generalScore: 84
+    reasoningScore: 81
+    codingScore: 83
+    speedScore: 92
+  - provider: "gemini|openrouter"
+    pattern: "(^|.*/)gemini-.*pro.*"
+    tier: 3
+    generalScore: 90
+    reasoningScore: 88
+    codingScore: 89
+    speedScore: 78
+
+  # DeepSeek
+  - provider: "deepseek|siliconflow|openrouter|bedrock|ollama"
+    pattern: ".*deepseek[-_]?r1.*|.*deepseek[-_]?reasoner.*"
+    tier: 4
+    generalScore: 92
+    reasoningScore: 96
+    codingScore: 93
+    speedScore: 60
+  - provider: "deepseek|siliconflow|openrouter|ollama"
+    pattern: ".*deepseek[-_]?v3.*|.*deepseek[-_]?chat.*"
+    tier: 2
+    generalScore: 87
+    reasoningScore: 83
+    codingScore: 89
+    speedScore: 84
+
+  # Qwen (Alibaba)
+  - provider: "qwen|siliconflow|openrouter|ollama"
+    pattern: ".*qwq.*|.*qwen.*thinking.*"
+    tier: 4
+    generalScore: 89
+    reasoningScore: 93
+    codingScore: 90
+    speedScore: 66
+  - provider: "qwen|siliconflow|openrouter|ollama"
+    pattern: ".*qwen.*max.*|.*qwen3-235b.*|.*qwen.*coder.*plus.*"
+    tier: 3
+    generalScore: 90
+    reasoningScore: 87
+    codingScore: 92
+    speedScore: 78
+  - provider: "qwen|siliconflow|openrouter|ollama"
+    pattern: ".*qwen.*plus.*|.*qwen.*32b.*|.*qwen.*72b.*"
+    tier: 2
+    generalScore: 83
+    reasoningScore: 80
+    codingScore: 84
+    speedScore: 86
+  - provider: "qwen|siliconflow|openrouter|ollama"
+    pattern: ".*qwen.*turbo.*|.*qwen.*flash.*|.*qwen.*[0-9]+b.*"
+    tier: 1
+    generalScore: 72
+    reasoningScore: 67
+    codingScore: 73
+    speedScore: 95
+
+  # Doubao / Kimi / Zhipu / MiniMax / Grok / Mistral / Llama
+  - provider: "doubao|openrouter"
+    pattern: ".*doubao.*thinking.*|.*doubao.*pro.*"
+    tier: 3
+    generalScore: 88
+    reasoningScore: 88
+    codingScore: 86
+    speedScore: 84
+  - provider: "doubao"
+    pattern: ".*doubao.*lite.*"
+    tier: 1
+    generalScore: 73
+    reasoningScore: 68
+    codingScore: 72
+    speedScore: 94
+  - provider: "kimi|openrouter"
+    pattern: ".*kimi-k2.*|.*moonshot.*128k.*"
+    tier: 3
+    generalScore: 90
+    reasoningScore: 88
+    codingScore: 91
+    speedScore: 80
+  - provider: "zhipu|openrouter"
+    pattern: ".*glm-4\\.5.*|.*glm-4-plus.*|.*glm-z1.*"
+    tier: 3
+    generalScore: 88
+    reasoningScore: 89
+    codingScore: 88
+    speedScore: 82
+  - provider: "zhipu"
+    pattern: ".*glm-4-flash.*|.*glm-4-air.*"
+    tier: 1
+    generalScore: 74
+    reasoningScore: 69
+    codingScore: 74
+    speedScore: 94
+  - provider: "grok|openrouter"
+    pattern: ".*grok-[34].*mini.*"
+    tier: 2
+    generalScore: 83
+    reasoningScore: 85
+    codingScore: 84
+    speedScore: 88
+  - provider: "grok|openrouter"
+    pattern: ".*grok-[34].*"
+    tier: 4
+    generalScore: 93
+    reasoningScore: 94
+    codingScore: 92
+    speedScore: 78
+  - provider: "llama|bedrock|ollama|siliconflow|openrouter"
+    pattern: ".*llama.*(405b|maverick).*"
+    tier: 3
+    generalScore: 88
+    reasoningScore: 85
+    codingScore: 87
+    speedScore: 74
+  - provider: "llama|bedrock|ollama|siliconflow|openrouter"
+    pattern: ".*llama.*(70b|scout).*"
+    tier: 2
+    generalScore: 82
+    reasoningScore: 79
+    codingScore: 82
+    speedScore: 85
+  - provider: "llama|bedrock|ollama|siliconflow|openrouter"
+    pattern: ".*llama.*(8b|3b|1b).*"
+    tier: 1
+    generalScore: 68
+    reasoningScore: 62
+    codingScore: 67
+    speedScore: 95

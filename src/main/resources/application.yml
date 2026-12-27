@@ -150,6 +150,33 @@ verse:
     audit:
       # 审计概略截断长度（字符），超出部分追加 "..."，仅用于列表展示，详情回源 S3 取全量
       preview-length: 20
+    routing:
+      # 智能模型路由（model=auto）全局总开关；紧急回滚可置为 false 立即止损。
+      enabled: ${VERSE_LLM_ROUTING_ENABLED:true}
+      # 付费租户（STANDARD/PREMIUM）无显式策略行时默认启用 BALANCED。
+      default-enabled-for-paid-tenants: true
+      stickiness-bonus: 0.12
+      low-confidence-escalation-threshold: 0.65
+      context-window-safety-ratio: 0.92
+      telemetry:
+        ewma-alpha: 0.2
+        min-latency-samples: 3
+        window-seconds: 300
+        redis-ttl-seconds: 300
+        sync-delay-ms: 3000
+        sync-batch-limit: 500
+        rate-limit-cooldown-seconds: 20
+        auth-failure-cooldown-seconds: 60
+        consecutive-server-error-threshold: 3
+        server-error-cooldown-seconds: 15
+        recovery-ramp-seconds: 60
+      shadow:
+        sample-rate: 0.10
+        core-pool-size: 1
+        max-pool-size: 2
+        queue-capacity: 128
+        tenant-refresh-delay-ms: 10000
+        max-tracked-tenants: 500
     cost-reconciliation:
       # 部署预检完成后显式开启，不能用默认延迟等级冒充已验证 Broker。
       broker-preflight-verified: ${COST_RECONCILIATION_BROKER_VERIFIED:false}
