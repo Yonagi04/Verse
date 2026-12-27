@@ -107,4 +107,16 @@ public class LlmAuditLogDO {
      * 创建时间
      */
     private Date createTime;
+
+    /** 原始请求模型别名（智能路由调用时记录，固定调用为空）。 */
+    private String requestedModel;
+
+    /** 智能路由生效策略。 */
+    private String routeStrategy;
+
+    /** 智能路由判定复杂度档位。 */
+    private String routeComplexity;
+
+    /** 智能路由决策耗时（毫秒）。 */
+    private Integer routeLatencyMs;
 }

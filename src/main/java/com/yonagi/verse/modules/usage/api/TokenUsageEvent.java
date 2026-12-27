@@ -94,6 +94,12 @@ public class TokenUsageEvent extends DomainEvent {
     /** 原始用量 JSON，不包含提示词或模型响应正文。 */
     private String usageDetailsJson;
 
+    /** 原始请求模型别名（如 auto；固定模型调用或旧事件为空）。 */
+    private String requestedModel;
+
+    /** 智能路由生效策略（非路由调用或旧事件为空）。 */
+    private String routeStrategy;
+
     @Override
     public String eventType() {
         return EventTag.TOKEN_USAGE;

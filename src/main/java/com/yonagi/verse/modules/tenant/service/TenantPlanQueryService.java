@@ -230,6 +230,7 @@ public class TenantPlanQueryService {
         dto.setEnterpriseCloudProtocolEnabled(src.enterpriseCloudProtocolEnabled());
         dto.setFallbackEnabled(src.fallbackEnabled());
         dto.setPeakPricingEnabled(src.peakPricingEnabled());
+        dto.setSmartRoutingEnabled(src.smartRoutingEnabled());
         dto.setMaxApiKeys(src.maxApiKeys());
         dto.setMaxRpm(src.maxRpm());
         dto.setMaxTpm(src.maxTpm());

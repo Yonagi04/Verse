@@ -29,6 +29,18 @@ public class LlmAuditDetailRespDTO {
 
     private String model;
 
+    /** 原始请求模型别名（智能路由调用时返回，固定调用为空）。 */
+    private String requestedModel;
+
+    /** 智能路由生效策略。 */
+    private String routeStrategy;
+
+    /** 智能路由判定复杂度档位。 */
+    private String routeComplexity;
+
+    /** 智能路由决策耗时（毫秒）。 */
+    private Integer routeLatencyMs;
+
     private String promptPreview;
 
     private String responsePreview;

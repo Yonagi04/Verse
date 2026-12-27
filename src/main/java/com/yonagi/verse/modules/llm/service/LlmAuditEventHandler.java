@@ -10,6 +10,7 @@ import com.yonagi.verse.modules.llm.infra.mapper.LlmAuditLogMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Component;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -73,8 +74,20 @@ public class LlmAuditEventHandler implements DomainEventHandler<LlmAuditEvent> {
         auditLog.setLatencyMs(event.getLatencyMs());
         auditLog.setStatus(event.getStatus());
         auditLog.setErrorCode(event.getErrorCode());
+        auditLog.setRequestedModel(event.getRequestedModel());
+        auditLog.setRouteStrategy(event.getRouteStrategy());
+        auditLog.setRouteComplexity(event.getRouteComplexity());
+        auditLog.setRouteLatencyMs(event.getRouteLatencyMs());
         auditLog.setCreateTime(new Date());
-        llmAuditLogMapper.insert(auditLog);
+        try {
+            llmAuditLogMapper.insert(auditLog);
+        } catch (DuplicateKeyException e) {
+            if (llmAuditLogMapper.countByRequestId(event.getRequestId()) > 0) {
+                log.info("[llm-audit] 重复审计事件已幂等忽略: requestId={}", event.getRequestId());
+                return;
+            }
+            throw e;
+        }
     }
 
     /**

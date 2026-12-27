@@ -69,6 +69,18 @@ public class LlmAuditEvent extends DomainEvent {
      */
     private String errorCode;
 
+    /** 原始请求模型别名（如 auto；固定模型调用为空）。 */
+    private String requestedModel;
+
+    /** 智能路由生效策略。 */
+    private String routeStrategy;
+
+    /** 智能路由判定复杂度档位。 */
+    private String routeComplexity;
+
+    /** 智能路由决策耗时（毫秒）。 */
+    private Integer routeLatencyMs;
+
     @Override
     public String eventType() {
         return EventTag.LLM_AUDIT;

@@ -148,6 +148,10 @@ public class LlmAuditService {
         dto.setUserId(log.getUserId());
         dto.setUsername(resolveUsername(log.getUserId()));
         dto.setModel(log.getModel());
+        dto.setRequestedModel(log.getRequestedModel());
+        dto.setRouteStrategy(log.getRouteStrategy());
+        dto.setRouteComplexity(log.getRouteComplexity());
+        dto.setRouteLatencyMs(log.getRouteLatencyMs());
         boolean privateCall = "PLAYGROUND".equals(log.getSource());
         dto.setPromptPreview(privateCall ? null : log.getPromptPreview());
         dto.setResponsePreview(privateCall ? null : log.getResponsePreview());

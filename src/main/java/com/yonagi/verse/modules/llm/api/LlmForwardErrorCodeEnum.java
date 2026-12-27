@@ -18,6 +18,9 @@ public enum LlmForwardErrorCodeEnum implements IErrorCode {
     REQUEST_TOO_LARGE("A000806", "请求体过大"),
     CAPABILITY_UNSUPPORTED("A000807", "模型不支持该操作"),
     OUTPUT_TOKEN_LIMIT_INVALID("A000808", "输出 Token 数必须为正整数且不能超过 API 转发输出上限"),
+    // 注：A000809 已由 BaseErrorCode.COST_LIMIT_EXCEEDED / CostBudgetErrorCodeEnum.LIMIT_EXCEEDED 占用
+    SMART_ROUTING_DISABLED("A000810", "当前租户未开启智能模型路由"),
+    ROUTE_PARAM_INVALID("A000811", "智能路由参数或策略无效"),
 
     FORWARD_FAILED("B000800", "转发失败"),
     ROUTER_FAILED("B000801", "路由判定失败"),

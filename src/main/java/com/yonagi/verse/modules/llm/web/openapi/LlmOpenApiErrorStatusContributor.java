@@ -42,6 +42,10 @@ public class LlmOpenApiErrorStatusContributor implements OpenApiErrorStatusContr
                     OpenApiErrorResolution.of(HttpStatus.BAD_REQUEST)),
             Map.entry(LlmManageErrorCodeEnum.LLM_CAPABILITY_INVALID.code(),
                     OpenApiErrorResolution.of(HttpStatus.BAD_REQUEST)),
+            Map.entry(LlmManageErrorCodeEnum.LLM_NAME_RESERVED.code(),
+                    OpenApiErrorResolution.of(HttpStatus.BAD_REQUEST)),
+            Map.entry(LlmManageErrorCodeEnum.LLM_ROUTING_PARAM_INVALID.code(),
+                    OpenApiErrorResolution.of(HttpStatus.BAD_REQUEST)),
             Map.entry(LlmAuditErrorCodeEnum.AUDIT_PAGINATION_PARAM_INVALID.code(),
                     OpenApiErrorResolution.of(HttpStatus.BAD_REQUEST)),
 
@@ -63,6 +67,8 @@ public class LlmOpenApiErrorStatusContributor implements OpenApiErrorStatusContr
             Map.entry(LlmManageErrorCodeEnum.LLM_HAS_BEEN_ENABLED.code(),
                     OpenApiErrorResolution.of(HttpStatus.CONFLICT)),
             Map.entry(LlmManageErrorCodeEnum.LLM_REMOVE_TOKEN_EXPIRED.code(),
+                    OpenApiErrorResolution.of(HttpStatus.CONFLICT)),
+            Map.entry(LlmManageErrorCodeEnum.LLM_ROUTING_POLICY_VERSION_CONFLICT.code(),
                     OpenApiErrorResolution.of(HttpStatus.CONFLICT)),
 
             // 500 Internal Server Error（显式安全脱敏文案）

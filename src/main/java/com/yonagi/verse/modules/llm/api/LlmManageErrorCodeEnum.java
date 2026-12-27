@@ -28,6 +28,9 @@ public enum LlmManageErrorCodeEnum implements IErrorCode {
     LLM_PRICE_INVALID("A000714", "价格非法"),
     LLM_PEAK_PERIOD_INVALID("A000715", "高峰期规则非法"),
     LLM_CAPABILITY_INVALID("A000716", "模型能力或协议配置不合法"),
+    LLM_NAME_RESERVED("A000717", "该模型别名属于系统保留路由名称，请更换后重试"),
+    LLM_ROUTING_POLICY_VERSION_CONFLICT("A000718", "智能路由策略已被其他管理员修改，请刷新后重试"),
+    LLM_ROUTING_PARAM_INVALID("A000719", "智能路由配置参数不合法"),
 
     LLM_ADD_FAILED("B000700", "添加模型失败"),
     LLM_UPDATE_FAILED("B000701", "更新模型失败"),

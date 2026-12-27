@@ -107,6 +107,8 @@ public class TenantPlanRespDTO {
         private Boolean fallbackEnabled;
         /** 是否支持高峰/低谷分时段定价。 */
         private Boolean peakPricingEnabled;
+        /** 是否开放智能模型路由（model=auto）能力。 */
+        private Boolean smartRoutingEnabled;
         /** 活跃 API Key 上限。 */
         private Integer maxApiKeys;
         /** 租户级 RPM 吞吐硬顶。 */

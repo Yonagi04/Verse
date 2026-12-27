@@ -264,6 +264,21 @@ public class RedisKeyConstant {
     /** 历史定价与高峰规则缓存键。 */
     public static final String LLM_SERVICE_PRICING_RULES_KEY = "verse:llm-service:pricing:rules:";
 
+    /** 租户级活跃定价与高峰规则批量缓存键（专供智能路由防 N+1）。 */
+    public static final String LLM_SERVICE_PRICING_TENANT_RULES_KEY = "verse:llm-service:pricing:tenant-rules:";
+
+    /** 租户智能模型路由策略缓存键。 */
+    public static final String LLM_ROUTING_POLICY_KEY = "verse:llm-routing:policy:";
+
+    /** 租户智能模型路由候选模型池静态视图缓存键。 */
+    public static final String LLM_ROUTING_CANDIDATE_POOL_KEY = "verse:llm-routing:candidate-pool:";
+
+    /** 智能路由模型运行时延迟与健康遥测 Hash 前缀（按 serviceId）。 */
+    public static final String LLM_ROUTING_TELEMETRY_KEY = "verse:llm-routing:telemetry:";
+
+    /** 智能路由多轮会话粘性键前缀（{tenantId}:{apiKeyId}:{sha256(sessionId)}）。 */
+    public static final String LLM_ROUTING_STICKY_KEY = "verse:llm-routing:sticky:";
+
     /** 工作台资源分类缓存键。 */
     public static final String PLAYGROUND_WORKBENCH_KIND_KEY = "verse:playground:workbench:kind:";
 

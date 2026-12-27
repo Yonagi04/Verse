@@ -34,7 +34,9 @@ public enum TenantActivityType {
     LLM_SERVICE_UPDATED(TenantActivityCategory.LLM_SERVICE, Set.of("changedFields", "credentialChanged")),
     LLM_SERVICE_ENABLED(TenantActivityCategory.LLM_SERVICE, Set.of()),
     LLM_SERVICE_DISABLED(TenantActivityCategory.LLM_SERVICE, Set.of()),
-    LLM_SERVICE_REMOVED(TenantActivityCategory.LLM_SERVICE, Set.of());
+    LLM_SERVICE_REMOVED(TenantActivityCategory.LLM_SERVICE, Set.of()),
+    LLM_ROUTING_POLICY_UPDATED(TenantActivityCategory.LLM_SERVICE, Set.of("changedFields")),
+    LLM_SERVICE_ROUTE_PROFILE_UPDATED(TenantActivityCategory.LLM_SERVICE, Set.of("changedFields"));
 
     private final TenantActivityCategory category;
     private final Set<String> allowedDetailKeys;

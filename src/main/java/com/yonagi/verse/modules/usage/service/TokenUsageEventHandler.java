@@ -102,6 +102,8 @@ public class TokenUsageEventHandler implements DomainEventHandler<TokenUsageEven
                 ? CostStatus.UNPRICED.name()
                 : event.getCostResult().status().name());
         tokenUsage.setUsageDetailsJson(event.getUsageDetailsJson());
+        tokenUsage.setRequestedModel(event.getRequestedModel());
+        tokenUsage.setRouteStrategy(event.getRouteStrategy());
         try {
             tokenUsageMapper.insert(tokenUsage);
             if (tokenUsageCostMapper != null) tokenUsageCostMapper.insert(toCostFact(tokenUsage.getId(), tokenUsage));

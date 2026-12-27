@@ -26,6 +26,7 @@ import java.util.Set;
  * @param enterpriseCloudProtocolEnabled 是否开放企业云协议（Azure OpenAI / AWS Bedrock）
  * @param fallbackEnabled                是否允许配置并触发备用模型自动降级
  * @param peakPricingEnabled             是否允许配置高峰/低谷分时段定价
+ * @param smartRoutingEnabled            是否开放智能模型路由（model=auto）能力
  * @param maxApiKeys                     租户活跃 API Key 数量上限
  * @param maxRpm                         租户级 RPM 吞吐硬顶
  * @param maxTpm                         租户级 TPM 吞吐硬顶
@@ -68,6 +69,7 @@ public record TenantPlanEntitlement(
         boolean enterpriseCloudProtocolEnabled,
         boolean fallbackEnabled,
         boolean peakPricingEnabled,
+        boolean smartRoutingEnabled,
         int maxApiKeys,
         int maxRpm,
         int maxTpm,
