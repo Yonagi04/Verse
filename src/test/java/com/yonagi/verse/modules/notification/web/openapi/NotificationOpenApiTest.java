@@ -45,6 +45,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -135,6 +136,29 @@ class NotificationOpenApiTest {
         ClientException notFound = assertThrows(ClientException.class,
                 () -> realService.markNotificationRead(42L, 9999L));
         assertEquals(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND.code(), notFound.getErrorCode());
+
+        // Read-only null id, missing recipient, missing content -> 404 NOTIFICATION_NOT_FOUND
+        assertEquals(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND.code(),
+                assertThrows(ClientException.class,
+                        () -> realService.getNotificationReadOnly(42L, null)).getErrorCode());
+        assertEquals(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND.code(),
+                assertThrows(ClientException.class,
+                        () -> realService.getNotificationReadOnly(42L, 9999L)).getErrorCode());
+        when(recipientMapper.selectOne(any())).thenReturn(unreadRecipient);
+        when(queryCache.read(eq("notification-content"), anyString(), eq(7001L), eq(NotificationDO.class),
+                anyList(), anyLong(), any(Supplier.class))).thenReturn(null);
+        assertEquals(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND.code(),
+                assertThrows(ClientException.class,
+                        () -> realService.getNotificationReadOnly(42L, 7001L)).getErrorCode());
+
+        // markNotificationRead null id & negative update count -> NOTIFICATION_READ_FAILED
+        assertEquals(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND.code(),
+                assertThrows(ClientException.class,
+                        () -> realService.markNotificationRead(42L, null)).getErrorCode());
+        when(recipientMapper.update(any())).thenReturn(-1);
+        assertEquals(NotificationErrorCodeEnum.NOTIFICATION_READ_FAILED.code(),
+                assertThrows(ClientException.class,
+                        () -> realService.markNotificationRead(42L, 7001L)).getErrorCode());
     }
 
     @Test
@@ -206,5 +230,41 @@ class NotificationOpenApiTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[0].notificationId").value("8001"))
                 .andExpect(jsonPath("$.data[0].createdAt").value("2026-12-25T12:00:00+08:00"));
+
+        // Blank type filter rejected; read=true & empty list & null service results handled cleanly
+        mvc.perform(get("/openapi/v1/notifications?type=%20%20"))
+                .andExpect(status().isBadRequest());
+        when(mockService.getNotificationList(eq(42L), any()))
+                .thenReturn(new NotificationListRespDTO().setTotal(0).setRecords(null));
+        mvc.perform(get("/openapi/v1/notifications?read=true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(0))
+                .andExpect(jsonPath("$.data.totalPages").value(0))
+                .andExpect(jsonPath("$.data.items").isEmpty());
+        when(mockService.getUnreadNotificationCount(42L)).thenReturn(null);
+        mvc.perform(get("/openapi/v1/notifications/unread-count"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.unreadCount").value(0));
+        when(mockService.readAllUnreadNotifications(42L)).thenReturn(null);
+        mvc.perform(post("/openapi/v1/notifications/read-all"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.markedCount").value(0));
+        when(mockService.getRecentNotifications(42L, 2001L)).thenReturn(null);
+        mvc.perform(get("/openapi/v1/tenants/2001/notifications/recent"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isEmpty());
+
+        // Error status contributor maps NOTIFICATION_NOT_FOUND -> 404 and NOTIFICATION_READ_FAILED -> 500
+        when(mockService.getNotificationReadOnly(42L, 9999L))
+                .thenThrow(new ClientException(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND));
+        mvc.perform(get("/openapi/v1/notifications/9999"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value(NotificationErrorCodeEnum.NOTIFICATION_NOT_FOUND.code()));
+
+        doThrow(new ClientException(NotificationErrorCodeEnum.NOTIFICATION_READ_FAILED))
+                .when(mockService).markNotificationRead(42L, 9998L);
+        mvc.perform(post("/openapi/v1/notifications/9998/read"))
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.code").value(NotificationErrorCodeEnum.NOTIFICATION_READ_FAILED.code()));
     }
 }

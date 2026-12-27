@@ -313,6 +313,42 @@ class UsageOpenApiControllerMockMvcTest {
                 () -> policy.resolveFilter(openApiContext, 2001L, UsageGranularity.HOUR,
                         sameSecond, sameSecond, null, null, null));
         assertEquals(UsageReportingErrorCodeEnum.RANGE_INVALID.code(), rangeInvalid.getErrorCode());
+
+        // 7. contributeParameters 边界早退与空白角色回退、requireRole 上下文角色不匹配/非法角色拒绝
+        List<Object> skipped = new ArrayList<>();
+        policy.contributeParameters(skipped, null);
+        policy.contributeParameters(skipped, new Object[]{stateless});
+        policy.contributeParameters(skipped, new Object[]{"not-context", 2001L});
+        policy.contributeParameters(skipped, new Object[]{new UserContext(), 2001L});
+        policy.contributeParameters(skipped, new Object[]{stateless, "not-long"});
+        assertTrue(skipped.isEmpty());
+
+        when(membershipPort.getRoleByUserIdAndTenantId(100L, 2001L)).thenReturn("   ");
+        List<Object> blankRoleParams = new ArrayList<>();
+        policy.contributeParameters(blankRoleParams, new Object[]{stateless, 2001L});
+        assertEquals(List.of(Map.of("resolvedRole", "NONE")), blankRoleParams);
+
+        when(membershipPort.getRoleByUserIdAndTenantId(100L, 2001L)).thenReturn("INVALID_ROLE");
+        assertEquals(UsageReportingErrorCodeEnum.PERMISSION_DENIED.code(),
+                assertThrows(ClientException.class,
+                        () -> policy.resolveFilter(openApiContext, 2001L, UsageGranularity.DAY,
+                                null, null, null, null, null)).getErrorCode());
+
+        UserContext staleRoleCtx = new UserContext().setUserId(100L).setRole("ADMIN");
+        when(membershipPort.getRoleByUserIdAndTenantId(100L, 2001L)).thenReturn("MEMBER");
+        assertEquals(TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH.code(),
+                assertThrows(ClientException.class,
+                        () -> policy.resolveFilter(staleRoleCtx, 2001L, UsageGranularity.DAY,
+                                null, null, null, null, null)).getErrorCode());
+
+        assertEquals(UsageReportingErrorCodeEnum.PERMISSION_DENIED.code(),
+                assertThrows(ClientException.class,
+                        () -> policy.resolveFilter(null, 2001L, UsageGranularity.DAY,
+                                null, null, null, null, null)).getErrorCode());
+        assertEquals(UsageReportingErrorCodeEnum.PERMISSION_DENIED.code(),
+                assertThrows(ClientException.class,
+                        () -> policy.resolveFilter(new UserContext(), 2001L, UsageGranularity.DAY,
+                                null, null, null, null, null)).getErrorCode());
     }
 
     private UsageReportRespDTO sampleReport(String from, String to, String updatedAt, String bucket) {

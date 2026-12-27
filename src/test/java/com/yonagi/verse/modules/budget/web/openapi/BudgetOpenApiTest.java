@@ -51,7 +51,11 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -329,18 +333,306 @@ class BudgetOpenApiTest {
                 .thenThrow(new ClientException(UserCostAlertErrorCode.VERSION_CONFLICT));
         mvc.perform(put("/openapi/v1/users/me/cost-alert")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"expectedVersion\":\"0\",\"daily\":{\"enabled\":false,\"thresholdFen\":null},\"weekly\":{\"enabled\":false,\"thresholdFen\":null},\"channels\":[\"IN_APP\"]}"))
+                        .content("{\"expectedVersion\":\"0\",\"daily\":{\"enabled\":false,\"thresholdFen\":null},"
+                                + "\"weekly\":{\"enabled\":false,\"thresholdFen\":null},\"channels\":[\"IN_APP\"]}"))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value(UserCostAlertErrorCode.VERSION_CONFLICT.code()));
     }
 
+    @Test
+    void tenantBudgetStatusForOpenApiMasksNonAdminAndCoversNotReadyAndWarningOnlyUpdate() {
+        TenantSettingsPort settingsPort = mock(TenantSettingsPort.class);
+        TenantCostBudgetMapper mapper = mock(TenantCostBudgetMapper.class);
+        TenantCostBudgetLedger ledger = mock(TenantCostBudgetLedger.class);
+        TenantSettingsConfirmationService confirmSvc = mock(TenantSettingsConfirmationService.class);
+        BudgetPeriodResolver resolver = mock(BudgetPeriodResolver.class);
+        TenantActivityPort activityPort = mock(TenantActivityPort.class);
+
+        TenantCostBudgetConfigurationService realSvc = new TenantCostBudgetConfigurationService(
+                settingsPort, mapper, ledger, confirmSvc, resolver, activityPort);
+
+        TenantCostBudgetDO current = new TenantCostBudgetDO();
+        current.setId(1L);
+        current.setTenantId(2001L);
+        current.setCostLimitEnabled(true);
+        current.setMonthlyLimitFen(new BigDecimal("10000"));
+        current.setWarningEnabled(false);
+        current.setWarningThresholdPercent(80);
+        current.setWarningChannels("[]");
+        current.setConfigVersion(2L);
+        when(ledger.lock(2001L)).thenReturn(current);
+
+        // Admin receives Full view
+        when(settingsPort.lockTenantForSettingsOpenApi(42L, 2001L, false)).thenReturn(
+                new TenantSettingsPort.LockedTenantSettingsOpenApi(
+                        2001L, "Acme", "TEAM", TenantPlanTier.PREMIUM, 5L, 1, "ADMIN"));
+        when(ledger.snapshot(current, "5")).thenReturn(sampleTenantFull("5"));
+        TenantCostStatusRespDTO adminView = realSvc.statusForOpenApi(42L, 2001L);
+        assertInstanceOf(TenantCostStatusRespDTO.Full.class, adminView);
+
+        // Non-admin member receives Summary view for AVAILABLE, LIMITED, and UNKNOWN states
+        when(settingsPort.lockTenantForSettingsOpenApi(43L, 2001L, false)).thenReturn(
+                new TenantSettingsPort.LockedTenantSettingsOpenApi(
+                        2001L, "Acme", "TEAM", TenantPlanTier.PREMIUM, 5L, 1, "MEMBER"));
+
+        TenantCostStatusRespDTO.Summary availSummary = assertInstanceOf(
+                TenantCostStatusRespDTO.Summary.class, realSvc.statusForOpenApi(43L, 2001L));
+        assertEquals("SUMMARY", availSummary.visibility());
+        assertNull(availSummary.message());
+
+        when(ledger.snapshot(current, "5")).thenReturn(sampleTenantFullWithState("5", "LIMITED"));
+        TenantCostStatusRespDTO.Summary limitedSummary = assertInstanceOf(
+                TenantCostStatusRespDTO.Summary.class, realSvc.statusForOpenApi(43L, 2001L));
+        assertNotNull(limitedSummary.message());
+        assertTrue(limitedSummary.message().contains("达到限额"));
+
+        when(ledger.snapshot(current, "5")).thenReturn(sampleTenantFullWithState("5", "UNKNOWN"));
+        TenantCostStatusRespDTO.Summary unknownSummary = assertInstanceOf(
+                TenantCostStatusRespDTO.Summary.class, realSvc.statusForOpenApi(43L, 2001L));
+        assertNotNull(unknownSummary.message());
+        assertTrue(unknownSummary.message().contains("暂不可用"));
+
+        // updateBudgetForOpenApi: null expectedVersion -> VERSION_CONFLICT; preview unavailable -> NOT_READY
+        when(settingsPort.lockTenantForSettingsOpenApi(42L, 2001L, true)).thenReturn(
+                new TenantSettingsPort.LockedTenantSettingsOpenApi(
+                        2001L, "Acme", "TEAM", TenantPlanTier.PREMIUM, 5L, 1, "ADMIN"));
+        CostLimitPatch raiseMonthly = new CostLimitPatch();
+        raiseMonthly.setMonthlyLimitFen(JsonNodeFactory.instance.textNode("20000"));
+        assertEquals(CostBudgetErrorCodeEnum.VERSION_CONFLICT.code(),
+                assertThrows(ClientException.class,
+                        () -> realSvc.updateBudgetForOpenApi(42L, 2001L, null, raiseMonthly, null, true))
+                        .getErrorCode());
+
+        when(ledger.preview(any())).thenReturn(new CostBudgetDecision(List.of(), true));
+        assertEquals(CostBudgetErrorCodeEnum.NOT_READY.code(),
+                assertThrows(ClientException.class,
+                        () -> realSvc.updateBudgetForOpenApi(42L, 2001L, "2", raiseMonthly, null, true))
+                        .getErrorCode());
+
+        // Warning-only update without changing costLimit skips immediate confirmation
+        com.fasterxml.jackson.databind.ObjectMapper om = new com.fasterxml.jackson.databind.ObjectMapper();
+        try {
+            com.yonagi.verse.modules.llm.api.CostWarningPatch warnOnly = om.readValue(
+                    "{\"enabled\":true,\"thresholdPercent\":85,\"channels\":[\"IN_APP\"]}",
+                    com.yonagi.verse.modules.llm.api.CostWarningPatch.class);
+            when(resolver.now()).thenReturn(Instant.parse("2026-12-26T04:00:00Z"));
+            when(resolver.local(any())).thenReturn(LocalDateTime.of(2026, 12, 26, 12, 0));
+            when(ledger.snapshot(any(), eq("6"))).thenReturn(sampleTenantFull("6"));
+            TenantCostStatusRespDTO.Full updated =
+                    realSvc.updateBudgetForOpenApi(42L, 2001L, "2", null, warnOnly, false);
+            assertEquals("6", updated.observedSettingsVersion());
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    @Test
+    void llmBudgetUpdateForOpenApiCoversLimitFieldsValidationAndErrorBranches() throws Exception {
+        var mapper = mock(com.yonagi.verse.modules.budget.infra.mapper.LlmCostBudgetMapper.class);
+        var modelRead = mock(com.yonagi.verse.modules.llm.api.LlmModelReadPort.class);
+        var pricing = mock(com.yonagi.verse.modules.llm.api.PricingConfigurationPort.class);
+        var access = mock(com.yonagi.verse.modules.tenant.api.TenantAccessPort.class);
+        var ledger = mock(com.yonagi.verse.modules.budget.service.LlmCostBudgetLedger.class);
+        var resolver = mock(BudgetPeriodResolver.class);
+        var users = mock(com.yonagi.verse.modules.identity.api.UserDirectoryPort.class);
+
+        var realSvc = new LlmCostBudgetConfigurationService(
+                mapper, modelRead, pricing, access, ledger, resolver, users);
+
+        when(users.lockActiveUserForShare(42L)).thenReturn(java.util.Optional.of(
+                new com.yonagi.verse.modules.identity.api.UserDirectoryPort.UserProfileView(
+                        42L, "alice", "Alice", null, 1, 0, null)));
+        when(mapper.role(2001L, 42L)).thenReturn("ADMIN");
+        when(modelRead.lockActiveService(2001L, 3001L)).thenReturn(true);
+        when(pricing.eligible(2001L, 3001L)).thenReturn(true);
+        when(ledger.ready(any(), any())).thenReturn(true);
+        when(resolver.now()).thenReturn(Instant.parse("2026-12-26T04:00:00Z"));
+        when(resolver.local(any())).thenReturn(LocalDateTime.of(2026, 12, 26, 12, 0));
+        when(access.requireActiveTenant(2001L)).thenReturn(
+                new com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot(
+                        2001L, "Acme", "TEAM", TenantPlanTier.PREMIUM, 1L, 42L, 1, null, null, 1, 1, 1));
+
+        var current = new com.yonagi.verse.modules.budget.infra.entity.LlmCostBudgetDO();
+        current.setId(1L);
+        current.setTenantId(2001L);
+        current.setServiceId(3001L);
+        current.setCostLimitEnabled(false);
+        current.setWarningEnabled(false);
+        current.setWarningThresholdPercent(80);
+        current.setWarningChannels("[]");
+        current.setConfigVersion(3L);
+        when(ledger.lock(2001L, 3001L)).thenReturn(current);
+
+        var fullResp = new LlmCostStatusRespDTO.Full(
+                "3001", "FULL", new CostLimitConfig(true, "1000", "5000", "20000", "4"),
+                new LlmCostStatusRespDTO.Warning(false, false, 80, List.of()), true, "CNY", "Asia/Shanghai",
+                List.of("API_KEY"), "2026-12-26T12:00+08:00", "READY", "AVAILABLE", null, List.of(), List.of());
+        when(ledger.snapshot(any(), eq(true))).thenReturn(fullResp);
+
+        // Full costLimit update (enabled + daily + weekly + monthly) succeeds
+        CostLimitPatch fullLimit = new CostLimitPatch();
+        fullLimit.setEnabled(JsonNodeFactory.instance.booleanNode(true));
+        fullLimit.setDailyLimitFen(JsonNodeFactory.instance.textNode("1000"));
+        fullLimit.setWeeklyLimitFen(JsonNodeFactory.instance.textNode("5000"));
+        fullLimit.setMonthlyLimitFen(JsonNodeFactory.instance.textNode("20000"));
+        assertNotNull(realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", fullLimit, null));
+        verify(mapper).update(any());
+
+        // Stale or null expectedVersion -> VERSION_CONFLICT
+        assertEquals(CostBudgetErrorCodeEnum.VERSION_CONFLICT.code(),
+                assertThrows(ClientException.class,
+                        () -> realSvc.updateForOpenApi(42L, 2001L, 3001L, "2", fullLimit, null)).getErrorCode());
+        assertEquals(CostBudgetErrorCodeEnum.VERSION_CONFLICT.code(),
+                assertThrows(ClientException.class,
+                        () -> realSvc.updateForOpenApi(42L, 2001L, 3001L, null, fullLimit, null)).getErrorCode());
+
+        // Ineligible pricing when enabling limit -> LLM_PRICE_REQUIRED
+        when(pricing.eligible(2001L, 3001L)).thenReturn(false);
+        assertEquals(CostBudgetErrorCodeEnum.LLM_PRICE_REQUIRED.code(),
+                assertThrows(ClientException.class,
+                        () -> realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", fullLimit, null)).getErrorCode());
+        when(pricing.eligible(2001L, 3001L)).thenReturn(true);
+
+        // Enabled with all limits null -> INVALID_CONFIG
+        CostLimitPatch noAmounts = new CostLimitPatch();
+        noAmounts.setEnabled(JsonNodeFactory.instance.booleanNode(true));
+        assertEquals(CostBudgetErrorCodeEnum.INVALID_CONFIG.code(),
+                assertThrows(ClientException.class,
+                        () -> realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", noAmounts, null)).getErrorCode());
+
+        // Ledger not ready -> NOT_READY
+        when(ledger.ready(any(), any())).thenReturn(false);
+        assertEquals(CostBudgetErrorCodeEnum.NOT_READY.code(),
+                assertThrows(ClientException.class,
+                        () -> realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", fullLimit, null)).getErrorCode());
+        when(ledger.ready(any(), any())).thenReturn(true);
+
+        // Explicit warning enabled without channels -> WARNING_INVALID
+        var om = new com.fasterxml.jackson.databind.ObjectMapper();
+        var badWarn = om.readValue("{\"enabled\":true,\"channels\":[]}",
+                com.yonagi.verse.modules.llm.api.CostWarningPatch.class);
+        assertEquals(CostBudgetErrorCodeEnum.WARNING_INVALID.code(),
+                assertThrows(ClientException.class,
+                        () -> realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", fullLimit, badWarn)).getErrorCode());
+
+        // Explicit warning enabled when costLimit disabled -> WARNING_INVALID
+        var warnOn = om.readValue("{\"enabled\":true,\"channels\":[\"IN_APP\"]}",
+                com.yonagi.verse.modules.llm.api.CostWarningPatch.class);
+        assertEquals(CostBudgetErrorCodeEnum.WARNING_INVALID.code(),
+                assertThrows(ClientException.class,
+                        () -> realSvc.updateForOpenApi(42L, 2001L, 3001L, "3", null, warnOn)).getErrorCode());
+    }
+
+    @Test
+    void controllersCoverSummaryViewsPatchValidationAndUserAlertSuccess() throws Exception {
+        // Non-admin tenant summary & LLM summary responses
+        TenantCostStatusRespDTO.Summary tenantSummary = new TenantCostStatusRespDTO.Summary(
+                "2001", "SUMMARY", "LIMITED", "2026-12-27T00:00+08:00", "Asia/Shanghai",
+                "2026-12-26T12:00+08:00",
+                List.of(new ApiKeyCostStatusRespDTO.Hit("TENANT", "DAY", "2026-12-27T00:00+08:00")),
+                "已达限额");
+        when(tenantBudgetService.statusForOpenApi(42L, 2001L)).thenReturn(tenantSummary);
+        mvc.perform(get("/openapi/v1/tenants/2001/cost-status"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.visibility").value("SUMMARY"))
+                .andExpect(jsonPath("$.data.asOf").value("2026-12-26T12:00:00+08:00"))
+                .andExpect(jsonPath("$.data.limits[0].periodEnd").value("2026-12-27T00:00:00+08:00"));
+
+        LlmCostStatusRespDTO.Summary llmSummary = new LlmCostStatusRespDTO.Summary(
+                "3001", "SUMMARY", "LIMITED", "2026-12-27T00:00+08:00", "Asia/Shanghai",
+                "2026-12-26T12:00+08:00",
+                List.of(new ApiKeyCostStatusRespDTO.Hit("LLM", "DAY", "2026-12-27T00:00+08:00")),
+                "模型限额");
+        when(llmBudgetService.status(42L, 2001L, 3001L)).thenReturn(llmSummary);
+        mvc.perform(get("/openapi/v1/tenants/2001/llm-services/3001/cost-status"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.visibility").value("SUMMARY"))
+                .andExpect(jsonPath("$.data.asOf").value("2026-12-26T12:00:00+08:00"));
+
+        // PATCH tenant cost-budget happy path with daily, weekly, and null monthly
+        when(tenantBudgetService.updateBudgetForOpenApi(eq(42L), eq(2001L), eq("2"), any(), any(), eq(true)))
+                .thenReturn(sampleTenantFull("6"));
+        mvc.perform(patch("/openapi/v1/tenants/2001/cost-budget")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedVersion\":\"2\",\"costLimit\":{\"enabled\":true,"
+                                + "\"dailyLimitFen\":\"1000\",\"weeklyLimitFen\":\"5000\",\"monthlyLimitFen\":null},"
+                                + "\"acknowledgeImmediateLimit\":true}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.observedSettingsVersion").value("6"));
+
+        // PATCH tenant cost-budget invalid DTO shapes -> 400
+        for (String invalidJson : List.of(
+                "{\"expectedVersion\":\"2\",\"costLimit\":{\"enabled\":\"yes\"}}",
+                "{\"expectedVersion\":\"2\",\"costLimit\":{\"dailyLimitFen\":\"abc\"}}",
+                "{\"expectedVersion\":\"2\",\"costLimit\":{\"weeklyLimitFen\":\"0\"}}",
+                "{\"expectedVersion\":\"2\",\"costLimit\":{\"monthlyLimitFen\":\"999999999999999999999\"}}",
+                "{\"expectedVersion\":\"2\",\"costLimit\":null}",
+                "{\"expectedVersion\":\"2\",\"costWarning\":null}"
+        )) {
+            mvc.perform(patch("/openapi/v1/tenants/2001/cost-budget")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(invalidJson))
+                    .andExpect(status().isBadRequest());
+        }
+
+        // PATCH LLM cost-budget with costLimit (daily/weekly null) + null rejections
+        LlmCostStatusRespDTO.Full llmFull = new LlmCostStatusRespDTO.Full(
+                "3001", "FULL", new CostLimitConfig(true, "1000", null, null, "2"),
+                new LlmCostStatusRespDTO.Warning(false, false, 80, List.of()), true, "CNY", "Asia/Shanghai",
+                List.of("API_KEY"), "2026-12-26T12:00+08:00", "READY", "AVAILABLE", null, List.of(), List.of());
+        when(llmBudgetService.updateForOpenApi(eq(42L), eq(2001L), eq(3001L), eq("1"), any(), eq(null)))
+                .thenReturn(llmFull);
+        mvc.perform(patch("/openapi/v1/tenants/2001/llm-services/3001/cost-budget")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedVersion\":\"1\",\"costLimit\":{\"enabled\":true,"
+                                + "\"dailyLimitFen\":\"1000\",\"weeklyLimitFen\":null}}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.serviceId").value("3001"));
+
+        mvc.perform(patch("/openapi/v1/tenants/2001/llm-services/3001/cost-budget")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedVersion\":\"1\",\"costLimit\":null}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(CostBudgetErrorCodeEnum.INVALID_CONFIG.code()));
+        mvc.perform(patch("/openapi/v1/tenants/2001/llm-services/3001/cost-budget")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedVersion\":\"1\",\"costWarning\":null}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(CostBudgetErrorCodeEnum.WARNING_INVALID.code()));
+
+        // PUT /openapi/v1/users/me/cost-alert happy path with periods normalization
+        UserCostAlertSettingsRespDTO savedAlert = new UserCostAlertSettingsRespDTO(
+                new UserCostAlertSettingsRespDTO.Settings("2",
+                        new UserCostAlertSettingsRespDTO.PeriodSettings(true, "1000"),
+                        new UserCostAlertSettingsRespDTO.PeriodSettings(false, null),
+                        List.of("IN_APP")),
+                "CNY", "Asia/Shanghai", "2026-12-26", "2026-12-26T12:00+08:00", "READY",
+                "2026-12-26T12:01+08:00", 0L,
+                List.of(new UserCostAlertSettingsRespDTO.PeriodUsage(
+                        "DAY", "2026-12-26T00:00+08:00", "2026-12-27T00:00+08:00",
+                        true, "1000", "200", "0", true, "OK", "2026-12-26T10:00+08:00")),
+                List.of());
+        when(userAlertSettingsService.replace(eq(42L), any())).thenReturn(savedAlert);
+        mvc.perform(put("/openapi/v1/users/me/cost-alert")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedVersion\":\"1\",\"daily\":{\"enabled\":true,\"thresholdFen\":\"1000\"},"
+                                + "\"weekly\":{\"enabled\":false,\"thresholdFen\":null},\"channels\":[\"IN_APP\"]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.periods[0].periodStart").value("2026-12-26T00:00:00+08:00"))
+                .andExpect(jsonPath("$.data.periods[0].triggeredAt").value("2026-12-26T10:00:00+08:00"));
+    }
+
     private TenantCostStatusRespDTO.Full sampleTenantFull(String settingsVersion) {
+        return sampleTenantFullWithState(settingsVersion, "AVAILABLE");
+    }
+
+    private TenantCostStatusRespDTO.Full sampleTenantFullWithState(String settingsVersion, String budgetState) {
         return new TenantCostStatusRespDTO.Full(
                 "2001", "FULL", settingsVersion,
                 new CostLimitConfig(true, null, null, "10000", "3"),
                 new LlmCostStatusRespDTO.Warning(false, false, 80, List.of()),
                 "CNY", "Asia/Shanghai", List.of("API_KEY", "PLAYGROUND"),
-                "2026-12-26T12:00+08:00", "READY", "AVAILABLE", null,
+                "2026-12-26T12:00+08:00", "READY", budgetState, null,
                 List.of(new ApiKeyCostStatusRespDTO.PeriodStatus(
                         "MONTH", "2026-12-01T00:00+08:00", "2027-01-01T00:00+08:00",
                         "10000", "500", "9500", false, false, "10", "0", "0", "0")),

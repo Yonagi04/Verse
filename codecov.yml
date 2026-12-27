@@ -39,6 +39,7 @@ ignore:
   - "src/main/java/com/yonagi/verse/modules/*/infra/mapper/**"
   - "src/main/java/com/yonagi/verse/modules/*/infra/projection/**"
   - "src/main/java/com/yonagi/verse/modules/*/web/dto/**"
+  - "src/main/java/com/yonagi/verse/modules/*/web/openapi/dto/**"
   # 模块内薄适配器与 MQ/Redis 限流基础设施（保留 skillhub/infra/adapter/validation/** 纯校验策略）
   - "src/main/java/com/yonagi/verse/modules/*/infra/adapter/*.java"
   - "src/main/java/com/yonagi/verse/modules/*/infra/messaging/**"

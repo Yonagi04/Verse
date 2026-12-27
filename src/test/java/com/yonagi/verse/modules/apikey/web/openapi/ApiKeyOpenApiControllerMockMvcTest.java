@@ -100,22 +100,30 @@ class ApiKeyOpenApiControllerMockMvcTest {
         expired.setExpiresAt(Date.from(Instant.parse("2026-12-10T00:00:00Z")));
         expired.setCreateTime(Date.from(Instant.parse("2026-11-01T00:00:00Z")));
 
+        ApiKeyListRespDTO revoked = new ApiKeyListRespDTO();
+        revoked.setApiKeyId(9003L);
+        revoked.setName("revoked-bot");
+        revoked.setKeyPrefix("sk_revoked");
+        revoked.setStatus(0);
+        revoked.setCreateTime(Date.from(Instant.parse("2026-11-02T00:00:00Z")));
+
         when(apiKeyService.listApiKeys(100L, 2001L, 1, 20))
-                .thenReturn(new ApiKeyPageRespDTO(List.of(active, expired), 2L, 1L, 1, 20));
+                .thenReturn(new ApiKeyPageRespDTO(List.of(active, expired, revoked), 3L, 1L, 1, 20));
 
         mvc.perform(get("/openapi/v1/tenants/2001/api-keys"))
                 .andExpect(status().isOk())
                 .andExpect(header().exists(OpenApiRequestIds.HEADER_NAME))
                 .andExpect(jsonPath("$.code").value("0"))
                 .andExpect(jsonPath("$.requestId").isNotEmpty())
-                .andExpect(jsonPath("$.data.total").value(2))
+                .andExpect(jsonPath("$.data.total").value(3))
                 .andExpect(jsonPath("$.data.items[0].apiKeyId").value("9001"))
                 .andExpect(jsonPath("$.data.items[0].status").value("ACTIVE"))
                 .andExpect(jsonPath("$.data.items[0].lastUsedAt").value("2026-12-24T09:00:00+08:00"))
                 .andExpect(jsonPath("$.data.items[0].expiresAt").value("2027-01-01T08:00:00+08:00"))
                 .andExpect(jsonPath("$.data.items[0].createdAt").value("2026-12-01T10:30:00+08:00"))
                 .andExpect(jsonPath("$.data.items[1].apiKeyId").value("9002"))
-                .andExpect(jsonPath("$.data.items[1].status").value("EXPIRED"));
+                .andExpect(jsonPath("$.data.items[1].status").value("EXPIRED"))
+                .andExpect(jsonPath("$.data.items[2].status").value("REVOKED"));
 
         // 超出最大分页上限拒绝
         mvc.perform(get("/openapi/v1/tenants/2001/api-keys").param("size", "101"))
@@ -155,6 +163,19 @@ class ApiKeyOpenApiControllerMockMvcTest {
         dto.setApiKeyId("9010");
         dto.setApiKey("sk_secret_plain_value_123456");
         assertFalse(dto.toString().contains("sk_secret_plain_value_123456"));
+
+        // Blank createKeyMessage falls back to default security notice
+        ApiKeyRespDTO noNotice = new ApiKeyRespDTO();
+        noNotice.setApiKeyId(9011L);
+        noNotice.setName("default-notice-key");
+        noNotice.setApiKey("sk_default_notice_value");
+        noNotice.setCreateKeyMessage("   ");
+        when(apiKeyService.createApiKey(eq(100L), eq(2001L), any())).thenReturn(noNotice);
+        mvc.perform(post("/openapi/v1/tenants/2001/api-keys")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"default-notice-key\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.securityNotice").isNotEmpty());
 
         // 过去时间不加 @Future，交由 Service 返回精确领域码 A000600
         when(apiKeyService.createApiKey(eq(100L), eq(2001L), any()))

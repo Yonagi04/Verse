@@ -335,6 +335,79 @@ class LlmOpenApiSecurityHardeningTest {
         ClientException missing = assertThrows(ClientException.class,
                 () -> manageService.enableLlmService(1L, 2L, 3L));
         assertEquals(LlmManageErrorCodeEnum.LLM_SERVICE_IS_NOT_EXIST.code(), missing.getErrorCode());
+
+        // 6. 并发启用竞态复查发现已被启用 -> 409 LLM_HAS_BEEN_ENABLED
+        when(llmServiceMapper.selectOne(any())).thenReturn(disabled, existingService(1, "enc-existing"));
+        when(llmServiceMapper.update(any(Wrapper.class))).thenReturn(0);
+        assertEquals(LlmManageErrorCodeEnum.LLM_HAS_BEEN_ENABLED.code(),
+                assertThrows(ClientException.class, () -> manageService.enableLlmService(1L, 2L, 3L)).getErrorCode());
+
+        // 7. 并发停用竞态复查发现记录已删除 -> 404 LLM_SERVICE_IS_NOT_EXIST
+        when(llmServiceMapper.selectOne(any())).thenReturn(enabled, (LlmServiceDO) null);
+        when(llmServiceMapper.update(any(Wrapper.class))).thenReturn(0);
+        assertEquals(LlmManageErrorCodeEnum.LLM_SERVICE_IS_NOT_EXIST.code(),
+                assertThrows(ClientException.class, () -> manageService.disableLlmService(1L, 2L, 3L)).getErrorCode());
+
+        // 8. 停用时账号已注销 -> USER_ACCOUNT_CLOSED；非法角色名 -> TENANT_PERMISSION_DENIED
+        when(userDirectory.lockActiveUserForShare(1L)).thenReturn(Optional.empty());
+        assertEquals(UserErrorCodeEnum.USER_ACCOUNT_CLOSED.code(),
+                assertThrows(ClientException.class, () -> manageService.disableLlmService(1L, 2L, 3L)).getErrorCode());
+
+        when(tenantAccess.requireMembership(21L, 2L)).thenReturn(new TenantMembershipSnapshot(21L, 2L, "BOGUS_ROLE"));
+        assertEquals(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED.code(),
+                assertThrows(ClientException.class, () -> manageService.disableLlmService(21L, 2L, 3L)).getErrorCode());
+        when(tenantAccess.requireMembership(22L, 2L)).thenReturn(null);
+        assertEquals(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED.code(),
+                assertThrows(ClientException.class, () -> manageService.disableLlmService(22L, 2L, 3L)).getErrorCode());
+    }
+
+    @Test
+    void updateForOpenApiCoversClosedUserMissingAfterLockPlainKeyOverrideAndNullKey() {
+        // 1. 更新时账号已注销 -> USER_ACCOUNT_CLOSED
+        LlmServiceUpdateReqDTO req = new LlmServiceUpdateReqDTO();
+        req.setDescription("x");
+        when(userDirectory.lockActiveUserForShare(1L)).thenReturn(Optional.empty());
+        assertEquals(UserErrorCodeEnum.USER_ACCOUNT_CLOSED.code(),
+                assertThrows(ClientException.class, () -> manageService.updateLlmServiceForOpenApi(1L, 2L, 3L, req))
+                        .getErrorCode());
+
+        // 2. 更新落库后二次重查为空 -> LLM_SERVICE_IS_NOT_EXIST
+        when(userDirectory.lockActiveUserForShare(1L)).thenReturn(Optional.of(
+                new UserDirectoryPort.UserProfileView(1L, "alice", "Alice", null, 1, 0, 2L)));
+        LlmServiceDO before = existingService(1, "enc-existing");
+        when(llmServiceMapper.lockByServiceId(2L, 3L)).thenReturn(3L);
+        when(llmServiceMapper.selectOne(any())).thenReturn(before, (LlmServiceDO) null);
+        when(llmServiceMapper.update(any(Wrapper.class))).thenReturn(1);
+        assertEquals(LlmManageErrorCodeEnum.LLM_SERVICE_IS_NOT_EXIST.code(),
+                assertThrows(ClientException.class, () -> manageService.updateLlmServiceForOpenApi(1L, 2L, 3L, req))
+                        .getErrorCode());
+
+        // 3. 更新传入新明文 apiKey 时直接脱敏新密钥而不解密旧密文
+        LlmServiceDO afterWithNewKey = existingService(1, "enc-new");
+        when(aesUtil.encrypt("sk-brand-new-123456")).thenReturn("enc-new");
+        when(llmServiceMapper.selectOne(any())).thenReturn(before, afterWithNewKey);
+        when(capabilityMapper.selectList(any())).thenReturn(List.of());
+        when(metadataService.tags(3L)).thenReturn(List.of());
+        LlmServiceUpdateReqDTO keyChangeReq = new LlmServiceUpdateReqDTO();
+        keyChangeReq.setApiKey("sk-brand-new-123456");
+        LlmServiceInfoRespDTO updated = manageService.updateLlmServiceForOpenApi(1L, 2L, 3L, keyChangeReq);
+        assertNotNull(updated.getApiKey());
+        assertFalse(updated.getApiKey().contains("sk-brand-new-123456"));
+
+        // 4. 无密钥服务（apiKey == null）更新返回 null apiKey
+        LlmServiceDO noKeyBefore = existingService(1, null);
+        LlmServiceDO noKeyAfter = existingService(1, null);
+        when(llmServiceMapper.selectOne(any())).thenReturn(noKeyBefore, noKeyAfter);
+        LlmServiceInfoRespDTO noKeyDetail = manageService.updateLlmServiceForOpenApi(1L, 2L, 3L, req);
+        assertNull(noKeyDetail.getApiKey());
+
+        // 5. 创建时操作人 username == null 回退为 "已注销用户"
+        when(userDirectory.lockActiveUserForShare(1L)).thenReturn(Optional.of(
+                new UserDirectoryPort.UserProfileView(1L, null, null, null, 1, 0, 2L)));
+        when(llmServiceMapper.selectCount(any())).thenReturn(0L);
+        when(llmServiceMapper.insert(any(LlmServiceDO.class))).thenReturn(1);
+        LlmServiceInfoRespDTO created = manageService.addLlmServiceForOpenApi(1L, 2L, sampleAddRequest());
+        assertEquals("已注销用户", created.getCreatedByUsername());
     }
 
     @Test
@@ -409,6 +482,32 @@ class LlmOpenApiSecurityHardeningTest {
         when(auditMapper.selectPage(any(), any())).thenReturn(new Page<>(1, 20, 0));
         var listResp = auditService.listAudit(statelessAdmin, 2L, 1, 20, 999L);
         assertEquals(0L, listResp.getTotal());
+
+        // 5. LlmAuditAccessPolicy 防御分支：无效角色抛 TENANT_CONTEXT_MISMATCH，contributeParameters 边界早退与空白角色
+        when(auditTenantAccess.requireMembership(100L, 2L))
+                .thenReturn(new TenantMembershipSnapshot(100L, 2L, "INVALID_ROLE"));
+        assertEquals(TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH.code(),
+                assertThrows(ClientException.class, () -> policy.requireAuditAccess(statelessAdmin, 2L))
+                        .getErrorCode());
+        when(auditTenantAccess.requireMembership(100L, 2L)).thenReturn(null);
+        assertEquals(TenantErrorCodeEnum.TENANT_CONTEXT_MISMATCH.code(),
+                assertThrows(ClientException.class, () -> policy.requireAuditAccess(statelessAdmin, 2L))
+                        .getErrorCode());
+
+        List<Object> skipped = new ArrayList<>();
+        policy.contributeParameters(skipped, null);
+        policy.contributeParameters(skipped, new Object[]{statelessAdmin});
+        policy.contributeParameters(skipped, new Object[]{"not-ctx", 2L});
+        policy.contributeParameters(skipped, new Object[]{new UserContext().setUserId(100L).setRole("ADMIN"), 2L});
+        policy.contributeParameters(skipped, new Object[]{new UserContext(), 2L});
+        policy.contributeParameters(skipped, new Object[]{statelessAdmin, "not-long"});
+        assertTrue(skipped.isEmpty());
+
+        when(auditTenantAccess.requireMembership(100L, 2L))
+                .thenReturn(new TenantMembershipSnapshot(100L, 2L, "  "));
+        List<Object> blankParams = new ArrayList<>();
+        policy.contributeParameters(blankParams, new Object[]{statelessAdmin, 2L});
+        assertEquals(List.of(Map.of("resolvedRole", "NONE")), blankParams);
     }
 
     private LlmServiceAddReqDTO sampleAddRequest() {

@@ -181,7 +181,11 @@ class TenantOpenApiControllersMockMvcTest {
                 .andExpect(jsonPath("$.data.auditEnabled").value(false));
         verify(tenantCrudService).patchTenantProfile(100L, 2002L, false, null, true, null);
 
-        // #5 GET /openapi/v1/tenants/{tenantId}/overview
+        // #5 GET /openapi/v1/tenants/{tenantId}/overview (including recentActivities timestamp normalization)
+        TenantOverviewRespDTO.Activity actItem = new TenantOverviewRespDTO.Activity();
+        actItem.setType("MEMBER_JOINED");
+        actItem.setTitle("Alice joined");
+        actItem.setOccurredAt("2026-12-25T02:30:00Z");
         TenantOverviewRespDTO.Detail overview = new TenantOverviewRespDTO.Detail();
         overview.setTenantId(2002L);
         overview.setMemberCount(5L);
@@ -191,12 +195,14 @@ class TenantOpenApiControllersMockMvcTest {
         overview.setTo("2026-12-25T00:00:00Z");
         overview.setUpdatedAt("2026-12-25T03:00:00Z");
         overview.setDataDelayMinutes(5);
+        overview.setRecentActivities(List.of(actItem));
         when(tenantOverviewService.detail(100L, 2002L)).thenReturn(overview);
         mvc.perform(get("/openapi/v1/tenants/2002/overview"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.tenantId").value("2002"))
                 .andExpect(jsonPath("$.data.from").value("2026-11-25T08:00:00+08:00"))
-                .andExpect(jsonPath("$.data.updatedAt").value("2026-12-25T11:00:00+08:00"));
+                .andExpect(jsonPath("$.data.updatedAt").value("2026-12-25T11:00:00+08:00"))
+                .andExpect(jsonPath("$.data.recentActivities[0].occurredAt").value("2026-12-25T10:30:00+08:00"));
 
         // #6 POST /openapi/v1/tenants/{tenantId}/notifications -> 201 Created + 400 validation
         when(tenantCrudService.sendNotificationInTenant(eq(100L), eq(2002L), any())).thenReturn(Boolean.TRUE);
@@ -357,6 +363,20 @@ class TenantOpenApiControllersMockMvcTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.requestId").value("601"))
                 .andExpect(jsonPath("$.data.status").value("REJECTED"));
+
+        // Reject with explicit reviewComment JSON payload
+        mvc.perform(post("/openapi/v1/tenants/2002/join-requests/601/reject")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reviewComment\":\"信息不完整\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("REJECTED"));
+
+        // Invite creation with explicit empty JSON object (expiresAt == null)
+        mvc.perform(post("/openapi/v1/tenants/2002/invites")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.inviteId").value("502"));
     }
 
     @Test

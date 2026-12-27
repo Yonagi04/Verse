@@ -42,4 +42,28 @@ class OpenApiClientIpResolverTest {
         assertTrue(resolved.length() <= OpenApiClientIpResolver.MAX_IP_LENGTH);
         assertTrue(!resolved.contains("\r") && !resolved.contains("\n"));
     }
+
+    @Test
+    void handlesNullRequestBlankHeadersInvalidForwardedTextDelCharAndEmptyFallback() {
+        assertEquals("unknown", OpenApiClientIpResolver.resolve(null));
+
+        // Blank X-Forwarded-For and non-IP X-Real-IP fall back to remoteAddr
+        MockHttpServletRequest nonIp = new MockHttpServletRequest();
+        nonIp.addHeader("X-Forwarded-For", "   ");
+        nonIp.addHeader("X-Real-IP", "not-an-ip-address");
+        nonIp.setRemoteAddr("198.51.100.2");
+        assertEquals("198.51.100.2", OpenApiClientIpResolver.resolve(nonIp));
+
+        // Malformed brackets and DEL (0x7F) control char rejected
+        MockHttpServletRequest malformedBrackets = new MockHttpServletRequest();
+        malformedBrackets.addHeader("X-Forwarded-For", "[]");
+        malformedBrackets.addHeader("X-Real-IP", "1.2.3.4\u007F");
+        malformedBrackets.setRemoteAddr("  \t\u007F  ");
+        assertEquals("unknown", OpenApiClientIpResolver.resolve(malformedBrackets));
+
+        // Null/blank remoteAddr falls back to unknown
+        MockHttpServletRequest emptyRemote = new MockHttpServletRequest();
+        emptyRemote.setRemoteAddr("");
+        assertEquals("unknown", OpenApiClientIpResolver.resolve(emptyRemote));
+    }
 }

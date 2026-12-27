@@ -232,10 +232,39 @@ class OpenApiKeyAuthenticatorTest {
         ServerException nullEx = assertThrows(ServerException.class, () -> limiter.acquire(503L, false));
         assertEquals(OpenApiGatewayErrorCode.OPENAPI_AUTH_UNAVAILABLE.code(), nullEx.getErrorCode());
 
+        // Short Lua response (< 3 elements) -> fail closed UNAVAILABLE
+        when(redis.execute(any(RedisScript.class), eq(List.of(RedisKeyConstant.OPENAPI_RATE_LIMIT_KEY + "read:504")),
+                eq("120"), eq("60"))).thenReturn(List.of(1L, 1L));
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_AUTH_UNAVAILABLE.code(),
+                assertThrows(ServerException.class, () -> limiter.acquire(504L, false)).getErrorCode());
+
+        // String-serialized Lua numbers parsed safely & null meterRegistry tolerated
+        OpenApiRateLimiter noMetricLimiter = new OpenApiRateLimiter(redis, props, null);
+        when(redis.execute(any(RedisScript.class), eq(List.of(RedisKeyConstant.OPENAPI_RATE_LIMIT_KEY + "read:505")),
+                eq("120"), eq("60"))).thenReturn(List.of("1", "5", "45"));
+        OpenApiRateLimiter.AcquireResult parsedStr = noMetricLimiter.acquire(505L, false);
+        assertTrue(parsedStr.allowed());
+        assertEquals(115, parsedStr.rateLimit().remaining());
+        assertEquals(45L, parsedStr.rateLimit().resetSeconds());
+
         assertEquals(1.0, metrics.counter("verse.openapi.ratelimit.total", "bucket", "read", "outcome", "allowed").count());
         assertEquals(1.0, metrics.counter("verse.openapi.ratelimit.total", "bucket", "write", "outcome", "rejected").count());
         assertEquals(1.0, metrics.counter("verse.openapi.ratelimit.total", "bucket", "write", "outcome", "unavailable").count());
-        assertEquals(1.0, metrics.counter("verse.openapi.ratelimit.total", "bucket", "read", "outcome", "unavailable").count());
+        assertEquals(2.0, metrics.counter("verse.openapi.ratelimit.total",
+                "bucket", "read", "outcome", "unavailable").count());
+    }
+
+    @Test
+    void missingAuthStateInDbReturnsInvalidWithNullMetadata() {
+        stubCacheRead(1009L);
+        when(openApiKeyMapper.selectAuthState(1009L, KEY_HASH)).thenReturn(null);
+
+        OpenApiKeyAuthPort.AuthResult result = authenticator.authenticate(VALID_TOKEN, false, "10.0.0.1");
+
+        assertEquals(OpenApiKeyAuthPort.Outcome.INVALID, result.outcome());
+        assertEquals(1009L, result.openApiKeyId());
+        assertNull(result.userId());
+        assertNull(result.keyPrefix());
     }
 
     @Test

@@ -25,14 +25,19 @@ import io.swagger.v3.oas.models.media.Schema;
 import io.swagger.v3.oas.models.responses.ApiResponse;
 import io.swagger.v3.oas.models.responses.ApiResponses;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.method.HandlerMethod;
 
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -151,6 +156,86 @@ class OpenApiSpecCustomizerTest {
         assertEquals("string", props.get("channels").getItems().getType());
     }
 
+    @Test
+    void coversCustomizerSummaryTruncationResponseStatusTagInferenceRateBucketsAndConverterEdges() throws Exception {
+        // 1. Long summary (>48 chars) with blank description -> preserves full description and extracts short title
+        TenantMemberOpenApiController memberCtrl = new TenantMemberOpenApiController();
+        Operation longSummaryOp = new Operation()
+                .summary("这是一个非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常长的接口摘要标题。补充详细说明")
+                .responses(new ApiResponses().addApiResponse("200", new ApiResponse().description("OK")));
+        customizer.customize(longSummaryOp,
+                new HandlerMethod(memberCtrl, TenantMemberOpenApiController.class.getMethod("accepted")));
+        assertEquals(List.of("租户成员与审批"), longSummaryOp.getTags());
+        assertEquals("这是一个非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常长的接口摘要标题",
+                longSummaryOp.getSummary());
+        assertTrue(longSummaryOp.getDescription().contains("补充详细说明"));
+        assertNotNull(longSummaryOp.getResponses().get("202"));
+        assertNull(longSummaryOp.getResponses().get("200"));
+
+        // Trailing period stripped; @ResponseStatus(200) and existing target response stay unchanged
+        TenantGovernanceOpenApiController govCtrl = new TenantGovernanceOpenApiController();
+        Operation govOp = new Operation()
+                .description("查询租户套餐详情.")
+                .responses(new ApiResponses().addApiResponse("200", new ApiResponse().description("OK")));
+        customizer.customize(govOp,
+                new HandlerMethod(govCtrl, TenantGovernanceOpenApiController.class.getMethod("headCheck")));
+        assertEquals(List.of("租户设置与套餐"), govOp.getTags());
+        assertEquals("查询租户套餐详情", govOp.getSummary());
+        assertEquals("READ", govOp.getExtensions().get("x-verse-rate-bucket"));
+        assertNotNull(govOp.getResponses().get("200"));
+
+        TenantOpenApiController coreCtrl = new TenantOpenApiController();
+        Operation optionsOp = new Operation()
+                .responses(new ApiResponses()
+                        .addApiResponse("200", new ApiResponse().description("OK"))
+                        .addApiResponse("201", new ApiResponse().description("Already Created")));
+        customizer.customize(optionsOp,
+                new HandlerMethod(coreCtrl, TenantOpenApiController.class.getMethod("optionsCheck")));
+        assertEquals(List.of("租户管理"), optionsOp.getTags());
+        assertEquals("READ", optionsOp.getExtensions().get("x-verse-rate-bucket"));
+
+        Operation noMethodOp = new Operation();
+        customizer.customize(noMethodOp,
+                new HandlerMethod(coreCtrl, TenantOpenApiController.class.getMethod("anyMethod")));
+        assertEquals("WRITE", noMethodOp.getExtensions().get("x-verse-rate-bucket"));
+
+        // Missing @OpenApiAccess on @OpenApiEndpoint skips access extensions
+        Operation unannotatedOp = new Operation();
+        customizer.customize(unannotatedOp,
+                new HandlerMethod(coreCtrl, TenantOpenApiController.class.getMethod("noAccess")));
+        assertNull(unannotatedOp.getExtensions());
+
+        // Property customizer null / non-ToStringSerializer pass-through
+        assertNull(customizer.customize((Schema<?>) null, (AnnotatedType) null));
+        IntegerSchema untouched = new IntegerSchema();
+        untouched.setFormat("int64");
+        Schema<?> plainRes = customizer.customize(untouched, new AnnotatedType(Long.class).ctxAnnotations(null));
+        assertEquals("integer", plainRes.getType());
+        Schema<?> nonToString = customizer.customize(untouched,
+                new AnnotatedType(Long.class).ctxAnnotations(SamplePlainHolder.class.getDeclaredField("id")
+                        .getAnnotations()));
+        assertEquals("integer", nonToString.getType());
+
+        // 2. OpenApiSealedModelConverter: Long/generic Collection/inherited field/explicit @JsonSetter/edge cases
+        ModelConverters converters = new ModelConverters();
+        converters.addConverter(new ModelResolver(
+                new ObjectMapper(), OpenApiSpecConfig.createNestedAwareTypeNameResolver()));
+        converters.addConverter(new OpenApiSealedModelConverter());
+
+        ResolvedSchema extended = converters.resolveAsResolvedSchema(new AnnotatedType(ExtendedStrictPatch.class));
+        @SuppressWarnings("rawtypes")
+        Map<String, Schema> props = extended.schema.getProperties();
+        assertEquals("integer", props.get("maxTokens").getType());
+        assertEquals("int64", props.get("maxTokens").getFormat());
+        assertEquals("array", props.get("numbers").getType());
+        assertNull(props.get("numbers").getItems().getType());
+        assertEquals("string", props.get("inheritedName").getType());
+
+        OpenApiSealedModelConverter directConverter = new OpenApiSealedModelConverter();
+        assertNull(directConverter.resolve(null, null, Collections.emptyIterator()));
+        assertNull(directConverter.resolve(new AnnotatedType(String.class), null, Collections.emptyIterator()));
+    }
+
     @OpenApiEndpoint
     static class SampleTenantOpenApiController {
 
@@ -240,6 +325,100 @@ class OpenApiSpecCustomizerTest {
         @JsonSetter
         public void setChannels(JsonNode node) {
             this.channels = List.of();
+        }
+    }
+
+    @OpenApiEndpoint
+    static class TenantMemberOpenApiController {
+        @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
+        @ResponseStatus(HttpStatus.ACCEPTED)
+        @PostMapping("/openapi/v1/tenants/{tenantId}/members")
+        public Result<String> accepted() {
+            return null;
+        }
+    }
+
+    @OpenApiEndpoint
+    static class TenantGovernanceOpenApiController {
+        @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_READ, tenantScope = OpenApiTenantScopeMode.PATH_TENANT)
+        @ResponseStatus(HttpStatus.OK)
+        @RequestMapping(value = "/openapi/v1/tenants/{tenantId}/plan", method = RequestMethod.HEAD)
+        public Result<String> headCheck() {
+            return null;
+        }
+    }
+
+    @OpenApiEndpoint
+    static class TenantOpenApiController {
+        @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_READ, tenantScope = OpenApiTenantScopeMode.FILTERED_TENANT_LIST)
+        @RequestMapping(value = "/openapi/v1/tenants", method = RequestMethod.OPTIONS)
+        public ResponseEntity<Result<String>> optionsCheck() {
+            return null;
+        }
+
+        @OpenApiAccess(scope = OpenApiScopeEnum.TENANT_WRITE, tenantScope = OpenApiTenantScopeMode.ACCOUNT_UNSCOPED)
+        @RequestMapping("/openapi/v1/tenants/any")
+        public Result<String> anyMethod() {
+            return null;
+        }
+
+        @GetMapping("/openapi/v1/tenants/no-access")
+        public Result<String> noAccess() {
+            return null;
+        }
+    }
+
+    static class SamplePlainHolder {
+        @SuppressWarnings("unused")
+        private Long id;
+    }
+
+    static class BasePatch {
+        private String inheritedName;
+
+        public String getInheritedName() {
+            return inheritedName;
+        }
+    }
+
+    static class ExtendedStrictPatch extends BasePatch {
+        private Long maxTokens;
+        private List<Integer> numbers;
+
+        public Long getMaxTokens() {
+            return maxTokens;
+        }
+
+        public List<Integer> getNumbers() {
+            return numbers;
+        }
+
+        public String getVirtualProp() {
+            return "v";
+        }
+
+        @JsonSetter("maxTokens")
+        public void assignMaxTokens(JsonNode node) {
+            this.maxTokens = node == null ? null : node.longValue();
+        }
+
+        @JsonSetter
+        public void setNumbers(JsonNode node) {
+            this.numbers = List.of();
+        }
+
+        @JsonSetter
+        public void setInheritedName(JsonNode node) {
+            // inherits field from BasePatch
+        }
+
+        @JsonSetter
+        public void setVirtualProp(JsonNode node) {
+            // no backing field -> findField returns null
+        }
+
+        public void nonAnnotatedJsonNodeSetter(JsonNode node) {
+            // intentionally missing @JsonSetter
         }
     }
 }

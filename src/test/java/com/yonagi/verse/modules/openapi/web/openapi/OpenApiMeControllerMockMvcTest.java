@@ -26,6 +26,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import java.time.LocalDateTime;
 import java.util.List;
 
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -118,6 +119,45 @@ class OpenApiMeControllerMockMvcTest {
         mvc.perform(get("/openapi/v1/users/me"))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value(OpenApiGatewayErrorCode.OPENAPI_KEY_INVALID.code()));
+
+        // Missing key row -> 401 A002301
+        when(openApiKeyMapper.selectOwnedKey(9001L, 42L)).thenReturn(null);
+        mvc.perform(get("/openapi/v1/users/me"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(OpenApiGatewayErrorCode.OPENAPI_KEY_INVALID.code()));
+
+        // Corrupt scopes JSON on active key -> fail-closed 401 A002301
+        OpenApiKeyDO corrupt = activeKey();
+        corrupt.setScopesJson("[]");
+        when(openApiKeyMapper.selectOwnedKey(9001L, 42L)).thenReturn(corrupt);
+        mvc.perform(get("/openapi/v1/users/me"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(OpenApiGatewayErrorCode.OPENAPI_KEY_INVALID.code()));
+
+        // Missing openApiKeyId in context -> 401 A002301
+        UserContextHolder.set(new UserContext()
+                .setUserId(42L)
+                .setUsername("alice")
+                .setAuthType(AuthTypeEnum.OPENAPI_KEY));
+        mvc.perform(get("/openapi/v1/users/me"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(OpenApiGatewayErrorCode.OPENAPI_KEY_INVALID.code()));
+
+        // Never-expiring key (expiresAt == null) succeeds & unrelated error code falls through contributor
+        UserContextHolder.set(new UserContext()
+                .setUserId(42L)
+                .setUsername("alice")
+                .setAuthType(AuthTypeEnum.OPENAPI_KEY)
+                .setOpenApiKeyId(9001L));
+        OpenApiKeyDO neverExpire = activeKey();
+        neverExpire.setExpiresAt(null);
+        when(openApiKeyMapper.selectOwnedKey(9001L, 42L)).thenReturn(neverExpire);
+        doReturn(new UserMaskedProfilePort.MaskedUserProfileView(
+                null, "alice", "Alice", null, null, null, null, null, null))
+                .when(maskedProfilePort).getMaskedProfile(42L);
+        mvc.perform(get("/openapi/v1/users/me"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.apiKey.expiresAt").doesNotExist());
     }
 
     private OpenApiKeyDO activeKey() {

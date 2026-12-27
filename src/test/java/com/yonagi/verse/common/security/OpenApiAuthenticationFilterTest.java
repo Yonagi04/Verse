@@ -185,6 +185,91 @@ class OpenApiAuthenticationFilterTest {
     }
 
     @Test
+    void handlesUserInactiveInvalidUnavailableNullResultHeadOptionsAndNonBearerAuth() throws Exception {
+        OpenApiKeyAuthPort authPort = mock(OpenApiKeyAuthPort.class);
+        OpenApiAuthenticationFilter filter = new OpenApiAuthenticationFilter(authPort, null, true);
+
+        // Non-Bearer Authorization header -> 401 OPENAPI_KEY_MISSING
+        MockHttpServletRequest basicReq = new MockHttpServletRequest("GET", "/openapi/v1/tenants");
+        basicReq.setServletPath("/openapi/v1/tenants");
+        basicReq.addHeader("Authorization", "Basic dXNlcjpwYXNz");
+        MockHttpServletResponse basicResp = new MockHttpServletResponse();
+        filter.doFilter(basicReq, basicResp, (r, s) -> {});
+        assertEquals(401, basicResp.getStatus());
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_KEY_MISSING.code(),
+                JSON.parseObject(basicResp.getContentAsString()).getString("code"));
+
+        // USER_INACTIVE -> 401 OPENAPI_KEY_INVALID
+        when(authPort.authenticate(eq(VALID_KEY), eq(false), anyString()))
+                .thenReturn(OpenApiKeyAuthPort.AuthResult.failure(
+                        OpenApiKeyAuthPort.Outcome.USER_INACTIVE, 501L, 10L, "vok_aaaaaa"));
+        MockHttpServletResponse inactiveResp = new MockHttpServletResponse();
+        filter.doFilter(openApiRequest("HEAD", "/openapi/v1/tenants", VALID_KEY), inactiveResp, (r, s) -> {});
+        assertEquals(401, inactiveResp.getStatus());
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_KEY_INVALID.code(),
+                JSON.parseObject(inactiveResp.getContentAsString()).getString("code"));
+
+        // INVALID -> 401 OPENAPI_KEY_INVALID (OPTIONS also uses read bucket)
+        when(authPort.authenticate(eq(VALID_KEY), eq(false), anyString()))
+                .thenReturn(OpenApiKeyAuthPort.AuthResult.failure(
+                        OpenApiKeyAuthPort.Outcome.INVALID, 501L, 10L, "vok_aaaaaa"));
+        MockHttpServletResponse invalidResp = new MockHttpServletResponse();
+        filter.doFilter(openApiRequest("OPTIONS", "/openapi/v1/tenants", VALID_KEY), invalidResp, (r, s) -> {});
+        assertEquals(401, invalidResp.getStatus());
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_KEY_INVALID.code(),
+                JSON.parseObject(invalidResp.getContentAsString()).getString("code"));
+
+        // UNAVAILABLE outcome -> 503 OPENAPI_AUTH_UNAVAILABLE
+        when(authPort.authenticate(eq(VALID_KEY), eq(true), anyString()))
+                .thenReturn(OpenApiKeyAuthPort.AuthResult.failure(
+                        OpenApiKeyAuthPort.Outcome.UNAVAILABLE, 501L, 10L, "vok_aaaaaa"));
+        MockHttpServletResponse unavailOutcomeResp = new MockHttpServletResponse();
+        MockHttpServletRequest nullMethodReq = openApiRequest(null, "/openapi/v1/tenants", VALID_KEY);
+        filter.doFilter(nullMethodReq, unavailOutcomeResp, (r, s) -> {});
+        assertEquals(503, unavailOutcomeResp.getStatus());
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_AUTH_UNAVAILABLE.code(),
+                JSON.parseObject(unavailOutcomeResp.getContentAsString()).getString("code"));
+
+        // null result -> 503 OPENAPI_AUTH_UNAVAILABLE
+        when(authPort.authenticate(eq(VALID_KEY), eq(false), anyString())).thenReturn(null);
+        MockHttpServletResponse nullResultResp = new MockHttpServletResponse();
+        filter.doFilter(openApiRequest("GET", "/openapi/v1/tenants", VALID_KEY), nullResultResp, (r, s) -> {});
+        assertEquals(503, nullResultResp.getStatus());
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_AUTH_UNAVAILABLE.code(),
+                JSON.parseObject(nullResultResp.getContentAsString()).getString("code"));
+
+        // RATE_LIMITED with null rateLimitInfo falls back to Retry-After: 60
+        when(authPort.authenticate(eq(VALID_KEY), eq(true), anyString()))
+                .thenReturn(OpenApiKeyAuthPort.AuthResult.rateLimited(501L, 10L, "vok_aaaaaa", null));
+        MockHttpServletResponse rlNullResp = new MockHttpServletResponse();
+        filter.doFilter(openApiRequest("DELETE", "/openapi/v1/tenants/1", VALID_KEY), rlNullResp, (r, s) -> {});
+        assertEquals(429, rlNullResp.getStatus());
+        assertEquals("60", rlNullResp.getHeader("Retry-After"));
+    }
+
+    @Test
+    void openApiPathsAndScopeEnumCoverNullBlankAndContextPathBranches() {
+        assertFalse(OpenApiPaths.isOpenApiPath((jakarta.servlet.http.HttpServletRequest) null));
+        assertFalse(OpenApiPaths.isOpenApiPath((String) null));
+        assertTrue(OpenApiPaths.isOpenApiPath(OpenApiPaths.PREFIX));
+        assertTrue(OpenApiPaths.isOpenApiPath("/openapi/v1/tenants"));
+        assertFalse(OpenApiPaths.isConsoleKeyPath(null));
+        assertTrue(OpenApiPaths.isConsoleKeyPath(OpenApiPaths.CONSOLE_KEY_PREFIX));
+        assertTrue(OpenApiPaths.isConsoleKeyPath("/api/v1/openapi-keys/123"));
+        assertFalse(OpenApiPaths.isOpenApiKeyToken(null));
+
+        MockHttpServletRequest withCtx = new MockHttpServletRequest("GET", "/app/openapi/v1/tenants");
+        withCtx.setContextPath("/app");
+        assertTrue(OpenApiPaths.isOpenApiPath(withCtx));
+
+        MockHttpServletRequest blankUri = new MockHttpServletRequest("GET", "");
+        assertFalse(OpenApiPaths.isOpenApiPath(blankUri));
+
+        assertNull(OpenApiScopeEnum.fromCode(null));
+        assertNull(OpenApiScopeEnum.fromCode("unknown:scope"));
+    }
+
+    @Test
     void jwtFilterRejectsOpenApiKeyOnConsolePathSkipsOpenApiPathAndSkipsTenantForConsoleKeyPath() throws Exception {
         SessionAuthPort sessions = mock(SessionAuthPort.class);
         TenantContextPort tenantContext = mock(TenantContextPort.class);

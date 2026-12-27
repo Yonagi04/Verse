@@ -2,6 +2,7 @@ package com.yonagi.verse.common.security;
 
 import com.yonagi.verse.common.convention.errorcode.BaseErrorCode;
 import com.yonagi.verse.common.convention.errorcode.OpenApiGatewayErrorCode;
+import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.convention.result.Result;
 import com.yonagi.verse.common.convention.result.Results;
 import com.yonagi.verse.common.web.OpenApiExceptionHandler;
@@ -22,10 +23,12 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -167,6 +170,51 @@ class OpenApiAuthorizationInterceptorTest {
         assertEquals(5, controllerInvocations.get());
         assertEquals(1.0, meterRegistry.counter("verse.openapi.authz.total", "outcome", "tenant_denied").count());
         assertEquals(1.0, meterRegistry.counter("verse.openapi.authz.total", "outcome", "tenant_scope_restricted").count());
+    }
+
+    @Test
+    void rejectsNullUserIdNullScopesAndMalformedOrMissingPathVariables() throws Exception {
+        OpenApiAuthorizationInterceptor noMetricsInterceptor = new OpenApiAuthorizationInterceptor(null);
+        org.springframework.web.method.HandlerMethod membersHandler = new org.springframework.web.method.HandlerMethod(
+                new TestOpenApiController(controllerInvocations),
+                TestOpenApiController.class.getMethod("members", Long.class));
+
+        // Null userId in OPENAPI_KEY context -> 401
+        UserContextHolder.set(new UserContext().setAuthType(AuthTypeEnum.OPENAPI_KEY));
+        MockHttpServletRequest req = new MockHttpServletRequest("GET", "/openapi/v1/tenants/100/members");
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_KEY_INVALID.code(),
+                assertThrows(ClientException.class,
+                        () -> noMetricsInterceptor.preHandle(req, new MockHttpServletResponse(), membersHandler))
+                        .getErrorCode());
+
+        // Scoped key with null grantedScopes -> 403 OPENAPI_SCOPE_INSUFFICIENT
+        setOpenApiUser(false, null, Set.of(100L));
+        assertEquals(OpenApiGatewayErrorCode.OPENAPI_SCOPE_INSUFFICIENT.code(),
+                assertThrows(ClientException.class,
+                        () -> noMetricsInterceptor.preHandle(req, new MockHttpServletResponse(), membersHandler))
+                        .getErrorCode());
+
+        // Missing URI_TEMPLATE_VARIABLES_ATTRIBUTE -> 400
+        setOpenApiUser(false, Set.of(OpenApiScopeEnum.TENANT_READ.code()), Set.of(100L));
+        assertEquals(BaseErrorCode.CLIENT_ERROR.code(),
+                assertThrows(ClientException.class,
+                        () -> noMetricsInterceptor.preHandle(req, new MockHttpServletResponse(), membersHandler))
+                        .getErrorCode());
+
+        // Non-String variable and non-positive tenantId -> 400
+        req.setAttribute(org.springframework.web.servlet.HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE,
+                Map.of("tenantId", 100L));
+        assertEquals(BaseErrorCode.CLIENT_ERROR.code(),
+                assertThrows(ClientException.class,
+                        () -> noMetricsInterceptor.preHandle(req, new MockHttpServletResponse(), membersHandler))
+                        .getErrorCode());
+
+        req.setAttribute(org.springframework.web.servlet.HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE,
+                Map.of("tenantId", "0"));
+        assertEquals(BaseErrorCode.CLIENT_ERROR.code(),
+                assertThrows(ClientException.class,
+                        () -> noMetricsInterceptor.preHandle(req, new MockHttpServletResponse(), membersHandler))
+                        .getErrorCode());
     }
 
     private void setOpenApiUser(boolean legacyFullAccess, Set<String> scopes, Set<Long> allowedTenants) {

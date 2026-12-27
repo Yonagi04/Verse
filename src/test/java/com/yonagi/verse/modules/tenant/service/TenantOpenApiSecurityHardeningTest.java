@@ -106,6 +106,17 @@ class TenantOpenApiSecurityHardeningTest {
         // TEAM tenant with ADMIN role succeeds.
         when(userTenantMapper.selectOne(any(LambdaQueryWrapper.class))).thenReturn(membership(3L, 200L, "ADMIN"));
         assertEquals(200L, policy.requireTeamAdminEntity(3L, 200L).getTenantId());
+        assertEquals(200L, policy.requireTeamAdmin(3L, 200L, null).tenantId());
+        assertEquals(200L, policy.requireTeamMemberEntity(3L, 200L).getTenantId());
+
+        // Member on PERSONAL tenant rejected by requireTeamMemberEntity & requireTeamAdminEntity with null notTeamError
+        when(tenantMapper.selectOne(any(LambdaQueryWrapper.class))).thenReturn(personal);
+        when(userTenantMapper.selectOne(any(LambdaQueryWrapper.class))).thenReturn(membership(1L, 100L, "SUPER_ADMIN"));
+        assertEquals(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED.code(),
+                assertThrows(ClientException.class, () -> policy.requireTeamMemberEntity(1L, 100L)).getErrorCode());
+        assertEquals(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED.code(),
+                assertThrows(ClientException.class, () -> policy.requireTeamAdminEntity(1L, 100L, null))
+                        .getErrorCode());
     }
 
     @Test
@@ -422,6 +433,108 @@ class TenantOpenApiSecurityHardeningTest {
         InOrder removeLockOrder = org.mockito.Mockito.inOrder(tenantMapper, userTenantService);
         removeLockOrder.verify(tenantMapper).selectActiveTenantForUpdate(200L);
         removeLockOrder.verify(userTenantService).getRoleByUserIdAndTenantId(2L, 200L);
+
+        // Null requestParam, missing locked tenant, and PERSONAL tenant for joined member
+        assertEquals(TenantErrorCodeEnum.TENANT_MEMBER_ROLE_ERROR.code(),
+                assertThrows(ClientException.class, () -> service.updateMemberRole(1L, 200L, 3L, null)).getErrorCode());
+        when(tenantMapper.selectActiveTenantForUpdate(999L)).thenReturn(null);
+        assertEquals(TenantErrorCodeEnum.TENANT_NOT_EXIST.code(),
+                assertThrows(ClientException.class,
+                        () -> service.updateMemberRole(1L, 999L, 3L, validRole)).getErrorCode());
+        assertEquals(TenantErrorCodeEnum.TENANT_NOT_EXIST.code(),
+                assertThrows(ClientException.class, () -> service.removeMember(1L, 999L, 3L)).getErrorCode());
+
+        when(tenantMapper.selectActiveTenantForUpdate(100L)).thenReturn(personal);
+        when(userTenantService.isUserJoinedTenant(1L, 100L)).thenReturn(Boolean.TRUE);
+        assertEquals(TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_UPDATE.code(),
+                assertThrows(ClientException.class,
+                        () -> service.updateMemberRole(1L, 100L, 3L, validRole)).getErrorCode());
+        assertEquals(TenantErrorCodeEnum.TENANT_MEMBER_CAN_NOT_REMOVE.code(),
+                assertThrows(ClientException.class, () -> service.removeMember(1L, 100L, 3L)).getErrorCode());
+    }
+
+    @Test
+    void coversTenantCrudMissingLockNullVersionNotificationValidationAndUserTenantOpenApiList() {
+        TenantAccessPolicy tenantAccess = mock(TenantAccessPolicy.class);
+        TenantMapper tenantMapper = mock(TenantMapper.class);
+        UserTenantService userTenantService = mock(UserTenantService.class);
+        TenantCrudService service = new TenantCrudService(
+                tenantAccess, tenantMapper, mock(TenantBudgetInitializer.class), userTenantService,
+                mock(UserDirectoryPort.class), mock(StringRedisTemplate.class), mock(),
+                mock(TenantNotificationPort.class), mock(TenantValidationHelper.class),
+                mock(TenantMediaService.class), mock(CurrentTenantStateService.class),
+                mock(TenantActivityRecorder.class));
+
+        // Missing tenant after lock -> TENANT_NOT_EXIST
+        when(tenantMapper.selectActiveTenantForUpdate(404L)).thenReturn(null);
+        assertEquals(TenantErrorCodeEnum.TENANT_NOT_EXIST.code(),
+                assertThrows(ClientException.class,
+                        () -> service.patchTenantProfile(1L, 404L, true, "Name", false, null)).getErrorCode());
+
+        // Legacy updateTenant happy path with null settingsVersion & unchanged description
+        TenantDO existing = tenant(200L, "TEAM", "STANDARD");
+        existing.setName("Old");
+        existing.setDescription("Same");
+        existing.setSettingsVersion(null);
+        when(tenantMapper.selectActiveTenantForUpdate(200L)).thenReturn(existing);
+        when(tenantAccess.membership(1L, 200L)).thenReturn(membership(1L, 200L, "ADMIN"));
+        when(tenantMapper.update(any(LambdaUpdateWrapper.class))).thenReturn(1);
+        when(userTenantService.countActiveMembers(200L)).thenReturn(2L);
+
+        TenantUpdateReqDTO updateReq = new TenantUpdateReqDTO();
+        updateReq.setName("Updated");
+        updateReq.setDescription("Same");
+        assertTrue(service.updateTenant(1L, 200L, updateReq));
+
+        // No-op patch (both name and description unchanged) skips version bump
+        TenantInfoRespDTO noop = service.patchTenantProfile(1L, 200L, true, "Old", true, "Same");
+        assertEquals("Old", noop.getName());
+
+        // sendNotificationInTenant null req, null receiverType, 0 receiverType
+        assertEquals(BaseErrorCode.CLIENT_ERROR.code(),
+                assertThrows(ClientException.class,
+                        () -> service.sendNotificationInTenant(1L, 200L, null)).getErrorCode());
+        TenantSendNotificationReqDTO nullRec = new TenantSendNotificationReqDTO();
+        nullRec.setSeverity("INFO");
+        nullRec.setReceiverType(null);
+        assertEquals(BaseErrorCode.CLIENT_ERROR.code(),
+                assertThrows(ClientException.class,
+                        () -> service.sendNotificationInTenant(1L, 200L, nullRec)).getErrorCode());
+        nullRec.setReceiverType(0);
+        assertEquals(BaseErrorCode.CLIENT_ERROR.code(),
+                assertThrows(ClientException.class,
+                        () -> service.sendNotificationInTenant(1L, 200L, nullRec)).getErrorCode());
+
+        // TenantApprovalService: null operatorRole rejected; listJoinRequests & getUnreviewedJoinReqCount pass
+        TenantJoinRequestMapper joinRequestMapper = mock(TenantJoinRequestMapper.class);
+        TenantApprovalService approvalService = new TenantApprovalService(
+                tenantAccess, joinRequestMapper, mock(TenantValidationHelper.class), userTenantService,
+                mock(StringRedisTemplate.class), mock(TenantNotificationPort.class), mock(TenantInviteService.class),
+                mock(UserDirectoryPort.class), mock(TenantInviteMapper.class), mock(TenantActivityRecorder.class));
+        when(tenantAccess.lockActiveTenantForUpdateEntity(200L)).thenReturn(tenant(200L, "TEAM", "STANDARD"));
+        when(userTenantService.isUserJoinedTenant(5L, 200L)).thenReturn(Boolean.TRUE);
+        when(userTenantService.getRoleByUserIdAndTenantId(5L, 200L)).thenReturn(null);
+        assertEquals(TenantErrorCodeEnum.TENANT_PERMISSION_DENIED.code(),
+                assertThrows(ClientException.class,
+                        () -> approvalService.approveJoinRequest(5L, 200L, 50L)).getErrorCode());
+
+        when(joinRequestMapper.selectPageByTenantId(any(), org.mockito.ArgumentMatchers.eq(200L)))
+                .thenReturn(new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>(1, 20, 0));
+        assertEquals(0L, approvalService.listJoinRequests(1L, 200L, 1, 20).getTotal());
+        when(joinRequestMapper.selectCount(any())).thenReturn(3L);
+        assertEquals(3L, approvalService.getUnreviewedJoinReqCount(1L, 200L));
+
+        // UserTenantService.listActiveMembershipsForOpenApi delegates paged query
+        UserTenantMapper userTenantMapper = mock(UserTenantMapper.class);
+        UserTenantService realUserTenantService = new UserTenantService(
+                userTenantMapper, mock(StringRedisTemplate.class));
+        com.baomidou.mybatisplus.extension.plugins.pagination.Page<UserTenantDO> utPage =
+                new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>(1, 100);
+        utPage.setRecords(List.of(membership(10L, 200L, "ADMIN")));
+        when(userTenantMapper.selectPage(any(), any())).thenReturn(utPage);
+        List<UserTenantDO> memberships = realUserTenantService.listActiveMembershipsForOpenApi(10L, 100L);
+        assertEquals(1, memberships.size());
+        assertEquals(200L, memberships.get(0).getTenantId());
     }
 
     private TenantDO tenant(Long id, String type, String planTier) {

@@ -135,15 +135,21 @@ class LlmOpenApiControllersMockMvcTest {
                 .andExpect(jsonPath("$.data.maskedApiKey").value("sk-****9999"))
                 .andExpect(jsonPath("$.data.createdAt").value("2026-12-25T10:00:00+08:00"));
 
-        // #14 POST /openapi/v1/tenants/{tenantId}/llm-services -> 201 Created
+        // #14 POST /openapi/v1/tenants/{tenantId}/llm-services -> 201 Created (positive rpm/tpm & zero normalization)
         when(llmManageService.addLlmServiceForOpenApi(eq(100L), eq(2001L), any())).thenReturn(detail);
         mvc.perform(post("/openapi/v1/tenants/2001/llm-services")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"name\":\"gpt-4o\",\"provider\":\"openai\",\"apiUrl\":\"https://api.openai.com/v1\","
-                                + "\"apiKey\":\"sk-plain\",\"modelName\":\"gpt-4o\"}"))
+                                + "\"apiKey\":\"sk-plain\",\"modelName\":\"gpt-4o\",\"rpm\":120,\"tpm\":50000}"))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.data.serviceId").value("8001"))
                 .andExpect(jsonPath("$.data.maskedApiKey").value("sk-****9999"));
+
+        mvc.perform(post("/openapi/v1/tenants/2001/llm-services")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"gpt-4o\",\"provider\":\"openai\",\"apiUrl\":\"https://api.openai.com/v1\","
+                                + "\"apiKey\":\"sk-plain\",\"modelName\":\"gpt-4o\",\"rpm\":0,\"tpm\":0}"))
+                .andExpect(status().isCreated());
 
         // #15 PATCH /openapi/v1/tenants/{tenantId}/llm-services/{serviceId} (fallbackServiceId="0" 清除)
         when(llmManageService.updateLlmServiceForOpenApi(eq(100L), eq(2001L), eq(8001L), any())).thenReturn(detail);
@@ -157,12 +163,42 @@ class LlmOpenApiControllersMockMvcTest {
         verify(llmManageService).updateLlmServiceForOpenApi(eq(100L), eq(2001L), eq(8001L), patchCaptor.capture());
         assertEquals(0L, patchCaptor.getValue().getFallbackServiceId());
 
+        // 省略 fallbackServiceId (null) 放行，超出 Long.MAX_VALUE 的 19 位数字拒绝为 LLM_FALLBACK_INVALID
+        LlmServiceInfoRespDTO disabledDetail = sampleDetail(8001L, null);
+        disabledDetail.setStatus(0);
+        when(llmManageService.updateLlmServiceForOpenApi(eq(100L), eq(2001L), eq(8001L), any()))
+                .thenReturn(disabledDetail);
+        mvc.perform(patch("/openapi/v1/tenants/2001/llm-services/8001")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"description\":\"no-fallback\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("DISABLED"))
+                .andExpect(jsonPath("$.data.enabled").value(false));
+
+        mvc.perform(patch("/openapi/v1/tenants/2001/llm-services/8001")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fallbackServiceId\":\"9999999999999999999\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(LlmManageErrorCodeEnum.LLM_FALLBACK_INVALID.code()));
+
         // 非数字 fallbackServiceId 拒绝 -> 400
         mvc.perform(patch("/openapi/v1/tenants/2001/llm-services/8001")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"fallbackServiceId\":\"abc\"}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("A000001"));
+
+        // 禁用态列表项与空列表渲染
+        LlmServiceListRespDTO.LlmServiceInfo disabledItem = new LlmServiceListRespDTO.LlmServiceInfo()
+                .setServiceId(8003L).setName("disabled-m").setStatus(0);
+        when(llmManageService.listLlmService(100L, 2001L, 1, 20, null, null))
+                .thenReturn(new LlmServiceListRespDTO()
+                        .setServiceInfoList(List.of(disabledItem))
+                        .setTotal(1L).setTotalPages(1L).setPage(1).setPageSize(20));
+        mvc.perform(get("/openapi/v1/tenants/2001/llm-services"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].status").value("DISABLED"))
+                .andExpect(jsonPath("$.data.items[0].enabled").value(false));
 
         // #16/#17 disable & enable
         when(llmManageService.disableLlmService(100L, 2001L, 8001L)).thenReturn(Boolean.TRUE);
