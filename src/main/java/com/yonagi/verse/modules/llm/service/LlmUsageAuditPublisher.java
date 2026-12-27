@@ -10,6 +10,7 @@ import com.yonagi.verse.modules.llm.api.CostCalculator;
 import com.yonagi.verse.modules.llm.api.InvocationBudgetPort;
 import com.yonagi.verse.modules.llm.api.InvocationSource;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
+import com.yonagi.verse.modules.llm.api.RouteResponseHeaders;
 import com.yonagi.verse.modules.llm.api.UpstreamCompletionProof;
 import com.yonagi.verse.modules.llm.domain.RateLimitContext;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
@@ -55,6 +56,13 @@ public class LlmUsageAuditPublisher {
     public String settleAndPublish(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
                                    RateLimitContext rateCtx, String body, String response,
                                    String requestId, long start, ModelOperation operation) {
+        return settleAndPublish(ctx, tenant, service, rateCtx, body, response, requestId, start, operation, null);
+    }
+
+    public String settleAndPublish(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
+                                   RateLimitContext rateCtx, String body, String response,
+                                   String requestId, long start, ModelOperation operation,
+                                   RouteResponseHeaders routeHeaders) {
         costBudgetService.finalizing(requestId);
         JSONObject responseEnvelope = parseResponseEnvelope(response);
         if (operation == ModelOperation.RERANK && responseEnvelope != null) {
@@ -72,19 +80,29 @@ public class LlmUsageAuditPublisher {
         // 同步结算，保证「拦后续请求」及时生效；token 归属实际服务 serviceId
         guard.settleRateLimitSafely(rateCtx, totalTokens);
         publishTokenUsage(ctx, tenant.tenantId(), service, responseEnvelope, requestId,
-                LlmAuditEvent.STATUS_SUCCESS, start, operation);
+                LlmAuditEvent.STATUS_SUCCESS, start, operation, routeHeaders);
         publishAudit(ctx, tenant, service, body, response, requestId, start,
-                LlmAuditEvent.STATUS_SUCCESS, null, operation);
+                LlmAuditEvent.STATUS_SUCCESS, null, operation, routeHeaders);
         return response;
     }
 
     /** 重试前被阻断仍保留已执行调用的唯一原终态；初次成本拒绝不产生费用。 */
     public void settleRejectedAttempt(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
                                       String requestId, long start, ModelOperation operation) {
+        settleRejectedAttempt(ctx, tenant, service, requestId, start, operation, null, null);
+    }
+
+    /** 支持在多候选切换场景显式传入已确认的上游结果与路由头元数据，避免被后续 NOT_SENT 覆盖。 */
+    public void settleRejectedAttempt(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
+                                      String requestId, long start, ModelOperation operation,
+                                      UpstreamExecutionOutcome explicitOutcome,
+                                      RouteResponseHeaders routeHeaders) {
         if (costBudgetService.hasUpstream(requestId)) {
+            UpstreamExecutionOutcome outcome = explicitOutcome != null
+                    ? explicitOutcome : costBudgetService.outcome(requestId);
             publishTokenUsage(ctx, tenant.tenantId(), service, null, requestId, LlmAuditEvent.STATUS_FAIL,
                     TokenUsageEvent.SOURCE_UNKNOWN, start, operation, InvocationSource.API_KEY,
-                    costBudgetService.outcome(requestId));
+                    outcome, null, routeHeaders);
         } else {
             costBudgetService.abandon(ctx, requestId);
         }
@@ -93,6 +111,12 @@ public class LlmUsageAuditPublisher {
     public void publishFailureUsage(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
                                     String requestId, long start, ModelOperation operation,
                                     UpstreamFailureException failure) {
+        publishFailureUsage(ctx, tenant, service, requestId, start, operation, failure, null);
+    }
+
+    public void publishFailureUsage(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
+                                    String requestId, long start, ModelOperation operation,
+                                    UpstreamFailureException failure, RouteResponseHeaders routeHeaders) {
         costBudgetService.noteFailure(requestId,
                 costBudgetService.hasUpstream(requestId) ? "UPSTREAM" : "DISPATCH", failure.getErrorCode());
         if (failure.getExecutionOutcome() == UpstreamExecutionOutcome.NOT_SENT
@@ -102,18 +126,26 @@ public class LlmUsageAuditPublisher {
         }
         publishTokenUsage(ctx, tenant.tenantId(), service, null, requestId, LlmAuditEvent.STATUS_FAIL,
                 TokenUsageEvent.SOURCE_UNKNOWN, start, operation, InvocationSource.API_KEY,
-                failure.getExecutionOutcome());
+                failure.getExecutionOutcome(), null, routeHeaders);
     }
 
     public void publishTokenUsage(UserContext ctx, Long tenantId, LlmServiceDO service,
                                   JSONObject responseEnvelope, String requestId, String status,
                                   long requestStartedAt, ModelOperation operation) {
+        publishTokenUsage(ctx, tenantId, service, responseEnvelope, requestId, status,
+                requestStartedAt, operation, null);
+    }
+
+    public void publishTokenUsage(UserContext ctx, Long tenantId, LlmServiceDO service,
+                                  JSONObject responseEnvelope, String requestId, String status,
+                                  long requestStartedAt, ModelOperation operation,
+                                  RouteResponseHeaders routeHeaders) {
         UsageBreakdown evidence = usageNormalizerRegistry.normalize(service.getProvider(), responseEnvelope);
         String usageSource = evidence.valid() ? TokenUsageEvent.SOURCE_EXACT : TokenUsageEvent.SOURCE_UNKNOWN;
         UpstreamExecutionOutcome outcome = LlmAuditEvent.STATUS_SUCCESS.equals(status)
                 ? UpstreamExecutionOutcome.COMPLETED : UpstreamExecutionOutcome.UNKNOWN;
         publishTokenUsage(ctx, tenantId, service, responseEnvelope, requestId, status, usageSource,
-                requestStartedAt, operation, InvocationSource.API_KEY, outcome, null);
+                requestStartedAt, operation, InvocationSource.API_KEY, outcome, null, routeHeaders);
     }
 
     public void publishTokenUsage(UserContext ctx, Long tenantId, LlmServiceDO service,
@@ -121,7 +153,7 @@ public class LlmUsageAuditPublisher {
                                   String usageSource, long requestStartedAt, ModelOperation operation,
                                   InvocationSource source, UpstreamExecutionOutcome outcome) {
         publishTokenUsage(ctx, tenantId, service, responseEnvelope, requestId, status, usageSource,
-                requestStartedAt, operation, source, outcome, null);
+                requestStartedAt, operation, source, outcome, null, null);
     }
 
     public void publishTokenUsage(UserContext ctx, Long tenantId, LlmServiceDO service,
@@ -129,6 +161,15 @@ public class LlmUsageAuditPublisher {
                                   String usageSource, long requestStartedAt, ModelOperation operation,
                                   InvocationSource source, UpstreamExecutionOutcome outcome,
                                   UpstreamCompletionProof proof) {
+        publishTokenUsage(ctx, tenantId, service, responseEnvelope, requestId, status, usageSource,
+                requestStartedAt, operation, source, outcome, proof, null);
+    }
+
+    public void publishTokenUsage(UserContext ctx, Long tenantId, LlmServiceDO service,
+                                  JSONObject responseEnvelope, String requestId, String status,
+                                  String usageSource, long requestStartedAt, ModelOperation operation,
+                                  InvocationSource source, UpstreamExecutionOutcome outcome,
+                                  UpstreamCompletionProof proof, RouteResponseHeaders routeHeaders) {
         costBudgetService.finalizing(requestId);
         if (!costingEnabled) {
             costBudgetService.markUnknown(tenantId, ctx.getApiKeyId(), requestId, "COSTING_DISABLED");
@@ -143,6 +184,10 @@ public class LlmUsageAuditPublisher {
         event.setSource(source.name());
         event.setServiceId(service.getServiceId());
         event.setModel(service.getName());
+        if (routeHeaders != null) {
+            event.setRequestedModel(routeHeaders.requestedModel());
+            event.setRouteStrategy(routeHeaders.strategy());
+        }
         event.setOperation(operation.name());
         event.setRequestId(requestId);
         event.setStatus(status);
@@ -211,6 +256,13 @@ public class LlmUsageAuditPublisher {
     public void publishAudit(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
                              String body, String response, String requestId,
                              long start, String status, String errorCode, ModelOperation operation) {
+        publishAudit(ctx, tenant, service, body, response, requestId, start, status, errorCode, operation, null);
+    }
+
+    public void publishAudit(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
+                             String body, String response, String requestId,
+                             long start, String status, String errorCode, ModelOperation operation,
+                             RouteResponseHeaders routeHeaders) {
         if (!Integer.valueOf(1).equals(tenant.auditEnabled()) || !tenant.entitlement().auditEnabled()) {
             return;
         }
@@ -221,6 +273,7 @@ public class LlmUsageAuditPublisher {
         event.setApiKeyId(ctx.getApiKeyId());
         event.setServiceId(service.getServiceId());
         event.setModel(service.getName());
+        applyRouteAuditFields(event, routeHeaders);
         event.setPrompt(boundedAudit(body, operation));
         event.setResponse(boundedAudit(response, operation));
         event.setLatencyMs((int) (System.currentTimeMillis() - start));
@@ -241,6 +294,14 @@ public class LlmUsageAuditPublisher {
                                    String body, String response, String requestId, long start,
                                    JSONObject usage, String status, String errorCode,
                                    InvocationSource source) {
+        publishAuditStream(ctx, tenant, service, body, response, requestId, start,
+                usage, status, errorCode, source, null);
+    }
+
+    public void publishAuditStream(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
+                                   String body, String response, String requestId, long start,
+                                   JSONObject usage, String status, String errorCode,
+                                   InvocationSource source, RouteResponseHeaders routeHeaders) {
         if (!Integer.valueOf(1).equals(tenant.auditEnabled()) || !tenant.entitlement().auditEnabled()) {
             return;
         }
@@ -252,6 +313,7 @@ public class LlmUsageAuditPublisher {
         event.setSource(source.name());
         event.setServiceId(service.getServiceId());
         event.setModel(service.getName());
+        applyRouteAuditFields(event, routeHeaders);
         if (source == InvocationSource.API_KEY) {
             event.setPrompt(body);
             event.setResponse(response);
@@ -263,6 +325,16 @@ public class LlmUsageAuditPublisher {
         event.setCompletionTokens(guard.getInt(usage, "completion_tokens"));
         event.setTotalTokens(guard.getInt(usage, "total_tokens"));
         publishEventSafely(event);
+    }
+
+    private void applyRouteAuditFields(LlmAuditEvent event, RouteResponseHeaders routeHeaders) {
+        if (routeHeaders == null) {
+            return;
+        }
+        event.setRequestedModel(routeHeaders.requestedModel());
+        event.setRouteStrategy(routeHeaders.strategy());
+        event.setRouteComplexity(routeHeaders.complexity());
+        event.setRouteLatencyMs((int) Math.min(Integer.MAX_VALUE, Math.max(0L, routeHeaders.routeLatencyMs())));
     }
 
     public String mediaPreview(AdapterExchange.Request request) {

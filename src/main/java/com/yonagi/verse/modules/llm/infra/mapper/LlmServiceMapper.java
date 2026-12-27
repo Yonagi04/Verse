@@ -24,6 +24,13 @@ public interface LlmServiceMapper extends BaseMapper<LlmServiceDO> {
             + "AND u.status=1 AND u.del_flag=0 AND t.status=1 AND t.del_flag=0")
     int countCallableService(@Param("tenantId") Long tenantId, @Param("serviceId") Long serviceId);
 
+    /** 智能路由批量实时复核租户内全部可调用服务业务 ID，单次 SQL 替代 N 次点查消除 N+1。 */
+    @Select("SELECT s.service_id FROM t_llm_service s JOIN t_user u ON u.user_id=s.created_by "
+            + "JOIN t_tenant t ON t.tenant_id=s.tenant_id "
+            + "WHERE s.tenant_id=#{tenantId} AND s.status=1 AND s.del_flag=0 "
+            + "AND u.status=1 AND u.del_flag=0 AND t.status=1 AND t.del_flag=0")
+    List<Long> selectCallableServiceIds(@Param("tenantId") Long tenantId);
+
     // 删除名称改为墓碑名，避免与同租户同名历史删除行的唯一约束冲突。
     @Update("UPDATE t_llm_service SET status=0,del_flag=1,api_key='',provider_settings=NULL,name=CONCAT('closed-',REPLACE(UUID(),'-','')) "
             + "WHERE created_by=#{userId} AND (status<>0 OR del_flag<>1 OR api_key<>'' OR provider_settings IS NOT NULL) "

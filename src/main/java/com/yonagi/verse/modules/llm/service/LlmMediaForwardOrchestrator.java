@@ -14,6 +14,7 @@ import com.yonagi.verse.modules.llm.api.ModelResolver;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.RateLimitContext;
 import com.yonagi.verse.modules.llm.domain.RateLimiter;
+import com.yonagi.verse.modules.llm.domain.routing.RouteAliasResolver;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.provider.AdapterExchange;
 import com.yonagi.verse.modules.llm.infra.provider.MediaOperationAdapter;
@@ -50,6 +51,10 @@ public class LlmMediaForwardOrchestrator {
     public AdapterExchange.Result media(UserContext ctx, ModelOperation operation, String modelAlias,
                                         AdapterExchange.Request request, String requestId,
                                         Instant requestStartedAt) {
+        if (RouteAliasResolver.isReservedAlias(modelAlias)) {
+            throw new ClientException("智能模型路由当前仅支持 Chat Completions 与 Responses 操作",
+                    LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED);
+        }
         TenantSnapshot tenant = guard.requireTenant(ctx);
         LlmServiceDO service = modelResolver.resolve(tenant.tenantId(), modelAlias);
         UpstreamProtocol protocol = modelResolver.protocolFor(service, operation);

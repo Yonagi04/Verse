@@ -3,31 +3,43 @@ package com.yonagi.verse.modules.llm.service;
 import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.yonagi.verse.common.convention.exception.AbstractException;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.resilience.CircuitBreaker;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.llm.api.BudgetInvocationMode;
 import com.yonagi.verse.modules.llm.api.ChatMessage;
+import com.yonagi.verse.modules.llm.api.CostLimitExceededException;
 import com.yonagi.verse.modules.llm.api.InvocationBudgetPort;
 import com.yonagi.verse.modules.llm.api.InvocationSource;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.ModelResolver;
 import com.yonagi.verse.modules.llm.api.PlaygroundModelParameterPolicy;
+import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
+import com.yonagi.verse.modules.llm.api.RouteResponseHeaders;
+import com.yonagi.verse.modules.llm.api.StreamForwardResult;
 import com.yonagi.verse.modules.llm.api.UpstreamCompletionProof;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.RateLimitContext;
 import com.yonagi.verse.modules.llm.domain.RateLimiter;
+import com.yonagi.verse.modules.llm.domain.routing.RouteAliasResolver;
 import com.yonagi.verse.modules.llm.infra.config.LlmUpstreamProperties;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.provider.ProviderAdapter;
+import com.yonagi.verse.modules.llm.infra.routing.ModelRuntimeMetricsTracker;
+import com.yonagi.verse.modules.llm.service.routing.LlmRoutingShadowCoordinator;
+import com.yonagi.verse.modules.llm.service.routing.RoutingPlan;
+import com.yonagi.verse.modules.llm.service.routing.SmartModelRouter;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
 import com.yonagi.verse.modules.usage.api.TokenUsageEvent;
 import com.yonagi.verse.modules.usage.api.UpstreamExecutionOutcome;
 import com.yonagi.verse.modules.usage.api.UsageBreakdown;
 import com.yonagi.verse.modules.usage.api.UsageNormalizerRegistry;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
@@ -39,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -60,14 +73,52 @@ public class LlmStreamForwardOrchestrator {
     private final LlmUpstreamProperties upstreamProperties;
     private final LlmForwardGuard guard;
     private final LlmUsageAuditPublisher usageAuditPublisher;
+    private SmartModelRouter smartModelRouter;
+    private ModelRuntimeMetricsTracker metricsTracker;
+    private LlmRoutingShadowCoordinator shadowCoordinator;
+    private MeterRegistry meterRegistry;
+
+    @Autowired(required = false)
+    public void setSmartModelRouter(SmartModelRouter smartModelRouter) {
+        this.smartModelRouter = smartModelRouter;
+    }
+
+    @Autowired(required = false)
+    public void setMetricsTracker(ModelRuntimeMetricsTracker metricsTracker) {
+        this.metricsTracker = metricsTracker;
+    }
+
+    @Autowired(required = false)
+    public void setShadowCoordinator(LlmRoutingShadowCoordinator shadowCoordinator) {
+        this.shadowCoordinator = shadowCoordinator;
+    }
+
+    @Autowired(required = false)
+    public void setMeterRegistry(MeterRegistry meterRegistry) {
+        this.meterRegistry = meterRegistry;
+    }
 
     public Flux<ServerSentEvent<String>> chatCompletionStream(UserContext ctx, String body,
                                                               String requestId, Instant requestStartedAt) {
+        return chatCompletionStreamWithHeaders(ctx, body, RouteRequestOptions.EMPTY,
+                requestId, requestStartedAt).stream();
+    }
+
+    /** 流式 Chat Completions 转发（支持智能路由序言多候选切换并返回精确路由响应头）。 */
+    public StreamForwardResult chatCompletionStreamWithHeaders(UserContext ctx, String body,
+                                                               RouteRequestOptions options,
+                                                               String requestId, Instant requestStartedAt) {
         // 同步序言：校验/解析/限流/熔断，任一失败抛异常 → controller 转 OpenAI JSON error（响应头未发）
         TenantSnapshot tenant = guard.requireTenant(ctx);
         String model = guard.requireModelAlias(body);
+        if (RouteAliasResolver.isReservedAlias(model)) {
+            return streamAutoCore(ctx, tenant, ModelOperation.CHAT_COMPLETIONS, body, model,
+                    options, requestId, requestStartedAt);
+        }
         LlmServiceDO service = modelResolver.resolve(tenant.tenantId(), model);
-        return streamChatCore(ctx, tenant, service, body, requestId, requestStartedAt, InvocationSource.API_KEY);
+        return new StreamForwardResult(
+                streamChatCore(ctx, tenant, service, body, requestId, requestStartedAt, InvocationSource.API_KEY),
+                null);
     }
 
     public Flux<ServerSentEvent<String>> playgroundChatStream(UserContext ctx, Long serviceId,
@@ -133,8 +184,20 @@ public class LlmStreamForwardOrchestrator {
 
     public Flux<ServerSentEvent<String>> responsesStream(UserContext ctx, String body,
                                                          String requestId, Instant requestStartedAt) {
+        return responsesStreamWithHeaders(ctx, body, RouteRequestOptions.EMPTY,
+                requestId, requestStartedAt).stream();
+    }
+
+    /** 流式 Responses 转发（支持智能路由序言多候选切换并返回精确路由响应头）。 */
+    public StreamForwardResult responsesStreamWithHeaders(UserContext ctx, String body,
+                                                          RouteRequestOptions options,
+                                                          String requestId, Instant requestStartedAt) {
         TenantSnapshot tenant = guard.requireTenant(ctx);
         String model = guard.requireModelAlias(body);
+        if (RouteAliasResolver.isReservedAlias(model)) {
+            return streamAutoCore(ctx, tenant, ModelOperation.RESPONSES, body, model,
+                    options, requestId, requestStartedAt);
+        }
         LlmServiceDO service = modelResolver.resolve(tenant.tenantId(), model);
         UpstreamProtocol protocol = modelResolver.protocolFor(service, ModelOperation.RESPONSES);
         guard.requirePlanAllows(tenant, ModelOperation.RESPONSES, protocol);
@@ -158,6 +221,121 @@ public class LlmStreamForwardOrchestrator {
             costBudgetService.abandon(ctx, requestId);
             throw rejected;
         }
+        Flux<ServerSentEvent<String>> flux = buildResponsesFlux(
+                ctx, tenant, service, rateCtx, forwardContext, requestBody, requestId, requestStartedAt, null, null);
+        return new StreamForwardResult(flux, null);
+    }
+
+    /**
+     * 流式智能路由序言多候选选择：在 HTTP 200 响应头写出前完成 CB/模型限流/LLM 预算切换并锁定唯一候选，
+     * 严守 {@code InvocationExecutionState} 的 {@code Phase.PREPARING} 状态机（{@code prepareStream} 遇 LLM 预算超限
+     * 绝不调用 {@code abandon}，直接尝试下一候选）。
+     */
+    private StreamForwardResult streamAutoCore(UserContext ctx,
+                                               TenantSnapshot tenant,
+                                               ModelOperation operation,
+                                               String originalBody,
+                                               String rawModel,
+                                               RouteRequestOptions options,
+                                               String requestId,
+                                               Instant requestStartedAt) {
+        if (smartModelRouter == null) {
+            throw new ClientException(LlmForwardErrorCodeEnum.ROUTER_FAILED);
+        }
+        RoutingPlan plan = smartModelRouter.plan(
+                ctx, tenant, operation, originalBody, rawModel, options, requestStartedAt, false);
+        RateLimitContext tenantKeyCtx = guard.buildRateContext(ctx, tenant, plan.candidates().getFirst().service());
+        rateLimiter.checkTenantAndKey(tenantKeyCtx);
+
+        boolean invocationStarted = false;
+        RuntimeException lastLocalRejection = null;
+        int limit = Math.min(plan.candidates().size(), Math.max(1, plan.policy().maxFailoverAttempts()));
+
+        for (int idx = 0; idx < limit; idx++) {
+            RoutingPlan.PlannedCandidate planned = plan.candidates().get(idx);
+            LlmServiceDO candidate = planned.service();
+            String serviceIdStr = String.valueOf(candidate.getServiceId());
+            int attemptIndex = idx + 1;
+
+            if (circuitBreaker.isOpen(serviceIdStr)) {
+                recordFailover("circuit_open");
+                lastLocalRejection = new UpstreamFailureException(
+                        LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN.message(),
+                        LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN, true, UpstreamExecutionOutcome.NOT_SENT);
+                continue;
+            }
+            RateLimitContext candidateRateCtx = guard.buildRateContext(ctx, tenant, candidate);
+            if (!rateLimiter.tryAcquireModel(candidate.getServiceId(),
+                    candidateRateCtx.getModelRpm(), candidateRateCtx.getModelTpm())) {
+                recordFailover("rate_limit");
+                lastLocalRejection = new ClientException(LlmForwardErrorCodeEnum.RATE_LIMIT_EXCEEDED);
+                continue;
+            }
+            String effectiveBody = guard.apiOutputBody(candidate, originalBody, operation);
+
+            if (!invocationStarted) {
+                try {
+                    costBudgetService.begin(ctx, candidate.getServiceId(), requestId,
+                            requestStartedAt, BudgetInvocationMode.STREAM);
+                    invocationStarted = true;
+                } catch (CostLimitExceededException e) {
+                    if (LlmBlockingExecutionPipeline.isModelOnlyBudgetLimit(e)) {
+                        recordFailover("llm_budget");
+                        lastLocalRejection = e;
+                        continue;
+                    }
+                    throw e;
+                }
+            }
+
+            try {
+                costBudgetService.prepareStream(ctx, candidate.getServiceId(), requestId);
+            } catch (CostLimitExceededException rejected) {
+                if (LlmBlockingExecutionPipeline.isModelOnlyBudgetLimit(rejected)) {
+                    // 状态仍在 Phase.PREPARING，严禁调 abandon 杀掉 requestId，直接切换下一候选。
+                    recordFailover("llm_budget");
+                    lastLocalRejection = rejected;
+                    continue;
+                }
+                costBudgetService.noteFailure(requestId, "BUDGET_CHECK", guard.errorCode(rejected));
+                costBudgetService.abandon(ctx, requestId);
+                throw rejected;
+            } catch (RuntimeException rejected) {
+                costBudgetService.noteFailure(requestId, "BUDGET_CHECK", guard.errorCode(rejected));
+                costBudgetService.abandon(ctx, requestId);
+                throw rejected;
+            }
+
+            RouteResponseHeaders routeHeaders = plan.headersFor(planned, attemptIndex);
+            ForwardContext forwardContext = operation == ModelOperation.RESPONSES
+                    ? guard.buildForwardContext(candidate, effectiveBody, ModelOperation.RESPONSES, planned.protocol())
+                    : guard.buildForwardContext(tenant, candidate, effectiveBody,
+                    ModelOperation.CHAT_COMPLETIONS, planned.protocol());
+            Flux<ServerSentEvent<String>> flux = operation == ModelOperation.RESPONSES
+                    ? buildResponsesFlux(ctx, tenant, candidate, candidateRateCtx, forwardContext,
+                    effectiveBody, requestId, requestStartedAt, plan, routeHeaders)
+                    : buildChatFlux(ctx, tenant, candidate, candidateRateCtx, forwardContext,
+                    effectiveBody, requestId, requestStartedAt, InvocationSource.API_KEY, plan, routeHeaders);
+            return new StreamForwardResult(flux, routeHeaders);
+        }
+
+        if (invocationStarted) {
+            String code = lastLocalRejection instanceof AbstractException ae
+                    ? ae.getErrorCode() : LlmForwardErrorCodeEnum.ROUTER_FAILED.code();
+            costBudgetService.noteFailure(requestId, "DISPATCH", code);
+            costBudgetService.abandon(ctx, requestId);
+        }
+        throw new ClientException("当前租户符合条件的候选模型均暂不可用，请稍后重试",
+                LlmForwardErrorCodeEnum.ROUTER_FAILED);
+    }
+
+    private Flux<ServerSentEvent<String>> buildResponsesFlux(UserContext ctx, TenantSnapshot tenant,
+                                                             LlmServiceDO service, RateLimitContext rateCtx,
+                                                             ForwardContext forwardContext, String requestBody,
+                                                             String requestId, Instant requestStartedAt,
+                                                             RoutingPlan routingPlan,
+                                                             RouteResponseHeaders routeHeaders) {
+        String serviceId = String.valueOf(service.getServiceId());
         AtomicBoolean subscribed = new AtomicBoolean();
         return Flux.defer(() -> {
             if (!subscribed.compareAndSet(false, true)) {
@@ -174,8 +352,10 @@ public class LlmStreamForwardOrchestrator {
             AtomicBoolean finalized = new AtomicBoolean();
             AtomicBoolean evidenceRecorded = new AtomicBoolean();
             AtomicReference<Long> attemptId = new AtomicReference<>();
+            AtomicLong ttftMs = new AtomicLong(0L);
             ResponsesStreamAccumulator terminal = new ResponsesStreamAccumulator();
             long start = requestStartedAt.toEpochMilli();
+            long subscribeStart = System.currentTimeMillis();
             return Flux.defer(() -> {
                         attemptId.set(costBudgetService.recordUpstreamIntent(tenant.tenantId(), requestId,
                                 service.getServiceId(), service.getProvider(), ModelOperation.RESPONSES));
@@ -196,26 +376,36 @@ public class LlmStreamForwardOrchestrator {
                                     usageNormalizerRegistry.normalize(service.getProvider(), snapshot.response()));
                         }
                         if (firstEvent.compareAndSet(false, true)) {
+                            ttftMs.set(Math.max(1L, System.currentTimeMillis() - subscribeStart));
                             circuitBreaker.recordSuccess(serviceId);
                         }
                     })
                     .doOnComplete(() -> {
                         ResponsesStreamAccumulator.Snapshot snapshot = terminal.snapshot();
+                        if (LlmAuditEvent.STATUS_SUCCESS.equals(snapshot.status())) {
+                            recordTelemetrySuccess(service.getServiceId(), ttftMs.get(),
+                                    Math.max(1L, System.currentTimeMillis() - subscribeStart));
+                            recordStickinessOrShadow(ctx, tenant, ModelOperation.RESPONSES,
+                                    requestBody, service, requestId, requestStartedAt, routingPlan);
+                        }
                         finalizeResponsesStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody,
                                 requestId, start, snapshot, snapshot.status(),
-                                UpstreamExecutionOutcome.UNKNOWN, attemptId.get());
+                                UpstreamExecutionOutcome.UNKNOWN, attemptId.get(), routeHeaders);
                     })
                     .doOnCancel(() -> finalizeResponsesStreamOnce(finalized, ctx, tenant, service, rateCtx,
                             requestBody, requestId, start, terminal.snapshot(), LlmAuditEvent.STATUS_ABORTED,
-                            UpstreamExecutionOutcome.UNKNOWN, attemptId.get()))
+                            UpstreamExecutionOutcome.UNKNOWN, attemptId.get(), routeHeaders))
                     .doOnError(error -> {
                         costBudgetService.noteFailure(requestId, "UPSTREAM", guard.errorCode(error));
                         if (!firstEvent.get() && !finalized.get()) {
                             circuitBreaker.recordFailure(serviceId);
                         }
+                        if (error instanceof UpstreamFailureException ufe) {
+                            recordTelemetryFailure(service.getServiceId(), ufe);
+                        }
                         finalizeResponsesStreamOnce(finalized, ctx, tenant, service, rateCtx,
                                 requestBody, requestId, start, terminal.snapshot(), LlmAuditEvent.STATUS_FAIL,
-                                streamFailureOutcome(error, receivedEvent.get()), attemptId.get());
+                                streamFailureOutcome(error, receivedEvent.get()), attemptId.get(), routeHeaders);
                     });
         });
     }
@@ -242,9 +432,6 @@ public class LlmStreamForwardOrchestrator {
         ForwardContext forwardContext = guard.buildForwardContext(
                 tenant, service, requestBody, ModelOperation.CHAT_COMPLETIONS, protocol);
 
-        boolean auditEnabled = Integer.valueOf(1).equals(tenant.auditEnabled())
-                && tenant.entitlement().auditEnabled();
-
         costBudgetService.begin(ctx, service.getServiceId(), requestId, requestStartedAt, BudgetInvocationMode.STREAM);
         try {
             costBudgetService.prepareStream(ctx, service.getServiceId(), requestId);
@@ -253,6 +440,19 @@ public class LlmStreamForwardOrchestrator {
             costBudgetService.abandon(ctx, requestId);
             throw rejected;
         }
+        return buildChatFlux(ctx, tenant, service, rateCtx, forwardContext, requestBody,
+                requestId, requestStartedAt, source, null, null);
+    }
+
+    private Flux<ServerSentEvent<String>> buildChatFlux(UserContext ctx, TenantSnapshot tenant,
+                                                        LlmServiceDO service, RateLimitContext rateCtx,
+                                                        ForwardContext forwardContext, String requestBody,
+                                                        String requestId, Instant requestStartedAt,
+                                                        InvocationSource source, RoutingPlan routingPlan,
+                                                        RouteResponseHeaders routeHeaders) {
+        String serviceId = String.valueOf(service.getServiceId());
+        boolean auditEnabled = Integer.valueOf(1).equals(tenant.auditEnabled())
+                && tenant.entitlement().auditEnabled();
         AtomicBoolean subscribed = new AtomicBoolean();
         // API 许可只能消费一次，避免冷 Flux 二次订阅重复执行上游。
         return Flux.defer(() -> {
@@ -266,10 +466,12 @@ public class LlmStreamForwardOrchestrator {
                 return Flux.error(rejected);
             }
             long start = requestStartedAt.toEpochMilli();
+            long subscribeStart = System.currentTimeMillis();
             AtomicBoolean firstChunk = new AtomicBoolean(false);
             AtomicBoolean finalized = new AtomicBoolean(false);
             AtomicBoolean evidenceRecorded = new AtomicBoolean();
             AtomicReference<Long> attemptId = new AtomicReference<>();
+            AtomicLong ttftMs = new AtomicLong(0L);
             StreamResponseAccumulator accumulator = new StreamResponseAccumulator(auditEnabled);
 
             return Flux.defer(() -> {
@@ -292,24 +494,38 @@ public class LlmStreamForwardOrchestrator {
                                             accumulator.snapshot().envelope()));
                         }
                         if (firstChunk.compareAndSet(false, true)) {
+                            ttftMs.set(Math.max(1L, System.currentTimeMillis() - subscribeStart));
                             circuitBreaker.recordSuccess(serviceId);
                         }
                     })
-                    .doOnComplete(() -> finalizeStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody,
-                            requestId, start, accumulator,
-                            accumulator.failed() ? LlmAuditEvent.STATUS_FAIL : LlmAuditEvent.STATUS_SUCCESS,
-                            accumulator.failed() ? LlmForwardErrorCodeEnum.FORWARD_FAILED.code() : null, source,
-                            UpstreamExecutionOutcome.UNKNOWN, attemptId.get()))
+                    .doOnComplete(() -> {
+                        if (!accumulator.failed()) {
+                            recordTelemetrySuccess(service.getServiceId(), ttftMs.get(),
+                                    Math.max(1L, System.currentTimeMillis() - subscribeStart));
+                            if (source == InvocationSource.API_KEY) {
+                                recordStickinessOrShadow(ctx, tenant, ModelOperation.CHAT_COMPLETIONS,
+                                        requestBody, service, requestId, requestStartedAt, routingPlan);
+                            }
+                        }
+                        finalizeStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody,
+                                requestId, start, accumulator,
+                                accumulator.failed() ? LlmAuditEvent.STATUS_FAIL : LlmAuditEvent.STATUS_SUCCESS,
+                                accumulator.failed() ? LlmForwardErrorCodeEnum.FORWARD_FAILED.code() : null, source,
+                                UpstreamExecutionOutcome.UNKNOWN, attemptId.get(), routeHeaders);
+                    })
                     .doOnCancel(() -> finalizeStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody,
                             requestId, start, accumulator, LlmAuditEvent.STATUS_ABORTED, null, source,
-                            UpstreamExecutionOutcome.UNKNOWN, attemptId.get()))
+                            UpstreamExecutionOutcome.UNKNOWN, attemptId.get(), routeHeaders))
                     .doOnError(e -> {
                         if (!firstChunk.get() && !finalized.get()) {
                             circuitBreaker.recordFailure(serviceId);
                         }
+                        if (e instanceof UpstreamFailureException ufe) {
+                            recordTelemetryFailure(service.getServiceId(), ufe);
+                        }
                         finalizeStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody, requestId,
                                 start, accumulator, LlmAuditEvent.STATUS_FAIL, guard.errorCode(e), source,
-                                streamFailureOutcome(e, firstChunk.get()), attemptId.get());
+                                streamFailureOutcome(e, firstChunk.get()), attemptId.get(), routeHeaders);
                     });
         });
     }
@@ -318,11 +534,12 @@ public class LlmStreamForwardOrchestrator {
                                     LlmServiceDO service, RateLimitContext rateCtx, String body,
                                     String requestId, long start, StreamResponseAccumulator accumulator,
                                     String status, String errorCode, InvocationSource source,
-                                    UpstreamExecutionOutcome outcome, Long attemptId) {
+                                    UpstreamExecutionOutcome outcome, Long attemptId,
+                                    RouteResponseHeaders routeHeaders) {
         if (finalized.compareAndSet(false, true)) {
             costBudgetService.finalizing(requestId);
             finalizeStream(ctx, tenant, service, rateCtx, body, requestId, start, accumulator,
-                    status, errorCode, source, outcome, attemptId);
+                    status, errorCode, source, outcome, attemptId, routeHeaders);
         }
     }
 
@@ -330,7 +547,8 @@ public class LlmStreamForwardOrchestrator {
                                 RateLimitContext rateCtx, String body, String requestId,
                                 long start, StreamResponseAccumulator accumulator,
                                 String status, String errorCode, InvocationSource source,
-                                UpstreamExecutionOutcome outcome, Long attemptId) {
+                                UpstreamExecutionOutcome outcome, Long attemptId,
+                                RouteResponseHeaders routeHeaders) {
         if (!LlmAuditEvent.STATUS_SUCCESS.equals(status)) {
             costBudgetService.noteFailure(requestId, "UPSTREAM",
                     errorCode == null ? LlmForwardErrorCodeEnum.FORWARD_FAILED.code() : errorCode);
@@ -357,16 +575,17 @@ public class LlmStreamForwardOrchestrator {
                 ? UpstreamCompletionProof.capture(attemptId, requestId, service.getServiceId(),
                 ModelOperation.CHAT_COMPLETIONS, normalized) : null;
         usageAuditPublisher.publishTokenUsage(ctx, tenant.tenantId(), service, responseEnvelope, requestId, status,
-                usageSource, start, ModelOperation.CHAT_COMPLETIONS, source, resolvedOutcome, proof);
+                usageSource, start, ModelOperation.CHAT_COMPLETIONS, source, resolvedOutcome, proof, routeHeaders);
         usageAuditPublisher.publishAuditStream(ctx, tenant, service, body, response, requestId, start, usage, status,
-                errorCode, source);
+                errorCode, source, routeHeaders);
     }
 
     private void finalizeResponsesStreamOnce(AtomicBoolean finalized, UserContext ctx, TenantSnapshot tenant,
                                              LlmServiceDO service, RateLimitContext rateCtx,
                                              String body, String requestId, long start,
                                              ResponsesStreamAccumulator.Snapshot snapshot, String status,
-                                             UpstreamExecutionOutcome outcome, Long attemptId) {
+                                             UpstreamExecutionOutcome outcome, Long attemptId,
+                                             RouteResponseHeaders routeHeaders) {
         if (!finalized.compareAndSet(false, true)) {
             return;
         }
@@ -383,9 +602,40 @@ public class LlmStreamForwardOrchestrator {
                 ? UpstreamCompletionProof.capture(attemptId, requestId, service.getServiceId(),
                 ModelOperation.RESPONSES, normalized) : null;
         usageAuditPublisher.publishTokenUsage(ctx, tenant.tenantId(), service, response, requestId, status,
-                source, start, ModelOperation.RESPONSES, InvocationSource.API_KEY, resolvedOutcome, proof);
+                source, start, ModelOperation.RESPONSES, InvocationSource.API_KEY, resolvedOutcome, proof, routeHeaders);
         usageAuditPublisher.publishAudit(ctx, tenant, service, body, response == null ? null : response.toJSONString(),
-                requestId, start, status, null, ModelOperation.RESPONSES);
+                requestId, start, status, null, ModelOperation.RESPONSES, routeHeaders);
+    }
+
+    private void recordStickinessOrShadow(UserContext ctx, TenantSnapshot tenant, ModelOperation operation,
+                                          String body, LlmServiceDO service, String requestId,
+                                          Instant requestStartedAt, RoutingPlan routingPlan) {
+        if (routingPlan != null && smartModelRouter != null) {
+            smartModelRouter.recordSessionStickiness(
+                    tenant.tenantId(), ctx.getApiKeyId(), routingPlan.sessionId(),
+                    service.getServiceId(), routingPlan.assessment().tier(), routingPlan.policy());
+        } else if (routingPlan == null && shadowCoordinator != null) {
+            shadowCoordinator.maybeSubmitShadow(ctx, tenant, operation, body,
+                    service.getName(), requestId, requestStartedAt);
+        }
+    }
+
+    private void recordTelemetrySuccess(Long serviceId, long ttftMs, long e2eMs) {
+        if (metricsTracker != null) {
+            metricsTracker.recordSuccess(serviceId, ttftMs, e2eMs);
+        }
+    }
+
+    private void recordTelemetryFailure(Long serviceId, UpstreamFailureException e) {
+        if (metricsTracker != null) {
+            metricsTracker.recordFailure(serviceId, e);
+        }
+    }
+
+    private void recordFailover(String reason) {
+        if (meterRegistry != null) {
+            meterRegistry.counter("verse.llm.routing.failover", "reason", reason).increment();
+        }
     }
 
     private UpstreamExecutionOutcome streamFailureOutcome(Throwable error, boolean receivedEvent) {

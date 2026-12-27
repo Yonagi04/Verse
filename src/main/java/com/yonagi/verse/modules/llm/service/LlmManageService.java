@@ -15,6 +15,7 @@ import com.yonagi.verse.modules.llm.api.PricingConfigReqDTO;
 import com.yonagi.verse.modules.llm.api.PricingConfigRespDTO;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.LlmPlanPolicy;
+import com.yonagi.verse.modules.llm.domain.routing.RouteAliasResolver;
 
 import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.util.StrUtil;
@@ -181,6 +182,9 @@ public class LlmManageService {
         String normalizedName = requestParam.getName() == null ? "" : requestParam.getName().trim();
         if (normalizedName.isEmpty()) {
             throw new ClientException("模型注册名称不能为空", BaseErrorCode.CLIENT_ERROR);
+        }
+        if (RouteAliasResolver.isReservedAlias(normalizedName)) {
+            throw new ClientException(LlmManageErrorCodeEnum.LLM_NAME_RESERVED);
         }
         List<CapabilityBindingReqDTO> bindings = CapabilityConfiguration.normalize(requestParam.getCapabilities());
         var credentialMode = CapabilityConfiguration.validate(requestParam.getProvider(),
@@ -399,6 +403,9 @@ public class LlmManageService {
         }
 
         String requestedName = StrUtil.isBlank(requestParam.getName()) ? null : requestParam.getName().trim();
+        if (requestedName != null && RouteAliasResolver.isReservedAlias(requestedName)) {
+            throw new ClientException(LlmManageErrorCodeEnum.LLM_NAME_RESERVED);
+        }
         if (requestedName == null) {
             return readCommittedTx.execute(status -> updateLlmServiceInTransaction(
                     userId, tenantId, serviceId, requestParam, null, returnDetail));

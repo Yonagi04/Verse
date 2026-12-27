@@ -34,14 +34,30 @@ public class InFlightRequestCoalescer {
     /** 仅对安全、有限的 JSON 请求合并；操作和媒体类型参与键计算。 */
     public CoalescedResponse execute(UserContext context, ModelOperation operation, String contentType,
                                      String body, String requestId, Supplier<String> action) {
+        CoalescedResult<String> result = executeTyped(
+                context, operation, contentType, "", body, requestId, action);
+        return new CoalescedResponse(result.requestId(), result.payload());
+    }
+
+    /**
+     * 泛型请求合并执行器：支持携带响应体及智能路由响应头等结构化载荷，并将规范化路由头指纹纳入合并键，
+     * 保证不同策略头不误合并且并发合并方拿到与首发请求一致的 {@code X-Verse-Route-*} 响应头。
+     */
+    public <T> CoalescedResult<T> executeTyped(UserContext context,
+                                               ModelOperation operation,
+                                               String contentType,
+                                               String routeHeaderFingerprint,
+                                               String body,
+                                               String requestId,
+                                               Supplier<T> action) {
         if (operation == ModelOperation.IMAGE_GENERATION || operation == ModelOperation.SPEECH
                 || operation == ModelOperation.TRANSCRIPTION || contentType == null
                 || !contentType.toLowerCase(java.util.Locale.ROOT).endsWith("json")
                 || body != null && body.length() > 1_048_576) {
-            return new CoalescedResponse(requestId, action.get());
+            return new CoalescedResult<>(requestId, action.get());
         }
         if (context == null || context.getCurrentTenantId() == null || context.getApiKeyId() == null) {
-            return new CoalescedResponse(requestId, action.get());
+            return new CoalescedResult<>(requestId, action.get());
         }
 
         RequestKey key = new RequestKey(
@@ -49,6 +65,7 @@ public class InFlightRequestCoalescer {
                 context.getApiKeyId(),
                 operation,
                 contentType,
+                routeHeaderFingerprint == null ? "" : routeHeaderFingerprint,
                 sha256(body == null ? "" : body)
         );
         InFlightRequest candidate = new InFlightRequest(requestId, new CompletableFuture<>());
@@ -56,13 +73,13 @@ public class InFlightRequestCoalescer {
         if (existing != null) {
             log.info("[llm-forward] 合并重复的进行中请求: requestId={}, originalRequestId={}",
                     requestId, existing.requestId());
-            return await(existing);
+            return awaitTyped(existing);
         }
 
         try {
-            String response = action.get();
-            candidate.response().complete(response);
-            return new CoalescedResponse(requestId, response);
+            T payload = action.get();
+            candidate.response().complete(payload);
+            return new CoalescedResult<>(requestId, payload);
         } catch (RuntimeException | Error e) {
             candidate.response().completeExceptionally(e);
             throw e;
@@ -71,9 +88,10 @@ public class InFlightRequestCoalescer {
         }
     }
 
-    private CoalescedResponse await(InFlightRequest request) {
+    @SuppressWarnings("unchecked")
+    private <T> CoalescedResult<T> awaitTyped(InFlightRequest request) {
         try {
-            return new CoalescedResponse(request.requestId(), request.response().join());
+            return new CoalescedResult<>(request.requestId(), (T) request.response().join());
         } catch (CompletionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException runtimeException) {
@@ -97,13 +115,17 @@ public class InFlightRequestCoalescer {
     }
 
     private record RequestKey(Long tenantId, Long apiKeyId, ModelOperation operation,
-                              String contentType, String bodyDigest) {
+                              String contentType, String routeHeaderFingerprint, String bodyDigest) {
     }
 
-    private record InFlightRequest(String requestId, CompletableFuture<String> response) {
+    private record InFlightRequest(String requestId, CompletableFuture<Object> response) {
     }
 
     /** 合并后的响应及其原始请求追踪 ID。 */
     public record CoalescedResponse(String requestId, String body) {
+    }
+
+    /** 泛型合并结果（携带原始请求追踪 ID 与完整载荷）。 */
+    public record CoalescedResult<T>(String requestId, T payload) {
     }
 }

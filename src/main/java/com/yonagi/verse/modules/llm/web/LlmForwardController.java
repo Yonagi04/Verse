@@ -4,9 +4,14 @@ import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONObject;
 import com.yonagi.verse.common.convention.exception.AbstractException;
 import com.yonagi.verse.common.convention.exception.ServerException;
+import com.yonagi.verse.modules.llm.api.ForwardResult;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.common.convention.exception.ClientException;
+import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
+import com.yonagi.verse.modules.llm.api.RouteResponseHeaders;
+import com.yonagi.verse.modules.llm.api.StreamForwardResult;
+import com.yonagi.verse.modules.llm.domain.routing.RouteAliasResolver;
 import com.yonagi.verse.modules.llm.infra.provider.AdapterExchange;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.common.security.UserContextHolder;
@@ -60,6 +65,8 @@ import java.util.Objects;
 public class LlmForwardController {
 
     private static final String HEADER_REQUEST_ID = "x-request-id";
+    private static final String HEADER_ROUTE_STRATEGY_REQ = "X-Verse-Route-Strategy";
+    private static final String HEADER_ROUTE_SESSION_REQ = "X-Verse-Session-Id";
     private static final String MODEL_LIST_OBJECT = "list";
     private static final String MODEL_OBJECT = "model";
 
@@ -182,46 +189,64 @@ public class LlmForwardController {
         }
     }
 
+    /** 兼容既有单测直接 Java 调用的无头重载。 */
+    public ResponseEntity<Publisher<String>> responses(String body) {
+        return responses(body, null, null);
+    }
+
     @PostMapping(value = "/responses", produces = {MediaType.APPLICATION_JSON_VALUE, MediaType.TEXT_EVENT_STREAM_VALUE})
-    public ResponseEntity<Publisher<String>> responses(@RequestBody String body) {
-        return jsonOperation(ModelOperation.RESPONSES, body);
+    public ResponseEntity<Publisher<String>> responses(
+            @RequestBody String body,
+            @RequestHeader(value = HEADER_ROUTE_STRATEGY_REQ, required = false) String routeStrategy,
+            @RequestHeader(value = HEADER_ROUTE_SESSION_REQ, required = false) String routeSessionId) {
+        return jsonOperation(ModelOperation.RESPONSES, body, RouteRequestOptions.of(routeStrategy, routeSessionId));
     }
 
     @PostMapping(value = "/embeddings", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<Publisher<String>> embeddings(@RequestBody String body) {
-        return jsonOperation(ModelOperation.EMBEDDINGS, body);
+        return jsonOperation(ModelOperation.EMBEDDINGS, body, RouteRequestOptions.EMPTY);
     }
 
     @PostMapping(value = "/images/generations", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<Publisher<String>> images(@RequestBody String body) {
-        return jsonOperation(ModelOperation.IMAGE_GENERATION, body);
+        return jsonOperation(ModelOperation.IMAGE_GENERATION, body, RouteRequestOptions.EMPTY);
     }
 
-    private ResponseEntity<Publisher<String>> jsonOperation(ModelOperation operation, String body) {
+    private ResponseEntity<Publisher<String>> jsonOperation(ModelOperation operation,
+                                                            String body,
+                                                            RouteRequestOptions routeOptions) {
         UserContext ctx = UserContextHolder.get();
         String requestId = String.valueOf(SnowflakeIdUtil.nextId());
         Instant started = Instant.now();
         try {
             if (operation == ModelOperation.RESPONSES && isStreamRequest(body)) {
-                Flux<String> events = llmForwardService.responsesStream(ctx, body, requestId, started)
-                        .map(this::toNamedSse);
-                return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM)
-                        .header(HEADER_REQUEST_ID, requestId).body(events);
+                StreamForwardResult streamResult = invokeResponsesStream(ctx, body, routeOptions, requestId, started);
+                Flux<String> events = streamResult.stream().map(this::toNamedSse);
+                ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
+                        .contentType(MediaType.TEXT_EVENT_STREAM)
+                        .header(HEADER_REQUEST_ID, requestId);
+                applyRouteHeaders(builder, streamResult.routeHeaders());
+                return builder.body(events);
             }
-            llmForwardService.preflight(ctx, operation, body);
-            String response;
+            invokePreflight(ctx, operation, body, routeOptions);
+            ForwardResult forwardResult;
             String responseId = requestId;
             if (operation == ModelOperation.IMAGE_GENERATION) {
-                response = llmForwardService.jsonCompletion(ctx, operation, body, requestId, started);
+                forwardResult = invokeJsonCompletion(ctx, operation, body, routeOptions, requestId, started);
             } else {
-                InFlightRequestCoalescer.CoalescedResponse result = inFlightRequestCoalescer.execute(
-                        ctx, operation, MediaType.APPLICATION_JSON_VALUE, body, requestId,
-                        () -> llmForwardService.jsonCompletion(ctx, operation, body, requestId, started));
-                response = result.body();
-                responseId = result.requestId();
+                InFlightRequestCoalescer.CoalescedResult<ForwardResult> coalesced =
+                        inFlightRequestCoalescer.executeTyped(
+                                ctx, operation, MediaType.APPLICATION_JSON_VALUE,
+                                routeHeaderFingerprint(routeOptions), body, requestId,
+                                () -> invokeJsonCompletion(ctx, operation, body, routeOptions, requestId, started));
+                forwardResult = coalesced.payload();
+                responseId = coalesced.requestId();
             }
-            return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON)
-                    .header(HEADER_REQUEST_ID, responseId).body(Mono.just(response));
+            ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .header(HEADER_REQUEST_ID, responseId);
+            applyRouteHeaders(builder, forwardResult.routeHeaders());
+            return builder.body(Mono.just(forwardResult.body()));
         } catch (AbstractException e) {
             return toOpenAiError(e, requestId);
         } catch (Exception e) {
@@ -245,28 +270,42 @@ public class LlmForwardController {
         return frame.append('\n').toString();
     }
 
+    /** 兼容既有单测直接 Java 调用的无头重载。 */
+    public ResponseEntity<Publisher<String>> chatCompletion(String body) {
+        return chatCompletion(body, null, null);
+    }
+
     @PostMapping(
             value = "/chat/completions",
             produces = {MediaType.APPLICATION_JSON_VALUE, MediaType.TEXT_EVENT_STREAM_VALUE})
-    public ResponseEntity<Publisher<String>> chatCompletion(@RequestBody String body) {
+    public ResponseEntity<Publisher<String>> chatCompletion(
+            @RequestBody String body,
+            @RequestHeader(value = HEADER_ROUTE_STRATEGY_REQ, required = false) String routeStrategy,
+            @RequestHeader(value = HEADER_ROUTE_SESSION_REQ, required = false) String routeSessionId) {
         UserContext ctx = UserContextHolder.get();
         String requestId = String.valueOf(SnowflakeIdUtil.nextId());
         Instant requestStartedAt = Instant.now();
+        RouteRequestOptions routeOptions = RouteRequestOptions.of(routeStrategy, routeSessionId);
         if (isStreamRequest(body)) {
-            return streamCompletion(ctx, body, requestId, requestStartedAt);
+            return streamCompletion(ctx, body, routeOptions, requestId, requestStartedAt);
         }
         try {
-            llmForwardService.preflight(ctx, ModelOperation.CHAT_COMPLETIONS, body);
-            InFlightRequestCoalescer.CoalescedResponse response = inFlightRequestCoalescer.execute(
-                    ctx,
-                    body,
-                    requestId,
-                    () -> llmForwardService.chatCompletion(ctx, body, requestId, requestStartedAt)
-            );
-            return ResponseEntity.ok()
+            invokePreflight(ctx, ModelOperation.CHAT_COMPLETIONS, body, routeOptions);
+            InFlightRequestCoalescer.CoalescedResult<ForwardResult> coalesced =
+                    inFlightRequestCoalescer.executeTyped(
+                            ctx,
+                            ModelOperation.CHAT_COMPLETIONS,
+                            MediaType.APPLICATION_JSON_VALUE,
+                            routeHeaderFingerprint(routeOptions),
+                            body,
+                            requestId,
+                            () -> invokeChatCompletion(ctx, body, routeOptions, requestId, requestStartedAt)
+                    );
+            ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
                     .contentType(MediaType.APPLICATION_JSON)
-                    .header(HEADER_REQUEST_ID, response.requestId())
-                    .body(Mono.just(response.body()));
+                    .header(HEADER_REQUEST_ID, coalesced.requestId());
+            applyRouteHeaders(builder, coalesced.payload().routeHeaders());
+            return builder.body(Mono.just(coalesced.payload().body()));
         } catch (AbstractException e) {
             return toOpenAiError(e, requestId);
         } catch (Exception e) {
@@ -276,23 +315,99 @@ public class LlmForwardController {
     }
 
     /**
-     * 流式转发：pre-flight 失败同步转 OpenAI JSON error；成功后返回 SSE 事件流。
+     * 流式转发：pre-flight 失败同步转 OpenAI JSON error；成功后返回精确路由响应头与 SSE 事件流。
      */
     private ResponseEntity<Publisher<String>> streamCompletion(UserContext ctx, String body,
-                                                                String requestId, Instant requestStartedAt) {
+                                                               RouteRequestOptions routeOptions,
+                                                               String requestId, Instant requestStartedAt) {
         try {
-            Flux<String> flux = llmForwardService.chatCompletionStream(ctx, body, requestId, requestStartedAt)
-                    .map(this::toDataOnlySse);
-            return ResponseEntity.ok()
+            StreamForwardResult streamResult = invokeChatStream(ctx, body, routeOptions, requestId, requestStartedAt);
+            Flux<String> flux = streamResult.stream().map(this::toDataOnlySse);
+            ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
                     .contentType(MediaType.TEXT_EVENT_STREAM)
-                    .header(HEADER_REQUEST_ID, requestId)
-                    .body(flux);
+                    .header(HEADER_REQUEST_ID, requestId);
+            applyRouteHeaders(builder, streamResult.routeHeaders());
+            return builder.body(flux);
         } catch (AbstractException e) {
             return toOpenAiError(e, requestId);
         } catch (Exception e) {
             log.error("[llm-forward] 流式转发未预期异常: requestId={}", requestId, e);
             return toOpenAiError(new ServerException(LlmForwardErrorCodeEnum.FORWARD_FAILED), requestId);
         }
+    }
+
+    private void invokePreflight(UserContext ctx, ModelOperation operation, String body,
+                                 RouteRequestOptions routeOptions) {
+        if (!requiresRoutingMetadata(body, routeOptions)) {
+            llmForwardService.preflight(ctx, operation, body);
+        } else {
+            llmForwardService.preflight(ctx, operation, body, routeOptions);
+        }
+    }
+
+    private ForwardResult invokeJsonCompletion(UserContext ctx, ModelOperation operation, String body,
+                                               RouteRequestOptions routeOptions, String requestId, Instant started) {
+        if ((operation != ModelOperation.RESPONSES && operation != ModelOperation.CHAT_COMPLETIONS)
+                || !requiresRoutingMetadata(body, routeOptions)) {
+            return new ForwardResult(llmForwardService.jsonCompletion(ctx, operation, body, requestId, started), null);
+        }
+        return llmForwardService.jsonCompletionWithHeaders(ctx, operation, body, routeOptions, requestId, started);
+    }
+
+    private ForwardResult invokeChatCompletion(UserContext ctx, String body, RouteRequestOptions routeOptions,
+                                               String requestId, Instant started) {
+        if (!requiresRoutingMetadata(body, routeOptions)) {
+            return new ForwardResult(llmForwardService.chatCompletion(ctx, body, requestId, started), null);
+        }
+        return llmForwardService.chatCompletionWithHeaders(ctx, body, routeOptions, requestId, started);
+    }
+
+    private StreamForwardResult invokeResponsesStream(UserContext ctx, String body, RouteRequestOptions routeOptions,
+                                                      String requestId, Instant started) {
+        if (!requiresRoutingMetadata(body, routeOptions)) {
+            return new StreamForwardResult(llmForwardService.responsesStream(ctx, body, requestId, started), null);
+        }
+        return llmForwardService.responsesStreamWithHeaders(ctx, body, routeOptions, requestId, started);
+    }
+
+    private StreamForwardResult invokeChatStream(UserContext ctx, String body, RouteRequestOptions routeOptions,
+                                                 String requestId, Instant started) {
+        if (!requiresRoutingMetadata(body, routeOptions)) {
+            return new StreamForwardResult(llmForwardService.chatCompletionStream(ctx, body, requestId, started), null);
+        }
+        return llmForwardService.chatCompletionStreamWithHeaders(ctx, body, routeOptions, requestId, started);
+    }
+
+    private boolean requiresRoutingMetadata(String body, RouteRequestOptions routeOptions) {
+        if (routeOptions != null && (routeOptions.strategyHeader() != null || routeOptions.sessionId() != null)) {
+            return true;
+        }
+        try {
+            JSONObject json = JSON.parseObject(body);
+            return json != null && RouteAliasResolver.isReservedAlias(json.getString("model"));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void applyRouteHeaders(ResponseEntity.BodyBuilder builder, RouteResponseHeaders headers) {
+        if (headers == null) {
+            return;
+        }
+        builder.header(RouteResponseHeaders.HEADER_ROUTED_MODEL, headers.routedModel())
+                .header(RouteResponseHeaders.HEADER_ROUTE_STRATEGY, headers.strategy())
+                .header(RouteResponseHeaders.HEADER_ROUTE_COMPLEXITY, headers.complexity())
+                .header(RouteResponseHeaders.HEADER_ROUTE_LATENCY_MS, String.valueOf(headers.routeLatencyMs()))
+                .header(RouteResponseHeaders.HEADER_ROUTE_ATTEMPTS, String.valueOf(headers.attempts()));
+    }
+
+    private String routeHeaderFingerprint(RouteRequestOptions options) {
+        if (options == null || (options.strategyHeader() == null && options.sessionId() == null)) {
+            return "";
+        }
+        String strategy = options.strategyHeader() == null ? "" : options.strategyHeader().toUpperCase(java.util.Locale.ROOT);
+        String session = options.sessionId() == null ? "" : options.sessionId();
+        return strategy + "|" + session;
     }
 
     /**
@@ -382,7 +497,7 @@ public class LlmForwardController {
             case "A000801" -> HttpStatus.UNAUTHORIZED;
             case "A000802" -> HttpStatus.TOO_MANY_REQUESTS;
             case "A000803" -> HttpStatus.SERVICE_UNAVAILABLE;
-            case "B000802" -> HttpStatus.SERVICE_UNAVAILABLE;
+            case "B000801", "B000802" -> HttpStatus.SERVICE_UNAVAILABLE;
             case "A000805" -> HttpStatus.GATEWAY_TIMEOUT;
             case "A001809" -> HttpStatus.FORBIDDEN;
             case "A000806", "A001811" -> HttpStatus.PAYLOAD_TOO_LARGE;
