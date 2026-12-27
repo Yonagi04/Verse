@@ -19,7 +19,10 @@ import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.time.*;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 @Service
@@ -30,6 +33,12 @@ public class PricingResolver implements PricingResolverPort {
     private final LlmServicePricingMapper pricingMapper;
     private final LlmPricingPeakPeriodMapper peakMapper;
     private final QueryCache queryCache;
+    private TenantPricingRulesCacheReader tenantRulesCacheReader;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setTenantRulesCacheReader(TenantPricingRulesCacheReader tenantRulesCacheReader) {
+        this.tenantRulesCacheReader = tenantRulesCacheReader;
+    }
 
     public record Rules(
             /** 所有历史价格版本。 */ List<LlmServicePricingDO> prices,
@@ -75,6 +84,76 @@ public class PricingResolver implements PricingResolverPort {
                 peak == null ? null : peak.getPeriodId(), miss, hit, output, request,
                 pricing.getEffectiveFrom().atZone(SHANGHAI).toInstant(),
                 pricing.getEffectiveTo() == null ? null : pricing.getEffectiveTo().atZone(SHANGHAI).toInstant());
+    }
+
+    /**
+     * 批量解析租户内一组候选服务在指定时刻的分时定价快照（专供智能路由防 N+1）。
+     *
+     * <p>底层通过独立 Bean {@link TenantPricingRulesCacheReader} 仅执行 1 次租户级缓存读取，
+     * 仅加载 {@code effective_to IS NULL} 活跃定价版本并在纯内存中完成高峰时段判定。</p>
+     *
+     * @param tenantId         租户业务 ID
+     * @param serviceIds       候选服务业务 ID 集合
+     * @param requestStartedAt 请求发起时间
+     * @return 按 {@code serviceId} 索引的定价快照映射（未配置定价者对应 {@link PricingSnapshot#unpriced()}）
+     */
+    public Map<Long, PricingSnapshot> resolveBatch(Long tenantId,
+                                                   Collection<Long> serviceIds,
+                                                   Instant requestStartedAt) {
+        if (tenantId == null || serviceIds == null || serviceIds.isEmpty()) {
+            return Map.of();
+        }
+        TenantPricingRulesCacheReader.ActiveTenantRules active = tenantRulesCacheReader != null
+                ? tenantRulesCacheReader.loadActiveRules(tenantId)
+                : loadActiveRulesFallback(tenantId);
+        Map<Long, LlmServicePricingDO> latestByService = new HashMap<>();
+        for (LlmServicePricingDO pricing : active.activePrices()) {
+            if (pricing == null || pricing.getServiceId() == null) {
+                continue;
+            }
+            latestByService.merge(pricing.getServiceId(), pricing, (existing, candidate) ->
+                    existing.getEffectiveFrom() != null && candidate.getEffectiveFrom() != null
+                            && candidate.getEffectiveFrom().isAfter(existing.getEffectiveFrom())
+                            ? candidate : existing);
+        }
+        LocalDateTime local = LocalDateTime.ofInstant(requestStartedAt, SHANGHAI);
+        int minute = local.getHour() * 60 + local.getMinute();
+        int weekdayBit = 1 << (local.getDayOfWeek().getValue() - 1);
+        Map<Long, PricingSnapshot> result = new HashMap<>(serviceIds.size());
+        for (Long serviceId : serviceIds) {
+            if (serviceId == null) {
+                continue;
+            }
+            LlmServicePricingDO pricing = latestByService.get(serviceId);
+            if (pricing == null || pricing.getEffectiveFrom() == null || local.isBefore(pricing.getEffectiveFrom())) {
+                result.put(serviceId, PricingSnapshot.unpriced());
+                continue;
+            }
+            List<LlmPricingPeakPeriodDO> periods = active.peaksByPricingId()
+                    .getOrDefault(pricing.getPricingId(), List.of());
+            LlmPricingPeakPeriodDO peak = periods.stream()
+                    .filter(p -> (p.getWeekdayMask() & weekdayBit) != 0
+                            && p.getStartMinute() <= minute && minute < p.getEndMinute())
+                    .findFirst().orElse(null);
+            result.put(serviceId, snapshot(pricing, peak));
+        }
+        return result;
+    }
+
+    private TenantPricingRulesCacheReader.ActiveTenantRules loadActiveRulesFallback(Long tenantId) {
+        List<LlmServicePricingDO> activePrices = pricingMapper.selectList(
+                Wrappers.lambdaQuery(LlmServicePricingDO.class)
+                        .eq(LlmServicePricingDO::getTenantId, tenantId)
+                        .isNull(LlmServicePricingDO::getEffectiveTo));
+        if (activePrices == null || activePrices.isEmpty()) {
+            return new TenantPricingRulesCacheReader.ActiveTenantRules(List.of(), Map.of());
+        }
+        List<Long> pricingIds = activePrices.stream().map(LlmServicePricingDO::getPricingId).distinct().toList();
+        Map<Long, List<LlmPricingPeakPeriodDO>> peaks = peakMapper.selectList(
+                        Wrappers.lambdaQuery(LlmPricingPeakPeriodDO.class)
+                                .in(LlmPricingPeakPeriodDO::getPricingId, pricingIds))
+                .stream().collect(java.util.stream.Collectors.groupingBy(LlmPricingPeakPeriodDO::getPricingId));
+        return new TenantPricingRulesCacheReader.ActiveTenantRules(activePrices, peaks);
     }
 
     public void invalidateCurrent(Long serviceId) {

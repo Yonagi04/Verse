@@ -253,4 +253,86 @@ public class LlmCostBudgetLedger {
     }
     public static List<String> channels(LlmCostBudgetDO row) { return JSON.parseArray(row.getWarningChannels(), String.class); }
     public static String amount(BigDecimal value) { return value == null ? null : value.stripTrailingZeros().toPlainString(); }
+
+    /**
+     * 无锁批量只读探测：识别已知账本不可用（{@code cost_data_reason != null}）或周期已达限额的模型服务 ID。
+     *
+     * <p>若候选集合中没有任何模型开启单模型成本限制，立即短路返回空集（跳过周期表与对账暂存查询）。
+     * 尚未物化的周期行视为非耗尽软提示，最终强一致拦截仍由执行期 {@code begin/permit} 兜底。</p>
+     */
+    public Set<Long> findKnownUnavailableOrExhaustedModelIds(Long tenantId, Collection<Long> serviceIds) {
+        if (tenantId == null || serviceIds == null || serviceIds.isEmpty()) {
+            return Set.of();
+        }
+        List<Long> ids = serviceIds.stream().filter(Objects::nonNull).distinct().toList();
+        if (ids.isEmpty()) {
+            return Set.of();
+        }
+        List<LlmCostBudgetDO> enabledConfigs = budgets.selectList(
+                com.baomidou.mybatisplus.core.toolkit.Wrappers.lambdaQuery(LlmCostBudgetDO.class)
+                        .eq(LlmCostBudgetDO::getTenantId, tenantId)
+                        .in(LlmCostBudgetDO::getServiceId, ids)
+                        .eq(LlmCostBudgetDO::getCostLimitEnabled, true));
+        if (enabledConfigs == null || enabledConfigs.isEmpty()) {
+            return Set.of();
+        }
+        if (!costingEnabled || !outboxProperties.isEnabled()) {
+            return enabledConfigs.stream().map(LlmCostBudgetDO::getServiceId)
+                    .collect(java.util.stream.Collectors.toSet());
+        }
+        Set<Long> blocked = new HashSet<>();
+        List<LlmCostBudgetDO> checkable = new ArrayList<>();
+        for (LlmCostBudgetDO cfg : enabledConfigs) {
+            if (cfg.getCostDataReason() != null) {
+                blocked.add(cfg.getServiceId());
+            } else {
+                checkable.add(cfg);
+            }
+        }
+        if (checkable.isEmpty()) {
+            return Set.copyOf(blocked);
+        }
+        Instant now = time.now();
+        boolean reconciliationActive = reconciledBudgets != null && reconciledBudgets.enabled();
+        CostReconciliationBudgetRead.StagedCosts staged = reconciliationActive
+                ? reconciledBudgets.staged(tenantId, now)
+                : CostReconciliationBudgetRead.StagedCosts.EMPTY;
+        if (reconciliationActive && !staged.available()) {
+            checkable.forEach(cfg -> blocked.add(cfg.getServiceId()));
+            return Set.copyOf(blocked);
+        }
+        List<Long> checkableIds = checkable.stream().map(LlmCostBudgetDO::getServiceId).toList();
+        List<CostBudgetPeriodDO> periodRows = periods.selectList(
+                com.baomidou.mybatisplus.core.toolkit.Wrappers.lambdaQuery(CostBudgetPeriodDO.class)
+                        .eq(CostBudgetPeriodDO::getTenantId, tenantId)
+                        .eq(CostBudgetPeriodDO::getScopeType, "LLM")
+                        .in(CostBudgetPeriodDO::getScopeId, checkableIds)
+                        .ge(CostBudgetPeriodDO::getPeriodStart, time.earliest(now)));
+        Map<String, CostBudgetPeriodDO> indexed = new HashMap<>();
+        if (periodRows != null) {
+            for (CostBudgetPeriodDO row : periodRows) {
+                indexed.put(row.getScopeId() + ":" + row.getPeriodType() + ":" + row.getPeriodStart(), row);
+            }
+        }
+        List<BudgetPeriodResolver.Period> activePeriods = time.resolve(now);
+        for (LlmCostBudgetDO cfg : checkable) {
+            for (BudgetPeriodResolver.Period period : activePeriods) {
+                BigDecimal limitVal = limit(cfg, period.type());
+                if (limitVal == null) {
+                    continue;
+                }
+                CostBudgetPeriodDO existing = indexed.get(
+                        cfg.getServiceId() + ":" + period.type() + ":" + period.start());
+                CostBudgetPeriodDO base = existing != null ? existing : empty(cfg, period);
+                CostBudgetPeriodDO effective = reconciliationActive
+                        ? staged.include(base, period, null, cfg.getServiceId())
+                        : base;
+                if (effective.getUsedCostFen() != null && effective.getUsedCostFen().compareTo(limitVal) >= 0) {
+                    blocked.add(cfg.getServiceId());
+                    break;
+                }
+            }
+        }
+        return Set.copyOf(blocked);
+    }
 }

@@ -7,13 +7,14 @@ import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 public final class UpstreamErrors {
     private UpstreamErrors() {}
 
-    /** 根据 HTTP 状态保留执行证据和重试分类；response 仅为兼容旧调用签名，不解析或保留。 */
+    /** 根据 HTTP 状态保留执行证据、重试分类与原始状态码；response 仅为兼容旧调用签名，不解析或保留。 */
     public static UpstreamFailureException from(int status, String response) {
+        boolean retryable = status == 429 || status >= 500;
+        UpstreamExecutionOutcome outcome = status >= 500 || status == 408 || status == 409
+                ? UpstreamExecutionOutcome.UNKNOWN : UpstreamExecutionOutcome.REJECTED;
+        boolean healthFailure = retryable || outcome == UpstreamExecutionOutcome.UNKNOWN;
         return new UpstreamFailureException(LlmForwardErrorCodeEnum.UPSTREAM_ERROR.message(),
-                LlmForwardErrorCodeEnum.UPSTREAM_ERROR,
-                status == 429 || status >= 500,
-                status >= 500 || status == 408 || status == 409
-                        ? UpstreamExecutionOutcome.UNKNOWN : UpstreamExecutionOutcome.REJECTED);
+                LlmForwardErrorCodeEnum.UPSTREAM_ERROR, retryable, outcome, healthFailure, status, null);
     }
 
     public static UpstreamFailureException timeout() {

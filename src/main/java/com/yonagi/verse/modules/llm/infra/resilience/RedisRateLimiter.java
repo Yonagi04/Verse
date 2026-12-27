@@ -12,7 +12,11 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -48,6 +52,60 @@ public class RedisRateLimiter implements RateLimiter, TenantRateLimitInvalidator
         checkDimension(DIM_TENANT, ctx.getTenantId(), ctx.getTenantRpm(), ctx.getTenantTpm());
         checkDimension(DIM_KEY, ctx.getApiKeyId(), ctx.getApiKeyRpm(), ctx.getApiKeyTpm());
         checkDimension(DIM_MODEL, ctx.getServiceId(), ctx.getModelRpm(), ctx.getModelTpm());
+    }
+
+    @Override
+    public void checkTenantAndKey(RateLimitContext ctx) {
+        checkDimension(DIM_TENANT, ctx.getTenantId(), ctx.getTenantRpm(), ctx.getTenantTpm());
+        checkDimension(DIM_KEY, ctx.getApiKeyId(), ctx.getApiKeyRpm(), ctx.getApiKeyTpm());
+    }
+
+    @Override
+    public boolean tryAcquireModel(Long serviceId, Integer modelRpm, Integer modelTpm) {
+        if (serviceId == null) {
+            return true;
+        }
+        // 先检查只读 TPM 水位，避免 TPM 已满载时浪费扣减该模型的 RPM 计数。
+        if (modelTpm != null && modelTpm > 0 && currentTpm(DIM_MODEL, serviceId) >= modelTpm) {
+            return false;
+        }
+        if (modelRpm != null && modelRpm > 0 && !tryAcquireRpm(DIM_MODEL, serviceId, modelRpm)) {
+            return false;
+        }
+        return true;
+    }
+
+    @Override
+    public Map<Long, ModelRateUsage> peekModelUsage(Collection<Long> serviceIds) {
+        if (serviceIds == null || serviceIds.isEmpty()) {
+            return Map.of();
+        }
+        List<Long> ids = serviceIds.stream().filter(java.util.Objects::nonNull).distinct().toList();
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        long minute = epochMinute();
+        List<String> keys = new ArrayList<>(ids.size() * 2);
+        for (Long id : ids) {
+            keys.add(RedisKeyConstant.RATE_LIMIT_RPM_KEY + DIM_MODEL + ":" + id + ":" + minute);
+            keys.add(RedisKeyConstant.RATE_LIMIT_TPM_KEY + DIM_MODEL + ":" + id + ":" + minute);
+        }
+        try {
+            List<String> values = stringRedisTemplate.opsForValue().multiGet(keys);
+            if (values == null || values.size() != keys.size()) {
+                return Map.of();
+            }
+            Map<Long, ModelRateUsage> result = new HashMap<>(ids.size());
+            for (int i = 0; i < ids.size(); i++) {
+                long rpm = parseCounter(values.get(i * 2));
+                long tpm = parseCounter(values.get(i * 2 + 1));
+                result.put(ids.get(i), new ModelRateUsage(rpm, tpm));
+            }
+            return result;
+        } catch (RuntimeException e) {
+            log.debug("[llm-ratelimit] 批量探测模型限流水位失败，降级为空快照: count={}", ids.size(), e);
+            return Map.of();
+        }
     }
 
     @Override
@@ -103,6 +161,17 @@ public class RedisRateLimiter implements RateLimiter, TenantRateLimitInvalidator
         String key = RedisKeyConstant.RATE_LIMIT_TPM_KEY + dimension + ":" + id + ":" + epochMinute();
         stringRedisTemplate.opsForValue().increment(key, totalTokens);
         stringRedisTemplate.expire(key, WINDOW_TTL_SECONDS, TimeUnit.SECONDS);
+    }
+
+    private long parseCounter(String value) {
+        if (value == null) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException ignored) {
+            return 0L;
+        }
     }
 
     private long epochMinute() {

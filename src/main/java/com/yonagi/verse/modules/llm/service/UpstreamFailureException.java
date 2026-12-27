@@ -22,6 +22,9 @@ public class UpstreamFailureException extends ClientException {
     /** 是否影响上游健康度；调用方取消和本机容量拒绝不能归咎于上游。 */
     private final boolean upstreamHealthFailure;
 
+    /** 上游 HTTP 状态码（仅来自 HTTP/SDK 状态响应时非空，供遥测精准识别 429/401/403/5xx）。 */
+    private final Integer upstreamStatus;
+
     public UpstreamFailureException(String message, IErrorCode errorCode, boolean retryable) {
         this(message, errorCode, retryable, UpstreamExecutionOutcome.UNKNOWN);
     }
@@ -34,16 +37,23 @@ public class UpstreamFailureException extends ClientException {
 
     public UpstreamFailureException(String message, IErrorCode errorCode, boolean retryable,
                                     UpstreamExecutionOutcome executionOutcome, boolean upstreamHealthFailure) {
-        this(message, errorCode, retryable, executionOutcome, upstreamHealthFailure, null);
+        this(message, errorCode, retryable, executionOutcome, upstreamHealthFailure, null, null);
     }
 
     public UpstreamFailureException(String message, IErrorCode errorCode, boolean retryable,
                                     UpstreamExecutionOutcome executionOutcome, boolean upstreamHealthFailure,
                                     Throwable cause) {
+        this(message, errorCode, retryable, executionOutcome, upstreamHealthFailure, null, cause);
+    }
+
+    public UpstreamFailureException(String message, IErrorCode errorCode, boolean retryable,
+                                    UpstreamExecutionOutcome executionOutcome, boolean upstreamHealthFailure,
+                                    Integer upstreamStatus, Throwable cause) {
         super(message, cause, errorCode);
         this.retryable = retryable;
         this.executionOutcome = java.util.Objects.requireNonNull(executionOutcome);
         this.upstreamHealthFailure = upstreamHealthFailure;
+        this.upstreamStatus = upstreamStatus;
     }
 
     public boolean isRetryable() {
@@ -54,5 +64,9 @@ public class UpstreamFailureException extends ClientException {
 
     public boolean isUpstreamHealthFailure() {
         return upstreamHealthFailure;
+    }
+
+    public Integer getUpstreamStatus() {
+        return upstreamStatus;
     }
 }

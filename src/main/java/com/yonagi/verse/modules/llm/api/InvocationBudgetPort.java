@@ -6,6 +6,8 @@ import com.yonagi.verse.modules.usage.api.UpstreamExecutionOutcome;
 import com.yonagi.verse.modules.usage.api.UsageBreakdown;
 
 import java.time.Instant;
+import java.util.Collection;
+import java.util.Set;
 
 /**
  * LLM 调用主链路预算控制与生命周期结算端口，由预算域实现。
@@ -72,4 +74,16 @@ public interface InvocationBudgetPort {
 
     /** 基于用量事件与上游完成证明完成预算结算。 */
     void settle(TokenUsageEvent event, UpstreamCompletionProof proof);
+
+    /**
+     * 无锁批量只读提示：返回给定模型集合中当前已知预算账本不可用（{@code cost_data_reason != null}）
+     * 或已达成本限额的模型服务 ID 集合（仅作智能路由软过滤，执行期仍由 {@link #begin}/{@link #permit} 强一致兜底）。
+     *
+     * @param tenantId   租户业务 ID
+     * @param serviceIds 候选服务业务 ID 集合
+     * @return 已知不可用或已达预算限额的服务 ID 集合
+     */
+    default Set<Long> findKnownUnavailableOrExhaustedModelIds(Long tenantId, Collection<Long> serviceIds) {
+        return Set.of();
+    }
 }

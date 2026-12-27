@@ -862,6 +862,17 @@ public class CostBudgetService implements ApiKeyBudgetPort, UsageEventIdResolver
         });
     }
 
+    /** 无锁批量只读模型预算不可用/耗尽提示（Fail-Safe：数据库异常时返回空集，由执行期强锁兜底）。 */
+    @Override
+    public Set<Long> findKnownUnavailableOrExhaustedModelIds(Long tenantId, Collection<Long> serviceIds) {
+        try {
+            return llmBudgets.findKnownUnavailableOrExhaustedModelIds(tenantId, serviceIds);
+        } catch (RuntimeException failure) {
+            log.debug("[cost-budget] 无锁批量预算软提示查询失败，降级为空提示: tenantId={}", tenantId, failure);
+            return Set.of();
+        }
+    }
+
     private static BigDecimal limit(ApiKeyBudgetState key, String type) {
         return switch (type) { case "DAY" -> key.getCostLimitDailyFen(); case "WEEK" -> key.getCostLimitWeeklyFen();
             default -> key.getCostLimitMonthlyFen(); };

@@ -158,7 +158,17 @@ public class BedrockChatAdapter implements ProviderAdapter, AdapterRegistration 
                     ConverseStreamResponseHandler.builder().subscriber(visitor).build());
             future.whenComplete((ignored, error) -> {
                 if (!ended.compareAndSet(false, true)) return;
-                if (error != null) sink.error(error);
+                if (error != null) {
+                    Throwable cause = error instanceof java.util.concurrent.CompletionException ce && ce.getCause() != null
+                            ? ce.getCause() : error;
+                    if (cause instanceof BedrockRuntimeException bedrockError) {
+                        sink.error(UpstreamErrors.from(bedrockError.statusCode(), null));
+                    } else if (cause instanceof SdkClientException) {
+                        sink.error(UpstreamErrors.timeout());
+                    } else {
+                        sink.error(cause);
+                    }
+                }
                 else if (!finished.get()) sink.error(UpstreamErrors.incompleteStream());
                 else {
                     sink.next(ServerSentEvent.builder("[DONE]").build());
