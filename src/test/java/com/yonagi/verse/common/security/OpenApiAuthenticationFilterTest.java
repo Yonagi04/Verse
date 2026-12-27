@@ -197,6 +197,14 @@ class OpenApiAuthenticationFilterTest {
         MockHttpServletRequest openApiSub = openApiRequest("GET", "/openapi/v1/tenants", VALID_KEY);
         assertTrue(jwtFilter.shouldNotFilter(openApiSub));
 
+        // Skips GET /api/v1/openapi-docs/spec (public OpenAPI spec) but never skips non-GET
+        MockHttpServletRequest specGet = new MockHttpServletRequest("GET", OpenApiPaths.SPEC_PATH);
+        specGet.setServletPath(OpenApiPaths.SPEC_PATH);
+        assertTrue(jwtFilter.shouldNotFilter(specGet));
+        MockHttpServletRequest specPost = new MockHttpServletRequest("POST", OpenApiPaths.SPEC_PATH);
+        specPost.setServletPath(OpenApiPaths.SPEC_PATH);
+        assertFalse(jwtFilter.shouldNotFilter(specPost));
+
         // OpenAPI Key calling console /api/v1/tenants -> fast 401 without touching sessions
         MockHttpServletRequest consoleWithOpenApiKey = new MockHttpServletRequest("GET", "/api/v1/tenants");
         consoleWithOpenApiKey.setServletPath("/api/v1/tenants");
