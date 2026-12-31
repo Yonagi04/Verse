@@ -589,6 +589,19 @@ class LlmAutoRoutingExecutionTest {
         }
         boundedTracker.flushDirtyMetricsToRedis();
         assertTrue(boundedTracker.localTrackedCount() <= 100L);
+
+        // 验证 Redis 远端拉取失败后启用短期进程级退避：退避窗口内连续多次 snapshotBatch 仅触发 1 次 Pipeline 并降级读本地指标
+        org.springframework.data.redis.core.StringRedisTemplate brokenRedis =
+                mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        when(brokenRedis.executePipelined(any(org.springframework.data.redis.core.SessionCallback.class)))
+                .thenThrow(new org.springframework.data.redis.RedisConnectionFailureException("redis down"));
+        ModelRuntimeMetricsTracker backoffTracker = new ModelRuntimeMetricsTracker(new LlmRoutingProperties(), brokenRedis);
+        backoffTracker.recordSuccess(99L, 80L, 240L);
+        Map<Long, ModelRuntimeMetricsTracker.TelemetryView> firstRead = backoffTracker.snapshotBatch(List.of(99L));
+        Map<Long, ModelRuntimeMetricsTracker.TelemetryView> secondRead = backoffTracker.snapshotBatch(List.of(99L, 100L));
+        verify(brokenRedis, times(1)).executePipelined(any(org.springframework.data.redis.core.SessionCallback.class));
+        assertEquals(1L, firstRead.get(99L).samples());
+        assertEquals(80D, secondRead.get(99L).ewmaTtftMs());
     }
 
     @Test

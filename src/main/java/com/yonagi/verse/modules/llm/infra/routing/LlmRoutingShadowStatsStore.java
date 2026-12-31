@@ -140,18 +140,17 @@ public class LlmRoutingShadowStatsStore {
                              long routeLatencyMs,
                              Double actualCostFen,
                              Double shadowCostFen) {
-        if (stringRedisTemplate == null || tenantId == null || shadowServiceId == null) {
+        if (stringRedisTemplate == null || tenantId == null || actualServiceId == null || shadowServiceId == null) {
             return;
         }
         LocalDate day = (occurredAt == null ? Instant.now() : occurredAt).atZone(SHANGHAI).toLocalDate();
-        boolean matched = actualServiceId != null && actualServiceId.equals(shadowServiceId);
+        boolean matched = actualServiceId.equals(shadowServiceId);
         boolean bothPriced = isValidNonNegative(actualCostFen) && isValidNonNegative(shadowCostFen);
         long actualMicro = bothPriced ? toMicroFen(actualCostFen) : 0L;
         long shadowMicro = bothPriced ? toMicroFen(shadowCostFen) : 0L;
         long safeLatency = Math.max(0L, routeLatencyMs);
         String safeTier = complexityTier == null || complexityTier.isBlank() ? "UNKNOWN" : complexityTier.trim();
-        String pairKey = (!matched && actualServiceId != null)
-                ? actualServiceId + ":" + shadowServiceId : "";
+        String pairKey = !matched ? actualServiceId + ":" + shadowServiceId : "";
 
         try {
             stringRedisTemplate.execute(
@@ -232,7 +231,18 @@ public class LlmRoutingShadowStatsStore {
             keys.add(dailyKey(tenantId, today.plusDays(offset)));
         }
         try {
-            stringRedisTemplate.delete(keys);
+            // 使用 Pipeline 逐键删除，兼顾单次网络往返与 Redis Cluster 跨槽兼容（避免多 Key DEL 触发 CROSSSLOT）。
+            stringRedisTemplate.executePipelined(new SessionCallback<Object>() {
+                @Override
+                @SuppressWarnings("unchecked")
+                public <K, V> Object execute(RedisOperations<K, V> operations) throws DataAccessException {
+                    RedisOperations<String, String> stringOps = (RedisOperations<String, String>) operations;
+                    for (String key : keys) {
+                        stringOps.delete(key);
+                    }
+                    return null;
+                }
+            });
         } catch (RuntimeException e) {
             recordRedisDegraded();
             throw new ServerException("重置影子评估统计失败，请稍后重试", e, BaseErrorCode.SERVICE_ERROR);

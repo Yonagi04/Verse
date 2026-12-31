@@ -174,7 +174,8 @@ public class LlmRoutingShadowCoordinator {
             var shadowService = shadowPlan.candidates().getFirst().service();
             String shadowModel = shadowService.getName();
             LlmRoutingShadowStatsStore store = this.shadowStatsStore;
-            if (store != null) {
+            // 仅传入明确 actualServiceId 时写入分歧统计，避免 7 参兼容重载将未知模型误计为分歧样本。
+            if (store != null && actualServiceId != null) {
                 store.recordSample(
                         tenant.tenantId(),
                         requestStartedAt,

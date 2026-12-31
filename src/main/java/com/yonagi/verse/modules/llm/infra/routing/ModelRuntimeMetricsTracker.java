@@ -51,6 +51,7 @@ public class ModelRuntimeMetricsTracker {
 
     private static final double MIN_RAMP_FACTOR = 0.60D;
     private static final long REMOTE_REFRESH_INTERVAL_MS = 2_000L;
+    private static final long REMOTE_FAILURE_BACKOFF_MS = 5_000L;
     private static final int MIN_TRACKED_SERVICES = 100;
 
     @SuppressWarnings("rawtypes")
@@ -141,6 +142,7 @@ public class ModelRuntimeMetricsTracker {
     private final StringRedisTemplate stringRedisTemplate;
     private final Cache<Long, LocalState> localStates;
     private final Cache<Long, RemoteSnapshot> remoteCache;
+    private volatile long remoteRetryAfterMs;
     private volatile MeterRegistry meterRegistry;
 
     @Autowired
@@ -238,6 +240,7 @@ public class ModelRuntimeMetricsTracker {
         Map<Long, RemoteSnapshot> resolvedRemotes = new HashMap<>(uniqueIds.size());
         List<Long> staleIds = new ArrayList<>();
         if (stringRedisTemplate != null) {
+            boolean allowRemoteFetch = now >= remoteRetryAfterMs;
             for (Long sid : uniqueIds) {
                 RemoteSnapshot cached = remoteCache.getIfPresent(sid);
                 if (cached != null && now - cached.fetchedAtMs() < REMOTE_REFRESH_INTERVAL_MS) {
@@ -246,7 +249,9 @@ public class ModelRuntimeMetricsTracker {
                     if (cached != null) {
                         resolvedRemotes.put(sid, cached);
                     }
-                    staleIds.add(sid);
+                    if (allowRemoteFetch) {
+                        staleIds.add(sid);
+                    }
                 }
             }
             if (!staleIds.isEmpty()) {
@@ -434,8 +439,11 @@ public class ModelRuntimeMetricsTracker {
                 remoteCache.put(sid, parsed);
                 fetched.put(sid, parsed);
             }
+            remoteRetryAfterMs = 0L;
             return fetched;
         } catch (RuntimeException e) {
+            // Redis 故障期间启用短期进程级退避，避免每次智能路由都在同步热路径硬扛超时 RTT。
+            remoteRetryAfterMs = now + REMOTE_FAILURE_BACKOFF_MS;
             recordRedisDegraded();
             return Map.of();
         }
