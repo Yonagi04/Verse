@@ -16,6 +16,8 @@ import com.yonagi.verse.modules.llm.domain.routing.SemanticPrototypeScorer;
 import com.yonagi.verse.modules.llm.domain.routing.TaskDomain;
 import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
 import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties.ClassifierMode;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -24,6 +26,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -32,6 +36,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -43,6 +49,7 @@ class HybridSemanticComplexityClassifierTest {
     private SemanticEmbeddingPort embeddingPort;
     private SemanticAnchorLookup anchorLookup;
     private LlmRoutingProperties properties;
+    private SimpleMeterRegistry meterRegistry;
     private HybridSemanticComplexityClassifier classifier;
 
     // 4 维正交锚点：[1,0,0,0]=L1/GENERAL, [0,1,0,0]=L2/CODING, [0,0,1,0]=L3/CODING, [0,0,0,1]=L4/REASONING
@@ -70,6 +77,8 @@ class HybridSemanticComplexityClassifierTest {
 
         classifier = new HybridSemanticComplexityClassifier(
                 heuristic, embeddingPort, anchorLookup, new SemanticPrototypeScorer(), properties);
+        meterRegistry = new SimpleMeterRegistry();
+        classifier.setMeterRegistry(meterRegistry);
         classifier.initialize();
     }
 
@@ -197,6 +206,8 @@ class HybridSemanticComplexityClassifierTest {
         properties.getClassifier().setMode(ClassifierMode.SHADOW_COMPARE);
         classifier = new HybridSemanticComplexityClassifier(
                 heuristic, embeddingPort, anchorLookup, new SemanticPrototypeScorer(), properties);
+        meterRegistry = new SimpleMeterRegistry();
+        classifier.setMeterRegistry(meterRegistry);
         classifier.initialize();
 
         CountDownLatch asyncShadowRan = new CountDownLatch(1);
@@ -228,6 +239,206 @@ class HybridSemanticComplexityClassifierTest {
         assertTrue(dryOut.semantic().observedOnly());
         assertEquals(ComplexityTier.L4_REASONING, dryOut.semantic().semanticTier());
         assertFalse(dryOut.semantic().agreedWithHeuristic());
+    }
+
+    @Test
+    void syncPathsIsolateUnexpectedRuntimeExceptionPreservingHeuristicAndRecordingFallbackError() {
+        // 规则判定为 L3_COMPLEX / CODING，验证同步路径捕获意外 RuntimeException 后完整保留规则结论（不逃逸被覆写为 L2_MODERATE）
+        RequestProfile complexCoding = simpleProfile(
+                "设计高并发分布式任务调度系统", 2_000L, false, 3, 70, 0, false);
+        ComplexityAssessment expectedHeuristic = heuristic.classify(complexCoding, 0.65D);
+        assertEquals(ComplexityTier.L3_COMPLEX, expectedHeuristic.tier());
+        assertEquals(TaskDomain.CODING, expectedHeuristic.domain());
+
+        // 1) HYBRID LIVE：embeddingPort 抛出意外 RuntimeException
+        properties.getClassifier().setMode(ClassifierMode.HYBRID);
+        doThrow(new IllegalStateException("onnx runtime boom")).when(embeddingPort).embed(anyString(), anyLong());
+        ComplexityAssessment hybridLive = classifier.classify(complexCoding, 0.65D, ClassificationInvocationMode.LIVE);
+        assertEquals(ClassificationSource.HEURISTIC_FALLBACK_ERROR, hybridLive.source());
+        assertEquals(expectedHeuristic.tier(), hybridLive.tier());
+        assertEquals(expectedHeuristic.domain(), hybridLive.domain());
+        assertNull(hybridLive.semantic());
+
+        // 2) HYBRID DRY_RUN：anchorLookup.anchors 抛出意外 RuntimeException，且信号量必须释放
+        doReturn(EmbeddingOutcome.ok(new float[]{0F, 0F, 1F, 0F}, false, 3L))
+                .when(embeddingPort).embed(anyString(), anyLong());
+        doThrow(new RuntimeException("anchor lookup failure")).when(anchorLookup).anchors();
+        ComplexityAssessment hybridDryRun = classifier.classify(
+                complexCoding, 0.65D, ClassificationInvocationMode.DRY_RUN);
+        assertEquals(ClassificationSource.HEURISTIC_FALLBACK_ERROR, hybridDryRun.source());
+        assertEquals(expectedHeuristic.tier(), hybridDryRun.tier());
+        assertEquals(expectedHeuristic.domain(), hybridDryRun.domain());
+
+        // 3) SHADOW_COMPARE DRY_RUN：prototypeScorer 抛出意外 RuntimeException（顺便验证前一步 DRY_RUN 已释放信号量）
+        classifier.shutdown();
+        properties.getClassifier().setMode(ClassifierMode.SHADOW_COMPARE);
+        SemanticPrototypeScorer failingScorer = mock(SemanticPrototypeScorer.class);
+        doReturn(orthogonalAnchors).when(anchorLookup).anchors();
+        doThrow(new IllegalArgumentException("scorer failure")).when(failingScorer)
+                .score(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList(),
+                        org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyDouble());
+        classifier = new HybridSemanticComplexityClassifier(
+                heuristic, embeddingPort, anchorLookup, failingScorer, properties);
+        classifier.setMeterRegistry(meterRegistry);
+        classifier.initialize();
+
+        ComplexityAssessment shadowDryRun = classifier.classify(
+                complexCoding, 0.65D, ClassificationInvocationMode.DRY_RUN);
+        assertEquals(ClassificationSource.HEURISTIC_FALLBACK_ERROR, shadowDryRun.source());
+        assertEquals(expectedHeuristic.tier(), shadowDryRun.tier());
+        assertEquals(expectedHeuristic.domain(), shadowDryRun.domain());
+
+        // 4) SHADOW_COMPARE LIVE：isReady() 抛出异常时同样隔离并保留规则结果
+        doThrow(new IllegalStateException("ready probe failed")).when(embeddingPort).isReady();
+        ComplexityAssessment shadowLive = classifier.classify(
+                complexCoding, 0.65D, ClassificationInvocationMode.LIVE);
+        assertEquals(ClassificationSource.HEURISTIC, shadowLive.source());
+        assertEquals(expectedHeuristic.tier(), shadowLive.tier());
+        assertEquals(expectedHeuristic.domain(), shadowLive.domain());
+
+        Counter errorCounter = meterRegistry.find("verse.llm.routing.classifier.fallback")
+                .tag("reason", "error")
+                .counter();
+        assertNotNull(errorCounter);
+        assertEquals(4.0D, errorCounter.count());
+    }
+
+    @Test
+    void buildDiagnosticHandlesNullScoreOutcomeWithoutNpeInHybridAndShadowDryRun() {
+        RequestProfile prompt = simpleProfile("普通业务问题", 30L, false, 0, 0, 0, false);
+        SemanticPrototypeScorer nullScorer = mock(SemanticPrototypeScorer.class);
+        when(embeddingPort.embed(anyString(), anyLong()))
+                .thenReturn(EmbeddingOutcome.ok(new float[]{1F, 0F, 0F, 0F}, false, 2L));
+        when(nullScorer.score(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyDouble()))
+                .thenReturn(null);
+
+        classifier.shutdown();
+        properties.getClassifier().setMode(ClassifierMode.HYBRID);
+        classifier = new HybridSemanticComplexityClassifier(
+                heuristic, embeddingPort, anchorLookup, nullScorer, properties);
+        classifier.setMeterRegistry(meterRegistry);
+        classifier.initialize();
+
+        ComplexityAssessment hybridOut = classifier.classify(prompt, 0.65D, ClassificationInvocationMode.LIVE);
+        assertEquals(ClassificationSource.HEURISTIC_SEMANTIC_ABSTAIN, hybridOut.source());
+        assertNotNull(hybridOut.semantic());
+        assertTrue(hybridOut.semantic().abstained());
+        assertNull(hybridOut.semantic().semanticTier());
+        assertFalse(hybridOut.semantic().agreedWithHeuristic());
+
+        properties.getClassifier().setMode(ClassifierMode.SHADOW_COMPARE);
+        ComplexityAssessment shadowDryOut = classifier.classify(prompt, 0.65D, ClassificationInvocationMode.DRY_RUN);
+        assertEquals(ClassificationSource.HEURISTIC, shadowDryOut.source());
+        assertNotNull(shadowDryOut.semantic());
+        assertTrue(shadowDryOut.semantic().observedOnly());
+        assertTrue(shadowDryOut.semantic().abstained());
+        assertNull(shadowDryOut.semantic().semanticTier());
+        assertFalse(shadowDryOut.semantic().agreedWithHeuristic());
+    }
+
+    @Test
+    void dryRunSemaphoreContentionReturnsOverloadInHybridAndShadowCompareWithoutBlocking()
+            throws InterruptedException {
+        RequestProfile prompt = simpleProfile("分析微服务限流设计", 30L, false, 0, 0, 0, false);
+
+        for (ClassifierMode mode : List.of(ClassifierMode.HYBRID, ClassifierMode.SHADOW_COMPARE)) {
+            classifier.shutdown();
+            properties.getClassifier().setMode(mode);
+            properties.getClassifier().setDryRunMaxConcurrency(1);
+            classifier = new HybridSemanticComplexityClassifier(
+                    heuristic, embeddingPort, anchorLookup, new SemanticPrototypeScorer(), properties);
+            meterRegistry = new SimpleMeterRegistry();
+            classifier.setMeterRegistry(meterRegistry);
+            classifier.initialize();
+
+            CountDownLatch firstEnteredEmbed = new CountDownLatch(1);
+            CountDownLatch releaseFirst = new CountDownLatch(1);
+            AtomicInteger embedCalls = new AtomicInteger();
+            doReturn(true).when(embeddingPort).isReady();
+            when(embeddingPort.embed(anyString(), anyLong())).thenAnswer(inv -> {
+                embedCalls.incrementAndGet();
+                firstEnteredEmbed.countDown();
+                releaseFirst.await(3, TimeUnit.SECONDS);
+                return EmbeddingOutcome.ok(new float[]{0F, 0F, 1F, 0F}, false, 5L);
+            });
+
+            AtomicReference<ComplexityAssessment> firstResult = new AtomicReference<>();
+            Thread firstDryRun = new Thread(() -> firstResult.set(
+                    classifier.classify(prompt, 0.65D, ClassificationInvocationMode.DRY_RUN)));
+            firstDryRun.start();
+            assertTrue(firstEnteredEmbed.await(2, TimeUnit.SECONDS));
+
+            // 第 2 个并发 DRY_RUN 竞争 1 槽信号量失败：立即返回 HEURISTIC_FALLBACK_OVERLOAD 且不进入 embed
+            ComplexityAssessment secondDryRun = classifier.classify(
+                    prompt, 0.65D, ClassificationInvocationMode.DRY_RUN);
+            assertEquals(ClassificationSource.HEURISTIC_FALLBACK_OVERLOAD, secondDryRun.source());
+            assertNull(secondDryRun.semantic());
+            assertEquals(1, embedCalls.get(), "信号量竞争拒绝时不得发起第 2 次语义嵌入调用");
+
+            Counter overloadCounter = meterRegistry.find("verse.llm.routing.classifier.fallback")
+                    .tag("reason", "overload")
+                    .counter();
+            assertNotNull(overloadCounter);
+            assertEquals(1.0D, overloadCounter.count());
+
+            releaseFirst.countDown();
+            firstDryRun.join(2_000L);
+            assertNotNull(firstResult.get());
+
+            // 信号量释放后后续 DRY_RUN 恢复正常
+            doReturn(EmbeddingOutcome.ok(new float[]{0F, 0F, 1F, 0F}, false, 2L))
+                    .when(embeddingPort).embed(anyString(), anyLong());
+            ComplexityAssessment recovered = classifier.classify(
+                    prompt, 0.65D, ClassificationInvocationMode.DRY_RUN);
+            assertEquals(mode == ClassifierMode.HYBRID
+                    ? ClassificationSource.SEMANTIC_HYBRID : ClassificationSource.HEURISTIC, recovered.source());
+            assertNotNull(recovered.semantic());
+        }
+    }
+
+    @Test
+    void hybridProtectsStrongCodingDomainFromSemanticDomainOverride() {
+        properties.getClassifier().setMode(ClassifierMode.HYBRID);
+        // codeSignalScore = 70 (>= 60)：即便语义以 1.0 相似度命中 L4_REASONING / REASONING，领域仍必须保留 CODING
+        RequestProfile strongCoding = simpleProfile("排查并发死锁与状态机正确性", 100L, false, 0, 70, 0, false);
+        when(embeddingPort.embed(anyString(), anyLong()))
+                .thenReturn(EmbeddingOutcome.ok(new float[]{0F, 0F, 0F, 1F}, false, 4L));
+
+        ComplexityAssessment out = classifier.classify(strongCoding, 0.65D, ClassificationInvocationMode.LIVE);
+
+        assertEquals(ClassificationSource.SEMANTIC_HYBRID, out.source());
+        assertEquals(ComplexityTier.L4_REASONING, out.tier());
+        assertEquals(TaskDomain.CODING, out.domain(), "强代码信号（codeSignalScore >= 60）不得被语义领域覆写");
+    }
+
+    @Test
+    void sameTierSemanticAgreementBoostsConfidenceAndSuppressesConservativeEscalation() {
+        properties.getClassifier().setMode(ClassifierMode.HYBRID);
+        // 构造落在 L2 上界边缘区间的请求：tokens=2500(+22), turns=6(+12), sys=1600(+8), tools=1(+8) => rawScore=50
+        // 纯规则 baseTier=L2_MODERATE、baseConfidence=0.58 < 0.65 -> 保守升档为 L3_COMPLEX；
+        // structuralFloor=L2_MODERATE；当语义高置信一致判为 L2_MODERATE 时，置信度拉高至 >= 0.65，抑制无谓升档。
+        RequestProfile boundaryL2 = new RequestProfile(
+                ModelOperation.CHAT_COMPLETIONS, false,
+                Set.of("model", "messages"), Set.of("role", "content"), Set.of("user"),
+                RequestProfile.ToolChoiceKind.ABSENT,
+                false, false, false, false, false, false, false, Set.of(),
+                2_500L, null, 6, 1_600, 1, 0, 0, false,
+                RequestProfile.ChatProtocolFacts.EMPTY, "写一个解析配置的单函数脚本");
+
+        ComplexityAssessment heuristicOnly = heuristic.classify(boundaryL2, 0.65D);
+        assertEquals(ComplexityTier.L3_COMPLEX, heuristicOnly.tier());
+        assertTrue(heuristicOnly.escalated(), "纯规则基线应在边界低置信时触发保守升档");
+
+        when(embeddingPort.embed(anyString(), anyLong()))
+                .thenReturn(EmbeddingOutcome.ok(new float[]{0F, 1F, 0F, 0F}, false, 3L));
+
+        ComplexityAssessment hybridOut = classifier.classify(boundaryL2, 0.65D, ClassificationInvocationMode.LIVE);
+
+        assertEquals(ClassificationSource.SEMANTIC_HYBRID, hybridOut.source());
+        assertEquals(ComplexityTier.L2_MODERATE, hybridOut.tier(), "语义同档高置信一致应抑制无谓保守升档");
+        assertFalse(hybridOut.escalated());
+        assertTrue(hybridOut.confidence() >= 0.65D);
     }
 
     private static RequestProfile simpleProfile(String semanticText, long tokens, boolean multimodal,

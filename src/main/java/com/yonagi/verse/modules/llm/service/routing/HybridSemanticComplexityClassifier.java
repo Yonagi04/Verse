@@ -171,7 +171,7 @@ public class HybridSemanticComplexityClassifier implements ComplexityClassifier 
         }
 
         // LIVE 热路径：0ms 阻塞，立即返回规则结论并向单线程有界观测队列异步提交对比任务。
-        if (invMode == ClassificationInvocationMode.LIVE && isSemanticReady()) {
+        if (invMode == ClassificationInvocationMode.LIVE && isSemanticReadySafely()) {
             ThreadPoolExecutor exec = this.shadowCompareExecutor;
             if (exec != null && !exec.isShutdown()) {
                 exec.execute(() -> runAsyncShadowCompare(profile, hDetail.finalAssessment(), cfg));
@@ -382,40 +382,56 @@ public class HybridSemanticComplexityClassifier implements ComplexityClassifier 
     }
 
     private SemanticEval evaluateSemantic(RequestProfile profile, LlmRoutingProperties.Classifier cfg) {
-        if (!isSemanticReady()) {
-            recordFallback("unavailable");
-            return SemanticEval.fallback(ClassificationSource.HEURISTIC_FALLBACK_UNAVAILABLE);
+        try {
+            if (!isSemanticReady()) {
+                recordFallback("unavailable");
+                return SemanticEval.fallback(ClassificationSource.HEURISTIC_FALLBACK_UNAVAILABLE);
+            }
+            EmbeddingOutcome outcome = embeddingPort.embed(profile.semanticText(), cfg.getTimeoutMs());
+            if (outcome == null || outcome.status() != Status.OK || outcome.vector() == null) {
+                Status st = outcome == null ? Status.ERROR : outcome.status();
+                return switch (st) {
+                    case UNAVAILABLE -> {
+                        recordFallback("unavailable");
+                        yield SemanticEval.fallback(ClassificationSource.HEURISTIC_FALLBACK_UNAVAILABLE);
+                    }
+                    case OVERLOAD -> {
+                        recordFallback("overload");
+                        yield SemanticEval.fallback(ClassificationSource.HEURISTIC_FALLBACK_OVERLOAD);
+                    }
+                    case TIMEOUT -> {
+                        recordFallback("timeout");
+                        yield SemanticEval.fallback(ClassificationSource.HEURISTIC_FALLBACK_TIMEOUT);
+                    }
+                    default -> {
+                        recordFallback("error");
+                        yield SemanticEval.fallback(ClassificationSource.HEURISTIC_FALLBACK_ERROR);
+                    }
+                };
+            }
+            SemanticScoreOutcome score = prototypeScorer.score(
+                    outcome.vector(), anchorLookup.anchors(), cfg.getTopK(), cfg.getSoftmaxTemperature());
+            return new SemanticEval(score, null, outcome.cacheHit() ? "hit" : "miss");
+        } catch (RuntimeException e) {
+            recordFallback("error");
+            log.warn("[llm-routing-semantic] 语义分类评估异常，安全降级回启发式规则", e);
+            return SemanticEval.fallback(ClassificationSource.HEURISTIC_FALLBACK_ERROR);
         }
-        EmbeddingOutcome outcome = embeddingPort.embed(profile.semanticText(), cfg.getTimeoutMs());
-        if (outcome == null || outcome.status() != Status.OK || outcome.vector() == null) {
-            Status st = outcome == null ? Status.ERROR : outcome.status();
-            return switch (st) {
-                case UNAVAILABLE -> {
-                    recordFallback("unavailable");
-                    yield SemanticEval.fallback(ClassificationSource.HEURISTIC_FALLBACK_UNAVAILABLE);
-                }
-                case OVERLOAD -> {
-                    recordFallback("overload");
-                    yield SemanticEval.fallback(ClassificationSource.HEURISTIC_FALLBACK_OVERLOAD);
-                }
-                case TIMEOUT -> {
-                    recordFallback("timeout");
-                    yield SemanticEval.fallback(ClassificationSource.HEURISTIC_FALLBACK_TIMEOUT);
-                }
-                default -> {
-                    recordFallback("error");
-                    yield SemanticEval.fallback(ClassificationSource.HEURISTIC_FALLBACK_ERROR);
-                }
-            };
-        }
-        SemanticScoreOutcome score = prototypeScorer.score(
-                outcome.vector(), anchorLookup.anchors(), cfg.getTopK(), cfg.getSoftmaxTemperature());
-        return new SemanticEval(score, null, outcome.cacheHit() ? "hit" : "miss");
     }
 
     private boolean isSemanticReady() {
         return embeddingPort != null && embeddingPort.isReady()
                 && anchorLookup != null && anchorLookup.isReady();
+    }
+
+    private boolean isSemanticReadySafely() {
+        try {
+            return isSemanticReady();
+        } catch (RuntimeException e) {
+            recordFallback("error");
+            log.warn("[llm-routing-semantic] 检查语义引擎就绪状态异常，跳过旁路对比", e);
+            return false;
+        }
     }
 
     private static boolean isAbstained(SemanticScoreOutcome score, LlmRoutingProperties.Classifier cfg) {
@@ -428,6 +444,21 @@ public class HybridSemanticComplexityClassifier implements ComplexityClassifier 
                                                       ComplexityAssessment heuristic,
                                                       SemanticScoreOutcome score,
                                                       boolean abstained) {
+        if (score == null) {
+            return new SemanticDiagnostic(
+                    observedOnly,
+                    heuristic.tier(),
+                    heuristic.domain(),
+                    null,
+                    null,
+                    false,
+                    0.0D,
+                    0.0D,
+                    0.0D,
+                    null,
+                    null,
+                    true);
+        }
         boolean agreed = !abstained && score.semanticTier() == heuristic.tier();
         return new SemanticDiagnostic(
                 observedOnly,
