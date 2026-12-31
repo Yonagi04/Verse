@@ -2,6 +2,7 @@ package com.yonagi.verse.modules.usage.infra.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.yonagi.verse.modules.usage.infra.entity.TokenUsageDO;
+import com.yonagi.verse.modules.usage.infra.projection.RoutingUsageProjection;
 import com.yonagi.verse.modules.usage.infra.projection.UsageRawExportRow;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -91,4 +92,29 @@ public interface TokenUsageMapper extends BaseMapper<TokenUsageDO> {
                                                  @Param("from") LocalDateTime from, @Param("to") LocalDateTime to,
                                                  @Param("afterTime") LocalDateTime afterTime, @Param("afterId") Long afterId,
                                                  @Param("limit") int limit);
+
+    /** 汇总指定窗口内 API_KEY 生产流量及智能路由总览指标（对齐对账调整与注销过滤）。 */
+    RoutingUsageProjection.OverviewRow selectRoutingAnalyticsOverview(
+            @Param("tenantId") Long tenantId, @Param("userId") Long userId,
+            @Param("apiKeyId") Long apiKeyId, @Param("serviceId") Long serviceId,
+            @Param("from") LocalDateTime from, @Param("to") LocalDateTime to);
+
+    /** 按生效路由策略聚合指定窗口内的智能路由分布。 */
+    List<RoutingUsageProjection.StrategyRow> selectRoutingAnalyticsStrategies(
+            @Param("tenantId") Long tenantId, @Param("userId") Long userId,
+            @Param("apiKeyId") Long apiKeyId, @Param("serviceId") Long serviceId,
+            @Param("from") LocalDateTime from, @Param("to") LocalDateTime to);
+
+    /** 按实际命中模型服务聚合指定窗口内的智能路由排行（有界 LIMIT）。 */
+    List<RoutingUsageProjection.ModelRow> selectRoutingAnalyticsModels(
+            @Param("tenantId") Long tenantId, @Param("userId") Long userId,
+            @Param("apiKeyId") Long apiKeyId, @Param("serviceId") Long serviceId,
+            @Param("from") LocalDateTime from, @Param("to") LocalDateTime to,
+            @Param("limit") int limit);
+
+    /** 按自然日聚合指定窗口内的路由占比与费用趋势（最多 90 天）。 */
+    List<RoutingUsageProjection.DailyRow> selectRoutingAnalyticsDaily(
+            @Param("tenantId") Long tenantId, @Param("userId") Long userId,
+            @Param("apiKeyId") Long apiKeyId, @Param("serviceId") Long serviceId,
+            @Param("from") LocalDateTime from, @Param("to") LocalDateTime to);
 }

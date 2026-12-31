@@ -140,6 +140,48 @@ public class PricingResolver implements PricingResolverPort {
         return result;
     }
 
+    /**
+     * 批量解析租户内一组候选服务当前生效定价版本的基准（{@code BASE}）单价快照。
+     *
+     * <p>专供智能路由参考旗舰省费分析使用：始终返回基准价，不随查看报表时刻处于高峰/平谷时段发生跳变。</p>
+     *
+     * @param tenantId   租户业务 ID
+     * @param serviceIds 候选服务业务 ID 集合
+     * @return 按 {@code serviceId} 索引的基准价快照映射
+     */
+    public Map<Long, PricingSnapshot> resolveBaseBatch(Long tenantId, Collection<Long> serviceIds) {
+        if (tenantId == null || serviceIds == null || serviceIds.isEmpty()) {
+            return Map.of();
+        }
+        TenantPricingRulesCacheReader.ActiveTenantRules active = tenantRulesCacheReader != null
+                ? tenantRulesCacheReader.loadActiveRules(tenantId)
+                : loadActiveRulesFallback(tenantId);
+        Map<Long, LlmServicePricingDO> latestByService = new HashMap<>();
+        for (LlmServicePricingDO pricing : active.activePrices()) {
+            if (pricing == null || pricing.getServiceId() == null) {
+                continue;
+            }
+            latestByService.merge(pricing.getServiceId(), pricing, (existing, candidate) ->
+                    existing.getEffectiveFrom() != null && candidate.getEffectiveFrom() != null
+                            && candidate.getEffectiveFrom().isAfter(existing.getEffectiveFrom())
+                            ? candidate : existing);
+        }
+        LocalDateTime now = LocalDateTime.now(SHANGHAI);
+        Map<Long, PricingSnapshot> result = new HashMap<>(serviceIds.size());
+        for (Long serviceId : serviceIds) {
+            if (serviceId == null) {
+                continue;
+            }
+            LlmServicePricingDO pricing = latestByService.get(serviceId);
+            if (pricing == null || pricing.getEffectiveFrom() == null || now.isBefore(pricing.getEffectiveFrom())) {
+                result.put(serviceId, PricingSnapshot.unpriced());
+                continue;
+            }
+            result.put(serviceId, snapshot(pricing, null));
+        }
+        return result;
+    }
+
     private TenantPricingRulesCacheReader.ActiveTenantRules loadActiveRulesFallback(Long tenantId) {
         List<LlmServicePricingDO> activePrices = pricingMapper.selectList(
                 Wrappers.lambdaQuery(LlmServicePricingDO.class)
