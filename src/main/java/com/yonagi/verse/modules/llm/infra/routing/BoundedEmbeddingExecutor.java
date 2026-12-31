@@ -10,8 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -22,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 
 /**
  * 纯 Java 有界并发嵌入调度器（无 JNI 依赖，支持独立确定性单测）。
@@ -44,6 +47,7 @@ public final class BoundedEmbeddingExecutor {
 
     private final ComputeTask computeTask;
     private final Runnable onSessionClose;
+    private final LongSupplier nanoClock;
     private final ThreadPoolExecutor executor;
     private final Cache<String, float[]> embeddingCache;
     private final Set<CancellationSlot> activeSlots = ConcurrentHashMap.newKeySet();
@@ -58,8 +62,21 @@ public final class BoundedEmbeddingExecutor {
                                     int cacheMaxSize,
                                     int cacheExpireMinutes,
                                     String threadPrefix) {
+        this(computeTask, onSessionClose, maxConcurrency, queueCapacity,
+                cacheMaxSize, cacheExpireMinutes, threadPrefix, System::nanoTime);
+    }
+
+    BoundedEmbeddingExecutor(ComputeTask computeTask,
+                             Runnable onSessionClose,
+                             int maxConcurrency,
+                             int queueCapacity,
+                             int cacheMaxSize,
+                             int cacheExpireMinutes,
+                             String threadPrefix,
+                             LongSupplier nanoClock) {
         this.computeTask = computeTask;
         this.onSessionClose = onSessionClose == null ? () -> { } : onSessionClose;
+        this.nanoClock = nanoClock == null ? System::nanoTime : nanoClock;
         int workers = Math.max(1, maxConcurrency);
         int queue = Math.max(1, queueCapacity);
         AtomicInteger seq = new AtomicInteger(1);
@@ -92,6 +109,11 @@ public final class BoundedEmbeddingExecutor {
         return inFlightCount.get();
     }
 
+    /** 当前等待队列中的任务数（供同包确定性单测同步）。 */
+    int queuedCount() {
+        return executor.getQueue().size();
+    }
+
     /** 热路径嵌入计算（启用 SHA-256 有界 LRU 缓存）。 */
     public EmbeddingOutcome embed(String text, long timeoutMs) {
         return executeInternal(text, timeoutMs, true);
@@ -103,7 +125,7 @@ public final class BoundedEmbeddingExecutor {
     }
 
     private EmbeddingOutcome executeInternal(String text, long timeoutMs, boolean useCache) {
-        long startNanos = System.nanoTime();
+        long startNanos = nanoClock.getAsLong();
         if (closed.get() || text == null || text.isBlank()) {
             return EmbeddingOutcome.failed(Status.UNAVAILABLE, elapsedMs(startNanos));
         }
@@ -139,28 +161,40 @@ public final class BoundedEmbeddingExecutor {
                 embeddingCache.put(cacheKey, vector);
             }
             return EmbeddingOutcome.ok(vector, false, elapsedMs(startNanos));
+        } catch (CancellationException cancelled) {
+            return EmbeddingOutcome.failed(closed.get() ? Status.UNAVAILABLE : Status.TIMEOUT, elapsedMs(startNanos));
         } catch (TimeoutException timeout) {
             future.cancel(false);
             slot.cancelAndTerminate();
-            return EmbeddingOutcome.failed(Status.TIMEOUT, elapsedMs(startNanos));
+            return EmbeddingOutcome.failed(closed.get() ? Status.UNAVAILABLE : Status.TIMEOUT, elapsedMs(startNanos));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             future.cancel(false);
             slot.cancelAndTerminate();
-            return EmbeddingOutcome.failed(Status.TIMEOUT, elapsedMs(startNanos));
+            return EmbeddingOutcome.failed(closed.get() ? Status.UNAVAILABLE : Status.TIMEOUT, elapsedMs(startNanos));
         } catch (ExecutionException execEx) {
+            Throwable cause = execEx.getCause();
+            // 严格遵守规约 A-06：不得吞掉致命 JVM VirtualMachineError（OOM / StackOverflowError 等）；
+            // LinkageError（如原生 ONNX 库加载失败）继续按推理错误降级。
+            if (cause instanceof VirtualMachineError vmError) {
+                throw vmError;
+            }
             if (closed.get()) {
                 return EmbeddingOutcome.failed(Status.UNAVAILABLE, elapsedMs(startNanos));
             }
-            log.debug("[llm-routing-semantic] 嵌入推理执行异常: {}", execEx.getCause() == null
-                    ? execEx.getClass().getSimpleName() : execEx.getCause().getClass().getSimpleName());
+            log.debug("[llm-routing-semantic] 嵌入推理执行异常: {}", cause == null
+                    ? execEx.getClass().getSimpleName() : cause.getClass().getSimpleName());
             return EmbeddingOutcome.failed(Status.ERROR, elapsedMs(startNanos));
         }
     }
 
     private float[] runOnWorker(String text, CancellationSlot slot, long deadlineNanos) throws Exception {
-        // 入场前检查关闭、超时取消与最小剩余预算（< 5ms 立刻放弃，避免排队头阻塞超时风暴）。
-        if (closed.get() || slot.isCancelled() || (deadlineNanos - System.nanoTime()) < MIN_REMAINING_BUDGET_NANOS) {
+        // 入场前检查关闭、超时取消与最小剩余预算（< 5ms 立刻放弃并标记取消，避免排队拥塞误报为 ERROR）。
+        if (closed.get() || slot.isCancelled()) {
+            return null;
+        }
+        if ((deadlineNanos - nanoClock.getAsLong()) < MIN_REMAINING_BUDGET_NANOS) {
+            slot.cancelAndTerminate();
             return null;
         }
         inFlightCount.incrementAndGet();
@@ -191,7 +225,12 @@ public final class BoundedEmbeddingExecutor {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        executor.shutdownNow();
+        List<Runnable> drained = executor.shutdownNow();
+        for (Runnable pending : drained) {
+            if (pending instanceof Future<?> pendingFuture) {
+                pendingFuture.cancel(false);
+            }
+        }
         for (CancellationSlot slot : activeSlots) {
             slot.cancelAndTerminate();
         }
@@ -227,8 +266,8 @@ public final class BoundedEmbeddingExecutor {
         }
     }
 
-    private static long elapsedMs(long startNanos) {
-        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+    private long elapsedMs(long startNanos) {
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(nanoClock.getAsLong() - startNanos));
     }
 
     static String sha256Hex(String text) {
