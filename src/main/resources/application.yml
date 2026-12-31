@@ -177,6 +177,38 @@ verse:
         queue-capacity: 128
         tenant-refresh-delay-ms: 10000
         max-tracked-tenants: 500
+      classifier:
+        # 分类器模式：HEURISTIC（纯规则，默认）/ SHADOW_COMPARE（规则主路+异步观测）/ HYBRID（语义融合）
+        mode: ${VERSE_LLM_ROUTING_CLASSIFIER_MODE:HEURISTIC}
+        # 外部模型目录（不入 Git），需含 model_quantized.onnx 与 vocab.txt；缺失时静默降级规则引擎。
+        model-dir: ${VERSE_LLM_ROUTING_CLASSIFIER_MODEL_DIR:}
+        model-file: ${VERSE_LLM_ROUTING_CLASSIFIER_MODEL_FILE:model_quantized.onnx}
+        vocab-file: vocab.txt
+        anchors-path: ${VERSE_LLM_ROUTING_CLASSIFIER_ANCHORS_PATH:}
+        pooling: CLS
+        max-seq-length: 256
+        head-tokens: 176
+        intra-op-threads: 2
+        max-concurrency: 2
+        queue-capacity: 2
+        timeout-ms: 35
+        bootstrap-timeout-ms: 5000
+        shutdown-grace-ms: 2000
+        dry-run-max-concurrency: 1
+        shadow-queue-capacity: 64
+        apply-in-tenant-shadow: false
+        embedding-cache-max-size: 512
+        embedding-cache-expire-minutes: 30
+        top-k: 5
+        softmax-temperature: 0.10
+        min-similarity: 0.64
+        upgrade-min-similarity: 0.65
+        upgrade-min-prob: 0.45
+        downgrade-min-similarity: 0.75
+        downgrade-min-prob: 0.65
+        downgrade-min-margin: 0.15
+        domain-min-similarity: 0.65
+        domain-min-prob: 0.55
     cost-reconciliation:
       # 部署预检完成后显式开启，不能用默认延迟等级冒充已验证 Broker。
       broker-preflight-verified: ${COST_RECONCILIATION_BROKER_VERIFIED:false}

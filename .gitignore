@@ -68,3 +68,7 @@ dev_docs_local/
 openspec/
 .claude/
 .agents/
+
+# Local ONNX / ML model weights (mounted externally in production)
+/models/
+*.onnx
