@@ -728,6 +728,140 @@ class LlmAutoRoutingExecutionTest {
         org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> handler.onEvent(event));
     }
 
+    @Test
+    void syncAutoSuccessIsolatesTelemetryAndCircuitSideEffectExceptionsAfterFinalizing() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        LlmServiceDO m1 = service(301L, "m1-ok", 1024L);
+        RoutingPlan plan = buildPlan(List.of(m1), 2);
+
+        ModelRuntimeMetricsTracker failingTracker = mock(ModelRuntimeMetricsTracker.class);
+        doThrow(new RuntimeException("telemetry down")).when(failingTracker).recordSuccess(eq(301L), anyLong(), anyLong());
+        doThrow(new RuntimeException("cb down")).when(circuitBreaker).recordSuccess("301");
+        pipeline.setMetricsTracker(failingTracker);
+
+        when(circuitBreaker.isOpen("301")).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+        UpstreamAttemptControl ctrl = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-side-ok")).thenReturn(ctrl);
+        when(providerAdapter.forward(any())).thenReturn("{\"choices\":[{\"message\":{\"content\":\"done\"}}]}");
+
+        LlmBlockingExecutionPipeline.AutoBlockingExecutionResult result = pipeline.executeAutoCandidates(
+                ctx, tenant, plan,
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-side-ok", Instant.EPOCH);
+
+        assertSame(m1, result.actualService());
+        assertEquals("{\"choices\":[{\"message\":{\"content\":\"done\"}}]}", result.response());
+        verify(budgets).finalizing("req-side-ok");
+        verify(ctrl).complete(UpstreamExecutionOutcome.COMPLETED);
+        verify(ctrl, never()).complete(UpstreamExecutionOutcome.UNKNOWN);
+        verify(budgets, never()).noteFailure(eq("req-side-ok"), anyString(), anyString());
+        verify(publisher, never()).settleRejectedAttempt(any(), any(), any(), eq("req-side-ok"), anyLong(), any(), any(), any());
+    }
+
+    @Test
+    void syncAutoFailureIsolatesTelemetryAndCircuitExceptionsDuringFailoverAndTerminalFailure() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        LlmServiceDO m1 = service(302L, "m1-fail", 1024L);
+        LlmServiceDO m2 = service(303L, "m2-ok", 1024L);
+
+        ModelRuntimeMetricsTracker failingTracker = mock(ModelRuntimeMetricsTracker.class);
+        doThrow(new RuntimeException("telemetry fail error")).when(failingTracker).recordFailure(anyLong(), any());
+        doThrow(new RuntimeException("cb fail error")).when(circuitBreaker).recordFailure(anyString());
+        pipeline.setMetricsTracker(failingTracker);
+
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+
+        // 1. m1 可安全重试失败且遥测/熔断记账抛异常 -> 仍应成功切换 m2 返回
+        UpstreamAttemptControl ctrl1 = mock(UpstreamAttemptControl.class);
+        UpstreamAttemptControl ctrl2 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-failover-safe")).thenReturn(ctrl1, ctrl2);
+        when(providerAdapter.forward(any()))
+                .thenThrow(new UpstreamFailureException(
+                        "connect refused", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true,
+                        UpstreamExecutionOutcome.NOT_SENT, true, 503, null))
+                .thenReturn("{\"choices\":[{\"message\":{\"content\":\"recovered\"}}]}");
+
+        LlmBlockingExecutionPipeline.AutoBlockingExecutionResult recovered = pipeline.executeAutoCandidates(
+                ctx, tenant, buildPlan(List.of(m1, m2), 2),
+                "{\"model\":\"auto\",\"messages\":[]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-failover-safe", Instant.EPOCH);
+        assertSame(m2, recovered.actualService());
+        assertEquals(2, recovered.attemptIndex());
+
+        // 2. 不可重试失败且遥测抛异常 -> 仍抛出原 UpstreamFailureException 并发布失败用量与审计
+        UpstreamAttemptControl ctrl3 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-terminal-safe")).thenReturn(ctrl3);
+        when(budgets.blocksAmbiguousRetry(UpstreamExecutionOutcome.UNKNOWN)).thenReturn(true);
+        UpstreamFailureException original = new UpstreamFailureException(
+                "read timeout", LlmForwardErrorCodeEnum.UPSTREAM_TIMEOUT, true,
+                UpstreamExecutionOutcome.UNKNOWN, true, 504, null);
+        when(providerAdapter.forward(any())).thenThrow(original);
+
+        UpstreamFailureException thrown = assertThrows(UpstreamFailureException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, buildPlan(List.of(m1, m2), 2),
+                "{\"model\":\"auto\",\"messages\":[]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-terminal-safe", Instant.EPOCH));
+        assertSame(original, thrown);
+        verify(publisher).publishFailureUsage(eq(ctx), eq(tenant), eq(m1), eq("req-terminal-safe"), anyLong(),
+                eq(ModelOperation.CHAT_COMPLETIONS), eq(original), any());
+        verify(publisher).publishAudit(eq(ctx), eq(tenant), eq(m1), anyString(), eq(null),
+                eq("req-terminal-safe"), anyLong(), eq("FAIL"), eq(original.getErrorCode()),
+                eq(ModelOperation.CHAT_COMPLETIONS), any());
+    }
+
+    @Test
+    void executeWithFallbackIsolatesTelemetrySuccessAndFailureSideEffects() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        LlmServiceDO primary = service(304L, "primary-m", 1024L);
+        var primaryCtx = guard.buildRateContext(ctx, tenant, primary);
+
+        ModelRuntimeMetricsTracker failingTracker = mock(ModelRuntimeMetricsTracker.class);
+        doThrow(new RuntimeException("telemetry succ error")).when(failingTracker).recordSuccess(eq(304L), anyLong(), anyLong());
+        doThrow(new RuntimeException("telemetry fail error")).when(failingTracker).recordFailure(eq(304L), any());
+        pipeline.setMetricsTracker(failingTracker);
+
+        when(modelResolver.protocolFor(primary, ModelOperation.CHAT_COMPLETIONS)).thenReturn(UpstreamProtocol.OPENAI_COMPAT);
+        when(circuitBreaker.isOpen("304")).thenReturn(false);
+
+        // 1. 首次调用直接成功，但遥测抛异常 -> 不应落入 executeWithFallback catch 覆盖为失败结算
+        UpstreamAttemptControl ctrlOk = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-fb-ok")).thenReturn(ctrlOk);
+        when(providerAdapter.forward(any())).thenReturn("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}");
+
+        LlmBlockingExecutionPipeline.BlockingExecutionResult okRes = pipeline.executeWithFallback(
+                ctx, tenant, primary, primaryCtx,
+                "{\"model\":\"primary-m\",\"messages\":[]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-fb-ok", 1000L);
+        assertSame(primary, okRes.actualService());
+        assertEquals("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}", okRes.response());
+        verify(budgets).finalizing("req-fb-ok");
+        verify(budgets, never()).noteFailure(eq("req-fb-ok"), anyString(), anyString());
+        verify(publisher, never()).settleRejectedAttempt(any(), any(), any(), eq("req-fb-ok"), anyLong(), any());
+
+        // 2. 首次可安全重试失败且遥测失败记账抛异常 -> 不阻断同模型重试，第二次成功返回
+        UpstreamAttemptControl ctrlRetry1 = mock(UpstreamAttemptControl.class);
+        UpstreamAttemptControl ctrlRetry2 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-fb-retry")).thenReturn(ctrlRetry1, ctrlRetry2);
+        when(providerAdapter.forward(any()))
+                .thenThrow(new UpstreamFailureException(
+                        "connect reset", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true,
+                        UpstreamExecutionOutcome.NOT_SENT, true, 503, null))
+                .thenReturn("{\"choices\":[{\"message\":{\"content\":\"retried-ok\"}}]}");
+
+        LlmBlockingExecutionPipeline.BlockingExecutionResult retryRes = pipeline.executeWithFallback(
+                ctx, tenant, primary, primaryCtx,
+                "{\"model\":\"primary-m\",\"messages\":[]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-fb-retry", 1000L);
+        assertEquals("{\"choices\":[{\"message\":{\"content\":\"retried-ok\"}}]}", retryRes.response());
+        verify(budgets).finalizing("req-fb-retry");
+        verify(budgets, never()).noteFailure(eq("req-fb-retry"), anyString(), anyString());
+    }
+
     private TenantSnapshot standardTenant() {
         return new TenantSnapshot(10L, "team", "TEAM", TenantPlanTier.STANDARD, 1L, 1L, 1, 600, 100_000, 1, 1, 1);
     }

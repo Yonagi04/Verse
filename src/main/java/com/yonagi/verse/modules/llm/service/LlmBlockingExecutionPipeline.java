@@ -256,8 +256,9 @@ public class LlmBlockingExecutionPipeline {
                 AtomicReference<Long> recordedAttempt = new AtomicReference<>();
                 AtomicBoolean permitSucceeded = new AtomicBoolean(false);
                 long attemptStart = System.currentTimeMillis();
+                String response;
                 try {
-                    String response = timeLimiter.execute(control, () -> {
+                    response = timeLimiter.execute(control, () -> {
                         costBudgetService.permit(ctx, candidate.getServiceId(), requestId, control);
                         // permit 返回瞬间即标记 sent=true，立即更新归因服务确保任何后续异常与 attempt.serviceId 精确对齐。
                         permitSucceeded.set(true);
@@ -269,12 +270,6 @@ public class LlmBlockingExecutionPipeline {
                         recordSynchronousEvidence(recordedAttempt.get(), requestId, candidate, operation, result);
                         return result;
                     });
-                    long e2eMs = Math.max(1L, System.currentTimeMillis() - attemptStart);
-                    costBudgetService.finalizing(requestId);
-                    circuitBreaker.recordSuccess(serviceIdStr);
-                    recordTelemetrySuccess(candidate.getServiceId(), 0L, e2eMs);
-                    return new AutoBlockingExecutionResult(
-                            candidate, candidateRateCtx, response, attemptIndex, plan.headersFor(planned, attemptIndex));
                 } catch (CostLimitExceededException e) {
                     control.complete(UpstreamExecutionOutcome.NOT_SENT);
                     if (isModelOnlyBudgetLimit(e)) {
@@ -312,9 +307,9 @@ public class LlmBlockingExecutionPipeline {
                         throw new CostBudgetUnavailableException();
                     }
                     if (e.isUpstreamHealthFailure()) {
-                        circuitBreaker.recordFailure(serviceIdStr);
+                        recordCircuitFailureSafely(serviceIdStr);
                     }
-                    recordTelemetryFailure(candidate.getServiceId(), e);
+                    recordTelemetryFailureSafely(candidate.getServiceId(), e);
                     lastUpstreamFailure = e;
                     if (UpstreamRetryPolicy.canRetry(operation, e)
                             && !costBudgetService.blocksAmbiguousRetry(e.getExecutionOutcome())) {
@@ -373,6 +368,15 @@ public class LlmBlockingExecutionPipeline {
                             operation, explicitOutcome, headers);
                     throw e;
                 }
+
+                // 上游已成功返回：先标记终态接管并执行 finalizing，非关键旁路严格隔离且不再落入失败结算分支。
+                terminalHandled = true;
+                long e2eMs = Math.max(1L, System.currentTimeMillis() - attemptStart);
+                costBudgetService.finalizing(requestId);
+                recordCircuitSuccessSafely(serviceIdStr);
+                recordTelemetrySuccessSafely(candidate.getServiceId(), 0L, e2eMs);
+                return new AutoBlockingExecutionResult(
+                        candidate, candidateRateCtx, response, attemptIndex, plan.headersFor(planned, attemptIndex));
             }
         } catch (RuntimeException escaped) {
             if (invocationStarted && !terminalHandled) {
@@ -461,21 +465,52 @@ public class LlmBlockingExecutionPipeline {
         }
     }
 
-    private void recordTelemetrySuccess(Long serviceId, long ttftMs, long e2eMs) {
-        if (metricsTracker != null) {
-            metricsTracker.recordSuccess(serviceId, ttftMs, e2eMs);
+    private void recordCircuitSuccessSafely(String serviceId) {
+        try {
+            circuitBreaker.recordSuccess(serviceId);
+        } catch (RuntimeException e) {
+            log.debug("[llm-forward] 熔断成功记账异常（忽略以保护主响应与终态结算）: serviceId={}", serviceId, e);
         }
     }
 
-    private void recordTelemetryFailure(Long serviceId, UpstreamFailureException e) {
-        if (metricsTracker != null) {
-            metricsTracker.recordFailure(serviceId, e);
+    private void recordCircuitFailureSafely(String serviceId) {
+        try {
+            circuitBreaker.recordFailure(serviceId);
+        } catch (RuntimeException e) {
+            log.debug("[llm-forward] 熔断失败记账异常（忽略以保护错误归因与切换流程）: serviceId={}", serviceId, e);
+        }
+    }
+
+    private void recordTelemetrySuccessSafely(Long serviceId, long ttftMs, long e2eMs) {
+        if (metricsTracker == null) {
+            return;
+        }
+        try {
+            metricsTracker.recordSuccess(serviceId, ttftMs, e2eMs);
+        } catch (RuntimeException e) {
+            log.debug("[llm-routing] 遥测成功上报异常（忽略以保护主响应与终态结算）: serviceId={}", serviceId, e);
+        }
+    }
+
+    private void recordTelemetryFailureSafely(Long serviceId, UpstreamFailureException failure) {
+        if (metricsTracker == null) {
+            return;
+        }
+        try {
+            metricsTracker.recordFailure(serviceId, failure);
+        } catch (RuntimeException e) {
+            log.debug("[llm-routing] 遥测失败上报异常（忽略以保护错误归因与切换流程）: serviceId={}", serviceId, e);
         }
     }
 
     private void recordFailover(String reason) {
-        if (meterRegistry != null) {
+        if (meterRegistry == null) {
+            return;
+        }
+        try {
             meterRegistry.counter("verse.llm.routing.failover", "reason", reason).increment();
+        } catch (RuntimeException e) {
+            log.debug("[llm-routing] 故障切换指标记录异常（忽略）: reason={}", reason, e);
         }
     }
 
@@ -514,8 +549,9 @@ public class LlmBlockingExecutionPipeline {
             var control = costBudgetService.attempt(requestId);
             AtomicReference<Long> recordedAttempt = new AtomicReference<>();
             long attemptStart = System.currentTimeMillis();
+            String response;
             try {
-                String response = timeLimiter.execute(control, () -> {
+                response = timeLimiter.execute(control, () -> {
                     costBudgetService.permit(ctx, service.getServiceId(), requestId, control);
                     recordedAttempt.set(costBudgetService.recordUpstreamIntent(ctx.getCurrentTenantId(), requestId,
                             service.getServiceId(), service.getProvider(), operation));
@@ -525,10 +561,6 @@ public class LlmBlockingExecutionPipeline {
                     recordSynchronousEvidence(recordedAttempt.get(), requestId, service, operation, result);
                     return result;
                 });
-                costBudgetService.finalizing(requestId);
-                circuitBreaker.recordSuccess(serviceId);
-                recordTelemetrySuccess(service.getServiceId(), 0L, Math.max(1L, System.currentTimeMillis() - attemptStart));
-                return response;
             } catch (UpstreamFailureException e) {
                 control.complete(e.getExecutionOutcome());
                 costBudgetService.recordUpstreamRejection(recordedAttempt.get(), e.getExecutionOutcome());
@@ -538,16 +570,21 @@ public class LlmBlockingExecutionPipeline {
                     throw new CostBudgetUnavailableException();
                 }
                 if (e.isUpstreamHealthFailure()) {
-                    circuitBreaker.recordFailure(serviceId);
+                    recordCircuitFailureSafely(serviceId);
                 }
-                recordTelemetryFailure(service.getServiceId(), e);
+                recordTelemetryFailureSafely(service.getServiceId(), e);
                 if (!UpstreamRetryPolicy.canRetry(operation, e) || attempt >= maxAttempts
                         || costBudgetService.blocksAmbiguousRetry(e.getExecutionOutcome())) {
                     throw e;
                 }
                 log.warn("[llm-forward] 上游调用失败，第 {} 次重试: serviceId={}, reason={}",
                         attempt, serviceId, e.getMessage());
+                continue;
             }
+            costBudgetService.finalizing(requestId);
+            recordCircuitSuccessSafely(serviceId);
+            recordTelemetrySuccessSafely(service.getServiceId(), 0L, Math.max(1L, System.currentTimeMillis() - attemptStart));
+            return response;
         }
         throw new UpstreamFailureException(LlmForwardErrorCodeEnum.FORWARD_FAILED.message(),
                 LlmForwardErrorCodeEnum.FORWARD_FAILED, true);
