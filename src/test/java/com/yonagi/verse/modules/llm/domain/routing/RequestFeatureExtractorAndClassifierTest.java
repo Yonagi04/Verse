@@ -297,4 +297,54 @@ class RequestFeatureExtractorAndClassifierTest {
         assertTrue(followProfile.semanticText().contains("无锁环形队列"));
         assertTrue(followProfile.semanticText().contains("为什么？"));
     }
+
+    @Test
+    void dataUriPrefixWithoutBase64RemainsStrictlyLinearAndRespectsValidHeaderWindow() {
+        // 预热避免首次 JIT 编译影响计时
+        RequestFeatureExtractor.cleanSemanticLinear("data:image/png;base64,AAAA", 2_000);
+
+        String malicious = "data:".repeat(400) + "x".repeat(200_000);
+        long startNanos = System.nanoTime();
+        String cleaned = RequestFeatureExtractor.cleanSemanticLinear(malicious, 2_000);
+        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+
+        assertEquals(2_000, cleaned.length());
+        assertFalse(cleaned.contains("[二进制附件]"), "不含 ;base64, 的 data: 不应被误替换");
+        assertTrue(elapsedMs < 100L, "重复 data: 载荷必须保持 O(N) 线性时间，实际耗时=" + elapsedMs + "ms");
+
+        // 合法空 MIME data URI 应正常脱敏，而 MIME 头含空白的伪造片段不应误触发
+        assertEquals("[二进制附件] 结束",
+                RequestFeatureExtractor.cleanSemanticLinear("data:;base64,AAAA 结束", 2_000));
+        assertFalse(RequestFeatureExtractor.cleanSemanticLinear("data:image/png broken;base64,AAAA", 2_000)
+                .contains("[二进制附件]"));
+    }
+
+    @Test
+    void shortFollowUpAndLongSingleTurnPreserveTailCoreQuestionWithinBudget() {
+        // 1) 短追问且上一轮超长（> 3000 字符）：必须完整保留最新追问，不得被 2000 字符头部截断丢弃
+        String longPrevUser = "背景开头标记：" + "常规系统背景说明文字。".repeat(320) + "背景尾部关键线索。";
+        String followUpBody = "{\"model\":\"auto\",\"messages\":["
+                + "{\"role\":\"user\",\"content\":\"" + longPrevUser + "\"},"
+                + "{\"role\":\"assistant\",\"content\":\"已了解。\"},"
+                + "{\"role\":\"user\",\"content\":\"证明一下这个结论\"}"
+                + "]}";
+        RequestProfile followProfile = extractor.extract(followUpBody, ModelOperation.CHAT_COMPLETIONS);
+        assertTrue(followProfile.semanticText().length() <= 2_000);
+        assertTrue(followProfile.semanticText().startsWith("背景开头标记："));
+        assertTrue(followProfile.semanticText().endsWith("证明一下这个结论"),
+                "短追问最新提问必须保留在语义文本末尾");
+
+        // 2) 单轮超长文档 + 跨代码围栏结尾核心提问：同时保留头部背景与真实结尾提问
+        String longSingleTurn = "开头背景文档摘要：" + "这是一段冗长的接口文档说明内容。".repeat(220)
+                + "\\n```java\\n" + "int line = 1;\\n".repeat(120) + "```\\n"
+                + "请基于上述代码给出分布式锁无死锁的严格证明";
+        String longBody = "{\"model\":\"auto\",\"messages\":["
+                + "{\"role\":\"user\",\"content\":\"" + longSingleTurn + "\"}"
+                + "]}";
+        RequestProfile longProfile = extractor.extract(longBody, ModelOperation.CHAT_COMPLETIONS);
+        assertTrue(longProfile.semanticText().length() <= 2_000);
+        assertTrue(longProfile.semanticText().contains("开头背景文档摘要："), "应保留开头背景");
+        assertTrue(longProfile.semanticText().contains("请基于上述代码给出分布式锁无死锁的严格证明"),
+                "单轮超长文档结尾的核心提问必须保留在尾部窗口中");
+    }
 }
