@@ -208,13 +208,6 @@ entries:
     reasoningScore: 85
     codingScore: 84
     speedScore: 88
-  - provider: "minimax|openrouter"
-    pattern: ".*minimax[-_]?(text-01|m1).*"
-    tier: 3
-    generalScore: 89
-    reasoningScore: 88
-    codingScore: 87
-    speedScore: 80
   - provider: "grok|openrouter"
     pattern: ".*grok-[34].*"
     tier: 4
