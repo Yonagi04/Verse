@@ -77,13 +77,70 @@ public record RequestProfile(
         /** 是否显式请求中/高推理力度。 */
         boolean explicitReasoningEffort,
         /** Chat 原生协议适配器 1:1 前置兼容事实集合。 */
-        ChatProtocolFacts chatProtocolFacts
+        ChatProtocolFacts chatProtocolFacts,
+        /** 净化后供本地语义向量编码的短文本切片（最多 2000 字符，严禁出现在 {@link #toString()} 中）。 */
+        String semanticText
 ) {
 
     public RequestProfile {
         if (chatProtocolFacts == null) {
             chatProtocolFacts = ChatProtocolFacts.EMPTY;
         }
+        if (semanticText == null) {
+            semanticText = "";
+        }
+    }
+
+    /** 兼容既有 23 参构造器（{@code semanticText} 默认空串）。 */
+    public RequestProfile(
+            ModelOperation operation,
+            boolean stream,
+            Set<String> topLevelKeys,
+            Set<String> messageKeys,
+            Set<String> messageRoles,
+            ToolChoiceKind toolChoiceKind,
+            boolean hasMultimodalContent,
+            boolean hasEmptyNonToolMessageContent,
+            boolean hasInvalidToolCallArguments,
+            boolean hasMissingToolParameters,
+            boolean hasNonStringOrArrayStop,
+            boolean hasToolRoleHistory,
+            boolean hasUnmatchedToolCallId,
+            Set<String> requiredTags,
+            long estimatedInputTokens,
+            Long requestedMaxOutputTokens,
+            int turnCount,
+            int systemPromptLength,
+            int toolCount,
+            int codeSignalScore,
+            int reasoningSignalScore,
+            boolean explicitReasoningEffort,
+            ChatProtocolFacts chatProtocolFacts) {
+        this(operation, stream, topLevelKeys, messageKeys, messageRoles, toolChoiceKind,
+                hasMultimodalContent, hasEmptyNonToolMessageContent, hasInvalidToolCallArguments,
+                hasMissingToolParameters, hasNonStringOrArrayStop, hasToolRoleHistory,
+                hasUnmatchedToolCallId, requiredTags, estimatedInputTokens, requestedMaxOutputTokens,
+                turnCount, systemPromptLength, toolCount, codeSignalScore, reasoningSignalScore,
+                explicitReasoningEffort, chatProtocolFacts, "");
+    }
+
+    /**
+     * 显式屏蔽 {@code semanticText} 原文，仅输出长度，防止日志与异常堆栈泄露用户 Prompt（INV-06）。
+     */
+    @Override
+    public String toString() {
+        return "RequestProfile["
+                + "operation=" + operation
+                + ", stream=" + stream
+                + ", estimatedInputTokens=" + estimatedInputTokens
+                + ", turnCount=" + turnCount
+                + ", toolCount=" + toolCount
+                + ", requiredTags=" + requiredTags
+                + ", codeSignalScore=" + codeSignalScore
+                + ", reasoningSignalScore=" + reasoningSignalScore
+                + ", explicitReasoningEffort=" + explicitReasoningEffort
+                + ", semanticTextLength=" + semanticText.length()
+                + ']';
     }
 
     /** {@code tool_choice} 字段形态分类（与原生适配器严格区分大小写与显式 null）。 */

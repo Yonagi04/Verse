@@ -23,6 +23,17 @@ public class HeuristicComplexityClassifier implements ComplexityClassifier {
 
     @Override
     public ComplexityAssessment classify(RequestProfile profile, double escalationThreshold) {
+        return assessDetail(profile, escalationThreshold).finalAssessment();
+    }
+
+    /**
+     * 返回包含低置信升档前基线档位、原始分值与终态结果的完整启发式诊断，供混合分类器无重复逻辑地执行融合。
+     *
+     * @param profile             请求特征快照
+     * @param escalationThreshold 触发保守升档的置信度阈值（0.0~1.0）
+     * @return 启发式评估明细
+     */
+    public AssessmentDetail assessDetail(RequestProfile profile, double escalationThreshold) {
         double safeThreshold = Double.isFinite(escalationThreshold)
                 ? Math.max(0.0D, Math.min(1.0D, escalationThreshold))
                 : DEFAULT_ESCALATION_THRESHOLD;
@@ -30,9 +41,12 @@ public class HeuristicComplexityClassifier implements ComplexityClassifier {
 
         // 显式要求中/高推理力度或高强度数学/证明信号直接归入 L4_REASONING
         if (profile.explicitReasoningEffort() || profile.reasoningSignalScore() >= 55) {
-            int score = Math.max(88, computeScore(profile));
-            return new ComplexityAssessment(ComplexityTier.L4_REASONING, TaskDomain.REASONING,
-                    Math.min(100, score), 0.90D, false);
+            int score = Math.min(100, Math.max(88, computeScore(profile)));
+            ComplexityAssessment assessment = new ComplexityAssessment(
+                    ComplexityTier.L4_REASONING, TaskDomain.REASONING, score, 0.90D, false);
+            return new AssessmentDetail(
+                    ComplexityTier.L4_REASONING, ComplexityTier.L4_REASONING,
+                    TaskDomain.REASONING, score, 0.90D, false, assessment);
         }
 
         int score = computeScore(profile);
@@ -53,7 +67,26 @@ public class HeuristicComplexityClassifier implements ComplexityClassifier {
             finalTier = baseTier.escalateOne();
             escalated = true;
         }
-        return new ComplexityAssessment(finalTier, domain, score, confidence, escalated);
+        ComplexityAssessment assessment = new ComplexityAssessment(finalTier, domain, score, confidence, escalated);
+        return new AssessmentDetail(baseTier, finalTier, domain, score, confidence, escalated, assessment);
+    }
+
+    /** 启发式分类升档前基线与终态明细。 */
+    public record AssessmentDetail(
+            /** 保守升档前的规则基线档位。 */
+            ComplexityTier baseTier,
+            /** 含低置信保守升档后的终态档位。 */
+            ComplexityTier finalTier,
+            /** 规则判定的任务主领域。 */
+            TaskDomain domain,
+            /** 规则原始积分（0~100）。 */
+            int rawScore,
+            /** 规则判定置信度（0~1）。 */
+            double baseConfidence,
+            /** 规则阶段是否触发了保守升档。 */
+            boolean escalated,
+            /** 等价终态 {@link ComplexityAssessment}。 */
+            ComplexityAssessment finalAssessment) {
     }
 
     private TaskDomain resolveDomain(RequestProfile profile) {

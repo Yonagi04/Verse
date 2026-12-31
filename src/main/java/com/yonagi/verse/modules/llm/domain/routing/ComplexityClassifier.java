@@ -26,4 +26,18 @@ public interface ComplexityClassifier {
     default ComplexityAssessment classify(RequestProfile profile, double escalationThreshold) {
         return classify(profile);
     }
+
+    /**
+     * 基于调用上下文（热路径 {@code LIVE} / 只读模拟 {@code DRY_RUN} / 租户旁路 {@code TENANT_SHADOW}）执行复杂度分类。
+     *
+     * @param profile             请求特征快照
+     * @param escalationThreshold 触发保守升档的置信度阈值（0.0~1.0）
+     * @param invocationMode      调用上下文
+     * @return 复杂度评估结果
+     */
+    default ComplexityAssessment classify(RequestProfile profile,
+                                          double escalationThreshold,
+                                          ClassificationInvocationMode invocationMode) {
+        return classify(profile, escalationThreshold);
+    }
 }

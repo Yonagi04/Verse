@@ -49,6 +49,12 @@ public class RequestFeatureExtractor {
     private static final long AUDIO_ESTIMATED_TOKENS = 512L;
     /** 仅扫描最近 N 条用户消息做文本复杂度分析。 */
     private static final int RECENT_USER_TURNS_FOR_SCAN = 3;
+    /** 净化后供本地语义向量编码的文本字符上界（由分词器执行单次 Token 级 Head+Tail 截断）。 */
+    private static final int MAX_SEMANTIC_CHARS = 2_000;
+    /** 触发前置拼接倒数第 2 轮用户文本的极短最新提问阈值（如“继续”“为什么”）。 */
+    private static final int SHORT_LATEST_TURN_CHARS = 20;
+    /** URL 替换阈值长度。 */
+    private static final int LONG_URL_THRESHOLD = 40;
 
     private static final Set<String> SYSTEM_ALLOWED_KEYS = Set.of("role", "content");
     private static final Set<String> USER_ASSISTANT_ALLOWED_KEYS = Set.of("role", "content", "tool_calls");
@@ -273,6 +279,7 @@ public class RequestFeatureExtractor {
         boolean hasUnsupportedNumericParams = hasUnsupportedNativeNumericParams(json, requestedMaxOutput);
 
         String scanSample = buildScanSample(systemScan.toString(), userTexts);
+        String semanticText = buildSemanticText(systemScan.toString(), userTexts);
         int codeSignal = computeCodeSignal(scanSample);
         int reasoningSignal = computeReasoningSignal(scanSample);
 
@@ -315,7 +322,8 @@ public class RequestFeatureExtractor {
                 codeSignal,
                 reasoningSignal,
                 explicitReasoning,
-                chatFacts
+                chatFacts,
+                semanticText
         );
     }
 
@@ -430,6 +438,7 @@ public class RequestFeatureExtractor {
                 && isHighOrMediumEffort(optionalStringOrNull(reasoningObj, "effort"));
 
         String scanSample = buildScanSample(systemScan.toString(), userTexts);
+        String semanticText = buildSemanticText(systemScan.toString(), userTexts);
         int codeSignal = computeCodeSignal(scanSample);
         int reasoningSignal = computeReasoningSignal(scanSample);
 
@@ -456,7 +465,8 @@ public class RequestFeatureExtractor {
                 codeSignal,
                 reasoningSignal,
                 explicitReasoning,
-                RequestProfile.ChatProtocolFacts.EMPTY
+                RequestProfile.ChatProtocolFacts.EMPTY,
+                semanticText
         );
     }
 
@@ -653,6 +663,136 @@ public class RequestFeatureExtractor {
             return systemBuf.toString();
         }
         return userBuf.append('\n').append(systemBuf).toString();
+    }
+
+    /**
+     * 按 DEC-03 规范以纯 O(N) 线性扫描提取净化语义文本：
+     * 默认仅取最新 1 轮用户文本（不足 20 字符时拼接倒数第 2 轮），仅用户全空时回退 system 摘要；
+     * 线性替换代码围栏、Base64 数据块与超长 URL 为中文自然语言占位符，不做字符级二次 Head+Tail 截断。
+     */
+    static String buildSemanticText(String systemText, List<String> userTexts) {
+        String latestUser = null;
+        String prevUser = null;
+        if (userTexts != null) {
+            for (int i = userTexts.size() - 1; i >= 0; i--) {
+                String candidate = userTexts.get(i);
+                if (candidate == null || candidate.isBlank()) {
+                    continue;
+                }
+                if (latestUser == null) {
+                    latestUser = candidate;
+                } else {
+                    prevUser = candidate;
+                    break;
+                }
+            }
+        }
+        String raw;
+        if (latestUser != null) {
+            // 仅当最新一轮极短（<= 64 字符内再判 trim 长度 < 20）时拼接上一轮，避免对超长文本执行全量 trim 拷贝。
+            if (latestUser.length() <= 64 && latestUser.trim().length() < SHORT_LATEST_TURN_CHARS && prevUser != null) {
+                raw = prevUser + "\n" + latestUser;
+            } else {
+                raw = latestUser;
+            }
+        } else if (systemText != null && !systemText.isBlank()) {
+            raw = systemText;
+        } else {
+            return "";
+        }
+        return cleanSemanticLinear(raw, MAX_SEMANTIC_CHARS);
+    }
+
+    /**
+     * 线性单趟状态机清洗（零回溯正则）：压缩代码围栏、data URI Base64 附件与超长 URL，折叠连续空白并封顶字符数。
+     */
+    static String cleanSemanticLinear(String raw, int maxChars) {
+        if (raw == null || raw.isEmpty() || maxChars <= 0) {
+            return "";
+        }
+        int len = raw.length();
+        StringBuilder out = new StringBuilder(Math.min(len, maxChars));
+        int i = 0;
+        boolean prevSpace = true;
+
+        while (i < len && out.length() < maxChars) {
+            // 1) Markdown 代码围栏 ```...``` -> " [代码片段] "
+            if (i + 2 < len && raw.charAt(i) == '`' && raw.charAt(i + 1) == '`' && raw.charAt(i + 2) == '`') {
+                int close = raw.indexOf("```", i + 3);
+                i = close >= 0 ? close + 3 : len;
+                prevSpace = appendPlaceholder(out, "[代码片段]", maxChars, prevSpace);
+                continue;
+            }
+            // 2) data:.../base64,... -> " [二进制附件] "
+            if ((raw.charAt(i) == 'd' || raw.charAt(i) == 'D') && startsWithIgnoreCase(raw, i, "data:")) {
+                int end = scanNonWhitespaceEnd(raw, i);
+                int semi = raw.indexOf(";base64,", i);
+                if (semi > i && semi < end) {
+                    i = end;
+                    prevSpace = appendPlaceholder(out, "[二进制附件]", maxChars, prevSpace);
+                    continue;
+                }
+            }
+            // 3) 超长 URL http:// / https:// (> 40 chars) -> " [链接] "
+            if ((raw.charAt(i) == 'h' || raw.charAt(i) == 'H')
+                    && (startsWithIgnoreCase(raw, i, "http://") || startsWithIgnoreCase(raw, i, "https://"))) {
+                int end = scanNonWhitespaceEnd(raw, i);
+                if (end - i > LONG_URL_THRESHOLD) {
+                    i = end;
+                    prevSpace = appendPlaceholder(out, "[链接]", maxChars, prevSpace);
+                    continue;
+                }
+            }
+
+            char ch = raw.charAt(i++);
+            if (Character.isWhitespace(ch)) {
+                if (!prevSpace && out.length() < maxChars) {
+                    out.append(' ');
+                    prevSpace = true;
+                }
+            } else {
+                out.append(ch);
+                prevSpace = false;
+            }
+        }
+        int resultLen = out.length();
+        while (resultLen > 0 && out.charAt(resultLen - 1) == ' ') {
+            resultLen--;
+        }
+        return out.substring(0, resultLen);
+    }
+
+    private static boolean appendPlaceholder(StringBuilder out, String marker, int maxChars, boolean prevSpace) {
+        if (!prevSpace && out.length() < maxChars) {
+            out.append(' ');
+        }
+        int remaining = maxChars - out.length();
+        if (remaining <= 0) {
+            return true;
+        }
+        if (marker.length() <= remaining) {
+            out.append(marker);
+            if (out.length() < maxChars) {
+                out.append(' ');
+                return true;
+            }
+            return false;
+        }
+        return prevSpace;
+    }
+
+    private static int scanNonWhitespaceEnd(String text, int start) {
+        int end = start;
+        int len = text.length();
+        while (end < len && !Character.isWhitespace(text.charAt(end))
+                && text.charAt(end) != '"' && text.charAt(end) != '\'' && text.charAt(end) != ')') {
+            end++;
+        }
+        return end;
+    }
+
+    private static boolean startsWithIgnoreCase(String text, int offset, String prefix) {
+        return text.regionMatches(true, offset, prefix, 0, prefix.length());
     }
 
     private void appendBounded(StringBuilder target, String text, int maxChars) {
