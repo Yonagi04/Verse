@@ -738,14 +738,22 @@ public class PlaygroundWorkbenchService {
                 config = editable(payload);
             } else {
                 PlaygroundAttemptDO finalTarget = target;
-                String forkServiceId = payload.getLanes().stream()
-                        .filter(item -> selected.equals(item.getLaneId())
-                                && PlaygroundConfiguration.isAutoAlias(item.getServiceId()))
-                        .map(LaneDTO::getServiceId)
-                        .findFirst()
-                        .orElseGet(() -> finalTarget.getServiceId().toString());
+                SnapshotDTO targetSnap = snapshot(finalTarget);
+                String forkServiceId;
+                if (isAutoAttempt(finalTarget, targetSnap)
+                        && PlaygroundConfiguration.isAutoAlias(targetSnap.getRequestedModel())) {
+                    forkServiceId = targetSnap.getRequestedModel();
+                } else if (finalTarget.getServiceId() != null && finalTarget.getServiceId() > 0L) {
+                    forkServiceId = finalTarget.getServiceId().toString();
+                } else {
+                    forkServiceId = payload.getLanes().stream()
+                            .filter(item -> selected.equals(item.getLaneId()))
+                            .map(LaneDTO::getServiceId)
+                            .findFirst()
+                            .orElseThrow(PlaygroundConfiguration::invalid);
+                }
                 config = new ConfigDTO(List.of(new LaneDTO(UUID.randomUUID().toString(), forkServiceId,
-                        snapshot(finalTarget).getConfig())), true, null, null);
+                        targetSnap.getConfig())), true, null, null);
             }
         }
         WorkspaceVO created = create(actor, tenant, GROUP,
