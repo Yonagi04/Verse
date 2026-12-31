@@ -104,6 +104,13 @@ public interface LlmForwardService {
         throw new UnsupportedOperationException("PlayGround configured stream unavailable");
     }
 
+    /** 二期工作台智能路由流式转发：按路由别名动态选路并支持序言多候选安全切换。 */
+    default PlaygroundAutoStreamResult playgroundAutoChatStream(UserContext ctx, String routeAlias,
+            List<ChatMessage> messages, java.util.Map<String, Object> parameters,
+            String requestId, Instant requestStartedAt) {
+        throw new UnsupportedOperationException("PlayGround auto stream unavailable");
+    }
+
     /**
      * 列出当前租户下启用的模型别名（OpenAI /models 兼容）。
      *

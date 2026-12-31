@@ -42,14 +42,22 @@ import com.yonagi.verse.modules.playground.web.dto.WorkbenchRequestsDTO.ForkReqD
 import com.yonagi.verse.modules.playground.web.dto.WorkbenchRequestsDTO.UpdateReqDTO;
 import com.yonagi.verse.modules.playground.infra.resilience.PlaygroundRateLimiter;
 import com.yonagi.verse.modules.llm.api.LlmForwardService;
+import com.yonagi.verse.modules.llm.api.LlmRoutingReadPort;
+import com.yonagi.verse.modules.llm.api.PlaygroundAutoStreamResult;
+import com.yonagi.verse.modules.llm.api.PlaygroundModelParameterPolicy;
+import com.yonagi.verse.modules.llm.api.PlaygroundRouteDecision;
 import com.yonagi.verse.modules.llm.api.CostLimitExceededException;
 import com.yonagi.verse.modules.llm.api.ChatMessage;
 import com.yonagi.verse.modules.llm.api.PricingResolverPort;
+import com.yonagi.verse.modules.playground.web.dto.WorkbenchTypes.RangeVO;
+import com.yonagi.verse.modules.playground.web.dto.WorkbenchTypes.RouteCandidateBriefVO;
+import com.yonagi.verse.modules.playground.web.dto.WorkbenchTypes.RoutingDecisionVO;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
 import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
 import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.usage.api.PricingSnapshot;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -98,6 +106,9 @@ public class PlaygroundWorkbenchService {
     private static final long REPLY_SAVE_INTERVAL_MS = 250L;
     private static final String DEFAULT_GROUP_TITLE = "新会话";
 
+    private static final long AUTO_PENDING_SERVICE_ID = 0L;
+    private static final String VIRTUAL_ROUTE_PROVIDER = "verse-auto";
+
     private final PlaygroundService playgroundService;
     private final PlaygroundAccessPolicy playgroundAccess;
     private final PlaygroundWorkspaceMapper workspaceMapper;
@@ -110,12 +121,32 @@ public class PlaygroundWorkbenchService {
     private final PlaygroundAttemptFinalizer finalizer;
     private final WorkbenchModelPricingAssembler modelPricingAssembler;
     private final Map<Long, Sinks.One<Boolean>> stops = new ConcurrentHashMap<>();
+    private LlmRoutingReadPort llmRoutingReadPort;
+
+    @Autowired(required = false)
+    public void setLlmRoutingReadPort(LlmRoutingReadPort llmRoutingReadPort) {
+        this.llmRoutingReadPort = llmRoutingReadPort;
+    }
 
     private TenantSnapshot enabled(UserContext actor, Long tenant) {
         return playgroundAccess.requireEnabled(actor, tenant);
     }
     public List<ModelVO> models(UserContext actor, Long tenant) {
-        return withCurrentPrices(tenant, modelMetadata(actor, tenant));
+        List<ModelVO> realModels = withCurrentPrices(tenant, modelMetadata(actor, tenant));
+        if (llmRoutingReadPort == null) {
+            return realModels;
+        }
+        List<LlmRoutingReadPort.VirtualRouteModelOption> autoOptions =
+                llmRoutingReadPort.availablePlaygroundAutoOptions(tenant);
+        if (autoOptions == null || autoOptions.isEmpty()) {
+            return realModels;
+        }
+        List<ModelVO> combined = new ArrayList<>(autoOptions.size() + realModels.size());
+        for (LlmRoutingReadPort.VirtualRouteModelOption opt : autoOptions) {
+            combined.add(toVirtualModelVO(opt));
+        }
+        combined.addAll(realModels);
+        return combined;
     }
 
     /** 缓存只保存模型元数据，不冻结随请求时间变化的最终价格。 */
@@ -165,6 +196,7 @@ public class PlaygroundWorkbenchService {
             }
         }
         ConfigDTO config = PlaygroundConfiguration.normalize(body.getConfig(), entitlement.playgroundMaxLanes());
+        requireSmartRoutingIfAutoLanes(config.getLanes(), entitlement);
         PlaygroundWorkspaceDO workspace = new PlaygroundWorkspaceDO();
         workspace.setWorkspaceId(SnowflakeIdUtil.nextId());
         workspace.setTenantId(tenant);
@@ -235,6 +267,7 @@ public class PlaygroundWorkbenchService {
                     : (payload.getLanes() == null ? 1 : payload.getLanes().size());
             int allowedLanes = Math.max(entitlement.playgroundMaxLanes(), currentLanes);
             ConfigDTO config = PlaygroundConfiguration.normalize(body.getConfig(), allowedLanes);
+            requireSmartRoutingIfAutoLanes(config.getLanes(), entitlement);
             if (config.getLanes().size() > entitlement.playgroundMaxLanes()
                     && config.getLanes().size() > currentLanes) {
                 throw new ClientException("当前方案 PlayGround 最多支持 " + entitlement.playgroundMaxLanes() + " 栏并行对比，请精简栏位或升级方案",
@@ -288,7 +321,12 @@ public class PlaygroundWorkbenchService {
                     TenantPlanErrorCodeEnum.PLAN_PLAYGROUND_LANE_LIMIT_EXCEEDED);
         }
         // 参数冲突属于整个配置错误；模型失效只影响该栏。
+        requireSmartRoutingIfAutoLanes(payload.getLanes(), entitlement);
         for (LaneDTO lane : payload.getLanes()) {
+            if (PlaygroundConfiguration.isAutoAlias(lane.getServiceId())) {
+                validateAutoLaneConfig(lane.getConfig());
+                continue;
+            }
             ResolvedModel resolved = availableModel(tenant, Long.valueOf(lane.getServiceId()));
             if (resolved != null) {
                 PlaygroundConfiguration.parameters(lane.getConfig(), caps(resolved));
@@ -303,14 +341,53 @@ public class PlaygroundWorkbenchService {
         workspaceMapper.updateById(workspace);
         List<AttemptVO> accepted = new ArrayList<>();
         for (LaneDTO lane : payload.getLanes()) {
+            boolean isAutoLane = PlaygroundConfiguration.isAutoAlias(lane.getServiceId());
+            long initialServiceId = isAutoLane ? AUTO_PENDING_SERVICE_ID : Long.valueOf(lane.getServiceId());
             PlaygroundAttemptDO attempt = attempt(workspace, normalizedKey, number, lane.getLaneId(), 1,
-                    prompt.trim(), Long.valueOf(lane.getServiceId()));
-            prepareAttempt(tenant, payload, history, lane, attempt);
+                    prompt.trim(), initialServiceId);
+            if (isAutoLane) {
+                prepareAutoAttempt(tenant, payload, history, lane, attempt);
+            } else {
+                prepareAttempt(tenant, payload, history, lane, attempt);
+            }
             attemptMapper.insert(attempt);
             accepted.add(attemptView(attempt));
         }
         workspaceMapper.release(id);
         return new RoundVO(normalizedKey, accepted);
+    }
+
+    private void prepareAutoAttempt(Long tenant, PayloadDTO payload, List<PlaygroundAttemptDO> history,
+                                    LaneDTO lane, PlaygroundAttemptDO attempt) {
+        RunConfigDTO config = lane.getConfig();
+        List<MessageDTO> messages = context(payload, history, lane.getLaneId(), Integer.MAX_VALUE, false);
+        if (config.getSystem() != null && !config.getSystem().isBlank()) {
+            messages.addFirst(new MessageDTO("system", config.getSystem()));
+        }
+        messages.add(new MessageDTO("user", attempt.getPrompt()));
+        String requestedAlias = lane.getServiceId();
+        String displayName = displayNameForAlias(requestedAlias);
+        // RequestDTO.model 严格保留路由别名（如 auto / auto:cost），确保导出代码可直接运行。
+        RequestDTO request = new RequestDTO(requestedAlias, messages, true,
+                config.getTemperature(), config.getTopP(), config.getMaxTokens());
+        SnapshotDTO snapshot = SnapshotDTO.builder()
+                .request(request)
+                .config(config)
+                .modelName(displayName)
+                .autoRouted(true)
+                .requestedModel(requestedAlias)
+                .presetId(payload.getPresetId())
+                .presetVersion(payload.getPresetVersion())
+                .build();
+        attempt.setSnapshot(WorkbenchJson.write(snapshot));
+        boolean available = llmRoutingReadPort != null
+                && !llmRoutingReadPort.availablePlaygroundAutoOptions(tenant).isEmpty();
+        if (!available) {
+            attempt.setStatus(FAILED);
+            attempt.setErrorJson(WorkbenchJson.write(error(
+                    new ClientException(PlaygroundErrorCodeEnum.MODEL_UNAVAILABLE))));
+            attempt.setFinishedAt(now());
+        }
     }
 
     private void prepareAttempt(Long tenant, PayloadDTO payload, List<PlaygroundAttemptDO> history,
@@ -370,27 +447,76 @@ public class PlaygroundWorkbenchService {
         long preparedStarted = System.currentTimeMillis();
         SnapshotDTO preparedSnapshot = snapshot(attempt);
         RequestDTO preparedRequest = preparedSnapshot.getRequest();
+        boolean isAuto = isAutoAttempt(attempt, preparedSnapshot);
         Flux<ServerSentEvent<String>> preparedUpstream;
+        Runnable abandonIfUnsubscribed = null;
+        AcceptedVO acceptedPayload;
         try {
-            ResolvedModel resolved = model(tenant, attempt.getServiceId());
-            PlaygroundConfiguration.parameters(preparedSnapshot.getConfig(), caps(resolved));
-            checkContext(resolved.model(), preparedRequest);
             TenantPlanEntitlement streamEntitlement = enabled(actor, tenant).entitlement();
-            rateLimiter.check(tenant, attempt.getServiceId(),
-                    streamEntitlement.playgroundRpm(), streamEntitlement.playgroundRph());
             List<ChatMessage> messages = preparedRequest.getMessages().stream()
                     .map(message -> new ChatMessage(message.getRole(), message.getContent())).toList();
-            preparedUpstream = forwardService.playgroundChatStream(actor, attempt.getServiceId(), messages,
-                    forwardParameters(preparedRequest), attempt.getRequestId(), Instant.ofEpochMilli(preparedStarted));
-        } catch (RuntimeException rejected) {
-            if (rejected instanceof CostLimitExceededException budget) {
-                budget.requestId(attempt.getRequestId());
+            if (isAuto) {
+                requireSmartRoutingEntitled(streamEntitlement);
+                // 统一虚拟限流桶 0L，防止通过 auto 在多模型间轮换绕过 PlayGround RPM/RPH 限流。
+                rateLimiter.check(tenant, AUTO_PENDING_SERVICE_ID,
+                        streamEntitlement.playgroundRpm(), streamEntitlement.playgroundRph());
+                String requestedAlias = preparedSnapshot.getRequestedModel() != null
+                        ? preparedSnapshot.getRequestedModel() : preparedRequest.getModel();
+                PlaygroundAutoStreamResult autoResult = forwardService.playgroundAutoChatStream(
+                        actor, requestedAlias, messages, forwardParameters(preparedRequest),
+                        attempt.getRequestId(), Instant.ofEpochMilli(preparedStarted));
+                abandonIfUnsubscribed = autoResult.abandonIfUnsubscribed();
+                PlaygroundRouteDecision decision = autoResult.decision();
+                RoutingDecisionVO decisionVO = toDecisionVO(decision);
+                SnapshotDTO updatedSnapshot = preparedSnapshot.toBuilder()
+                        .modelName(decision.actualModelAlias())
+                        .provider(decision.actualProvider())
+                        .routingDecision(decisionVO)
+                        .build();
+                int updated = attemptMapper.update(Wrappers.lambdaUpdate(PlaygroundAttemptDO.class)
+                        .eq(PlaygroundAttemptDO::getAttemptId, attemptId)
+                        .eq(PlaygroundAttemptDO::getTenantId, tenant)
+                        .eq(PlaygroundAttemptDO::getOwnerUserId, actor.getUserId())
+                        .eq(PlaygroundAttemptDO::getStatus, STREAMING)
+                        .set(PlaygroundAttemptDO::getServiceId, decision.actualServiceId())
+                        .set(PlaygroundAttemptDO::getSnapshot, WorkbenchJson.write(updatedSnapshot))
+                        .set(PlaygroundAttemptDO::getUpdateTime, now()));
+                if (updated != 1) {
+                    // 并发 stop() 已将状态转为 STOPPING：立即释放未订阅预算占位并清理 stops，绝不发射误导性 accepted。
+                    runSafely(abandonIfUnsubscribed);
+                    stops.remove(attemptId, stopSignal);
+                    finish(attempt, "", STOPPED, -1, preparedStarted, null, new AtomicBoolean());
+                    return Flux.just(event("completed", attemptView(ownedAttempt(actor, tenant, attemptId))));
+                }
+                attempt.setServiceId(decision.actualServiceId());
+                preparedUpstream = autoResult.stream();
+                acceptedPayload = new AcceptedVO(
+                        attemptId.toString(),
+                        attempt.getRequestId(),
+                        decision.actualServiceId().toString(),
+                        decision.actualModelAlias(),
+                        decision.actualProvider(),
+                        decisionVO);
+            } else {
+                ResolvedModel resolved = model(tenant, attempt.getServiceId());
+                PlaygroundConfiguration.parameters(preparedSnapshot.getConfig(), caps(resolved));
+                checkContext(resolved.model(), preparedRequest);
+                rateLimiter.check(tenant, attempt.getServiceId(),
+                        streamEntitlement.playgroundRpm(), streamEntitlement.playgroundRph());
+                preparedUpstream = forwardService.playgroundChatStream(actor, attempt.getServiceId(), messages,
+                        forwardParameters(preparedRequest), attempt.getRequestId(), Instant.ofEpochMilli(preparedStarted));
+                acceptedPayload = new AcceptedVO(attemptId.toString(), attempt.getRequestId());
             }
+        } catch (RuntimeException rejected) {
+            runSafely(abandonIfUnsubscribed);
+            RuntimeException normalized = normalizeStreamRejection(rejected, attempt.getRequestId());
             finish(attempt, "", FAILED, -1, preparedStarted,
-                    WorkbenchJson.write(error(rejected)), new AtomicBoolean());
+                    WorkbenchJson.write(error(normalized)), new AtomicBoolean());
             stops.remove(attemptId, stopSignal);
-            throw rejected;
+            throw normalized;
         }
+        Runnable finalAbandon = abandonIfUnsubscribed;
+        AcceptedVO finalAccepted = acceptedPayload;
         AtomicBoolean subscribed = new AtomicBoolean();
         return Flux.defer(() -> {
             if (!subscribed.compareAndSet(false, true)) {
@@ -402,10 +528,14 @@ public class PlaygroundWorkbenchService {
             AtomicLong saved = new AtomicLong(started);
             AtomicBoolean done = new AtomicBoolean();
             AtomicBoolean stopped = new AtomicBoolean();
-            Runnable cancel = () -> finish(attempt, reply.toString(), STOPPED, first.get(), started, null, done);
+            Runnable cancel = () -> {
+                runSafely(finalAbandon);
+                finish(attempt, reply.toString(), STOPPED, first.get(), started, null, done);
+            };
             Flux<ServerSentEvent<String>> upstream = Flux.defer(() -> {
                 if (STOP_STATES.contains(ownedAttempt(actor, tenant, attemptId).getStatus())) {
                     stopped.set(true);
+                    runSafely(finalAbandon);
                     return Flux.empty();
                 }
                 return preparedUpstream;
@@ -433,7 +563,7 @@ public class PlaygroundWorkbenchService {
                 }
                 sink.next(event("delta", new DeltaVO(attemptId.toString(), content)));
             });
-            return Flux.just(event("accepted", new AcceptedVO(attemptId.toString(), attempt.getRequestId())))
+            return Flux.just(event("accepted", finalAccepted))
                     .concatWith(chunks).concatWith(Mono.fromSupplier(() -> {
                         finish(attempt, reply.toString(), stopped.get() ? STOPPED : COMPLETED,
                                 first.get(), started, null, done);
@@ -510,7 +640,7 @@ public class PlaygroundWorkbenchService {
     }
     @Transactional(rollbackFor = Exception.class)
     public AttemptVO retry(UserContext actor, Long tenant, Long id, String key) {
-        enabled(actor, tenant);
+        TenantPlanEntitlement entitlement = enabled(actor, tenant).entitlement();
         String normalizedKey = uuid(key);
         PlaygroundAttemptDO original = ownedAttempt(actor, tenant, id);
         PlaygroundWorkspaceDO workspace = owned(actor, tenant, original.getWorkspaceId(), true);
@@ -537,8 +667,27 @@ public class PlaygroundWorkbenchService {
                 .mapToInt(PlaygroundAttemptDO::getAttemptNo).max().orElse(0) + 1;
         snapshot.setRetryKey(normalizedKey);
         snapshot.setRetrySource(id.toString());
+        long nextServiceId = original.getServiceId();
+        if (isAutoAttempt(original, snapshot)) {
+            requireSmartRoutingEntitled(entitlement);
+            String requestedAlias = snapshot.getRequestedModel() != null
+                    ? snapshot.getRequestedModel() : "auto";
+            nextServiceId = AUTO_PENDING_SERVICE_ID;
+            snapshot.setAutoRouted(true);
+            snapshot.setRequestedModel(requestedAlias);
+            snapshot.setRoutingDecision(null);
+            snapshot.setModelName(displayNameForAlias(requestedAlias));
+            snapshot.setProvider(null);
+            snapshot.setCapabilities(null);
+            snapshot.getRequest().setModel(requestedAlias);
+            if (snapshot.getConfig() != null) {
+                snapshot.getRequest().setTemperature(snapshot.getConfig().getTemperature());
+                snapshot.getRequest().setTopP(snapshot.getConfig().getTopP());
+                snapshot.getRequest().setMaxTokens(snapshot.getConfig().getMaxTokens());
+            }
+        }
         PlaygroundAttemptDO attempt = attempt(workspace, original.getRoundId(), original.getRoundNo(),
-                original.getLaneId(), number, original.getPrompt(), original.getServiceId());
+                original.getLaneId(), number, original.getPrompt(), nextServiceId);
         attempt.setSnapshot(WorkbenchJson.write(snapshot));
         workspace.setGenerating(1);
         workspace.setUpdateTime(now());
@@ -585,9 +734,19 @@ public class PlaygroundWorkbenchService {
             throw PlaygroundConfiguration.invalid();
         }
         if (config == null) {
-            config = target == null ? editable(payload)
-                    : new ConfigDTO(List.of(new LaneDTO(UUID.randomUUID().toString(), target.getServiceId().toString(),
-                            snapshot(target).getConfig())), true, null, null);
+            if (target == null) {
+                config = editable(payload);
+            } else {
+                PlaygroundAttemptDO finalTarget = target;
+                String forkServiceId = payload.getLanes().stream()
+                        .filter(item -> selected.equals(item.getLaneId())
+                                && PlaygroundConfiguration.isAutoAlias(item.getServiceId()))
+                        .map(LaneDTO::getServiceId)
+                        .findFirst()
+                        .orElseGet(() -> finalTarget.getServiceId().toString());
+                config = new ConfigDTO(List.of(new LaneDTO(UUID.randomUUID().toString(), forkServiceId,
+                        snapshot(finalTarget).getConfig())), true, null, null);
+            }
         }
         WorkspaceVO created = create(actor, tenant, GROUP,
                 new CreateReqDTO(title(body.getTitle(), source.getTitle() + " · 分叉"), null, config));
@@ -672,7 +831,9 @@ public class PlaygroundWorkbenchService {
         ErrorVO failure = attempt.getErrorJson() == null
                 ? null : WorkbenchJson.read(attempt.getErrorJson(), ErrorVO.class);
         boolean preflight = attempt.getDurationMs() == null
-                || failure != null && failure.getCode() != null && failure.getCode().startsWith("A");
+                || Long.valueOf(AUTO_PENDING_SERVICE_ID).equals(attempt.getServiceId())
+                || (failure != null && failure.getCode() != null
+                && (failure.getCode().startsWith("A") || "B000801".equals(failure.getCode())));
         boolean recent = attempt.getFinishedAt() == null || attempt.getFinishedAt().isAfter(now().minusMinutes(2));
         String settlement = usage == null ? (!preflight && recent ? "PENDING" : "UNKNOWN") : usage.costStatus();
         MetricsVO metrics = new MetricsVO(usage == null ? null : usage.inputTokens(),
@@ -884,5 +1045,129 @@ public class PlaygroundWorkbenchService {
 
     private ServerSentEvent<String> event(String name, Object value) {
         return ServerSentEvent.<String>builder().event(name).data(WorkbenchJson.write(value)).build();
+    }
+
+    private void requireSmartRoutingIfAutoLanes(List<LaneDTO> lanes, TenantPlanEntitlement entitlement) {
+        if (lanes == null) {
+            return;
+        }
+        boolean hasAuto = lanes.stream().anyMatch(lane -> PlaygroundConfiguration.isAutoAlias(lane.getServiceId()));
+        if (hasAuto) {
+            requireSmartRoutingEntitled(entitlement);
+        }
+    }
+
+    private void requireSmartRoutingEntitled(TenantPlanEntitlement entitlement) {
+        if (entitlement == null || !entitlement.smartRoutingEnabled()) {
+            throw new ClientException("当前方案不支持智能模型路由能力，请升级至标准版或尊享版",
+                    TenantPlanErrorCodeEnum.PLAN_FEATURE_NOT_AVAILABLE);
+        }
+    }
+
+    private void validateAutoLaneConfig(RunConfigDTO config) {
+        if (config == null) {
+            return;
+        }
+        if (config.getTemperature() != null) {
+            double v = config.getTemperature().doubleValue();
+            if (!Double.isFinite(v) || v < 0.0D || v > 2.0D) {
+                throw PlaygroundConfiguration.invalid();
+            }
+        }
+        if (config.getTopP() != null) {
+            double v = config.getTopP().doubleValue();
+            if (!Double.isFinite(v) || v <= 0.0D || v > 1.0D) {
+                throw PlaygroundConfiguration.invalid();
+            }
+        }
+        if (config.getMaxTokens() != null && !JsonNumbers.isPositiveInteger(config.getMaxTokens(), Integer.MAX_VALUE)) {
+            throw PlaygroundConfiguration.invalid();
+        }
+    }
+
+    private boolean isAutoAttempt(PlaygroundAttemptDO attempt, SnapshotDTO snapshot) {
+        return (snapshot != null && Boolean.TRUE.equals(snapshot.getAutoRouted()))
+                || Long.valueOf(AUTO_PENDING_SERVICE_ID).equals(attempt.getServiceId());
+    }
+
+    private String displayNameForAlias(String alias) {
+        if (llmRoutingReadPort != null) {
+            return llmRoutingReadPort.displayNameForAlias(alias);
+        }
+        return "智能路由";
+    }
+
+    private ModelVO toVirtualModelVO(LlmRoutingReadPort.VirtualRouteModelOption opt) {
+        PlaygroundModelParameterPolicy.ModelCapabilities c = opt.aggregatedCapabilities();
+        CapabilitiesVO caps = new CapabilitiesVO(
+                c.system(),
+                c.temperature() == null ? null : new RangeVO(c.temperature().min(), c.temperature().max()),
+                c.topP() == null ? null : new RangeVO(c.topP().min(), c.topP().max()),
+                c.maxTokens());
+        return new ModelVO(
+                opt.alias(),
+                opt.name(),
+                VIRTUAL_ROUTE_PROVIDER,
+                opt.description(),
+                opt.maxContextWindow(),
+                caps,
+                null,
+                Boolean.TRUE,
+                opt.strategy());
+    }
+
+    private RoutingDecisionVO toDecisionVO(PlaygroundRouteDecision decision) {
+        List<RouteCandidateBriefVO> briefs = decision.topCandidates() == null ? List.of()
+                : decision.topCandidates().stream()
+                .map(b -> new RouteCandidateBriefVO(
+                        b.serviceId() == null ? null : b.serviceId().toString(),
+                        b.modelAlias(), b.provider(), b.totalScore(), b.estimatedCostFen(), b.selected()))
+                .toList();
+        return RoutingDecisionVO.builder()
+                .requestedModel(decision.requestedModel())
+                .effectiveStrategy(decision.effectiveStrategy())
+                .complexityTier(decision.complexityTier())
+                .taskDomain(decision.taskDomain())
+                .confidence(decision.confidence())
+                .escalated(decision.escalated())
+                .routeLatencyMs(decision.routeLatencyMs())
+                .attemptIndex(decision.attemptIndex())
+                .actualServiceId(decision.actualServiceId() == null ? null : decision.actualServiceId().toString())
+                .actualModelAlias(decision.actualModelAlias())
+                .actualProvider(decision.actualProvider())
+                .actualModelName(decision.actualModelName())
+                .capabilityScore(decision.capabilityScore())
+                .costScore(decision.costScore())
+                .latencyScore(decision.latencyScore())
+                .availabilityScore(decision.availabilityScore())
+                .totalScore(decision.totalScore())
+                .estimatedCostFen(decision.estimatedCostFen())
+                .unpriced(decision.unpriced())
+                .qualityGateRelaxed(decision.qualityGateRelaxed())
+                .rejectedCount(decision.rejectedCount())
+                .topCandidates(briefs)
+                .build();
+    }
+
+    private RuntimeException normalizeStreamRejection(RuntimeException rejected, String requestId) {
+        if (rejected instanceof CostLimitExceededException budget) {
+            budget.requestId(requestId);
+            return budget;
+        }
+        if (rejected instanceof AbstractException business && "A000802".equals(business.getErrorCode())) {
+            return new ClientException(PlaygroundErrorCodeEnum.SHARED_LIMIT);
+        }
+        return rejected;
+    }
+
+    private static void runSafely(Runnable action) {
+        if (action == null) {
+            return;
+        }
+        try {
+            action.run();
+        } catch (RuntimeException ignored) {
+            // 释放未订阅占位失败由后台 CostBudgetRecoveryJob 兜底，不掩盖主异常。
+        }
     }
 }

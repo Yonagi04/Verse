@@ -148,7 +148,12 @@ public final class PlaygroundModelParameterPolicy {
         }
     };
 
-    private static ClientException invalid() {
+    /** 返回统一的工作台模型参数非法异常（错误码 {@code A001014}），供跨模块调用复用。 */
+    public static ClientException invalidConfigException() {
         return new ClientException(INVALID_CONFIG);
+    }
+
+    private static ClientException invalid() {
+        return invalidConfigException();
     }
 }

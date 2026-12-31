@@ -178,7 +178,7 @@ public class SmartModelRouter {
 
         EvaluationContext eval = evaluatePool(
                 tenant, requestProfile, assessment, policy, effectiveWeights,
-                sticky.serviceId(), requestStartedAt, shadowReadOnly);
+                sticky.serviceId(), requestStartedAt, shadowReadOnly, false);
 
         long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         if (eval.candidates().isEmpty()) {
@@ -235,11 +235,65 @@ public class SmartModelRouter {
 
         EvaluationContext eval = evaluatePool(
                 tenant, requestProfile, assessment, policy, effectiveWeights,
-                null, requestStartedAt, false);
+                null, requestStartedAt, false, false);
         long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         return new SimulationOutcome(
                 policy, effectiveStrategy, effectiveWeights, requestProfile, assessment,
                 eval.candidates(), eval.filterOutcome().rejected(), latencyMs);
+    }
+
+    /**
+     * 执行 PlayGround 工作台专用路由规划（跳过普通 API {@code max_output_tokens} 硬过滤，由工作台独立参数策略校验；
+     * 默认不绑定多轮会话粘性，确保每轮直观展现动态选路）。
+     */
+    public RoutingPlan planForPlayground(UserContext ctx,
+                                         TenantSnapshot tenant,
+                                         String body,
+                                         String rawModel,
+                                         Instant requestStartedAt) {
+        long startNanos = System.nanoTime();
+        requireGlobalEnabled();
+        requirePlanEntitled(tenant);
+        RouteAliasResolver.ResolvedRouteRequest resolved = RouteAliasResolver.resolve(rawModel, RouteRequestOptions.EMPTY);
+        RoutePolicyConfig policy = resolvePolicy(tenant.tenantId());
+        if (!policy.enabled()) {
+            recordDecision("disabled", policy.defaultStrategy().name(), "NONE", false, startNanos);
+            throw new ClientException(LlmForwardErrorCodeEnum.SMART_ROUTING_DISABLED);
+        }
+
+        RequestProfile requestProfile = featureExtractor.extract(body, ModelOperation.CHAT_COMPLETIONS);
+        ComplexityAssessment assessment = classifySafely(requestProfile);
+        boolean strategyOverridden = resolved.explicitStrategy() != null;
+        RouteStrategy effectiveStrategy = strategyOverridden ? resolved.explicitStrategy() : policy.defaultStrategy();
+        RouteWeights effectiveWeights = policy.resolveWeights(effectiveStrategy, strategyOverridden);
+
+        EvaluationContext eval = evaluatePool(
+                tenant, requestProfile, assessment, policy, effectiveWeights,
+                null, requestStartedAt, false, true);
+
+        long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        if (eval.candidates().isEmpty()) {
+            recordDecision("no_candidate", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
+            if (!eval.filterOutcome().runtimeDegraded().isEmpty()) {
+                throw new ClientException("当前租户符合条件的模型均暂不可用（熔断、冷却、限流或预算已达上限），请稍后重试",
+                        LlmForwardErrorCodeEnum.ROUTER_FAILED);
+            }
+            throw new ClientException("当前租户没有满足请求能力、协议或上下文要求的可用模型",
+                    LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED);
+        }
+        recordDecision("success", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
+        return new RoutingPlan(
+                resolved.normalizedAlias(),
+                effectiveStrategy,
+                effectiveWeights,
+                assessment,
+                requestProfile,
+                policy,
+                eval.candidates(),
+                eval.filterOutcome().rejected(),
+                latencyMs,
+                null,
+                false);
     }
 
     /**
@@ -388,7 +442,8 @@ public class SmartModelRouter {
                                            RouteWeights effectiveWeights,
                                            Long stickyServiceId,
                                            Instant requestStartedAt,
-                                           boolean shadowReadOnly) {
+                                           boolean shadowReadOnly,
+                                           boolean ignoreApiMaxOutputLimit) {
         RouteCandidateCacheReader.CachedCandidatePool pool = cacheReader.loadCandidatePool(tenant.tenantId());
         if (pool == null || pool.entries() == null || pool.entries().isEmpty()) {
             return new EvaluationContext(List.of(),
@@ -452,7 +507,7 @@ public class SmartModelRouter {
 
         HardConstraintFilter.FilterOutcome filterOutcome = hardConstraintFilter.filter(
                 descriptors, runtimeByService, requestProfile, assessment,
-                entitlement, properties.getContextWindowSafetyRatio());
+                entitlement, properties.getContextWindowSafetyRatio(), ignoreApiMaxOutputLimit);
         if (filterOutcome.qualified().isEmpty()) {
             return new EvaluationContext(List.of(), filterOutcome);
         }

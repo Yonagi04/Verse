@@ -113,6 +113,44 @@ public final class WorkbenchTypes {
         /** 输出上限或尚未通过预检的原始输入。 */ @JsonProperty("max_tokens") private BigDecimal maxTokens;
     }
 
+    /** 路由竞争 Top 候选简表视图。 */
+    @Data @NoArgsConstructor @AllArgsConstructor @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class RouteCandidateBriefVO {
+        /** 候选模型业务 ID。 */ private String serviceId;
+        /** 候选模型别名。 */ private String modelAlias;
+        /** 候选厂商标识。 */ private String provider;
+        /** 综合得分。 */ private Double totalScore;
+        /** 预估单次费用（CNY 分，未定价为空）。 */ private Double estimatedCostFen;
+        /** 是否为最终命中模型。 */ private Boolean selected;
+    }
+
+    /** PlayGround 智能路由单次决策明细视图。 */
+    @Data @Builder @NoArgsConstructor @AllArgsConstructor @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class RoutingDecisionVO {
+        /** 原始路由别名（auto / auto:*）。 */ private String requestedModel;
+        /** 实际生效策略。 */ private String effectiveStrategy;
+        /** 判定复杂度档位（L1_SIMPLE ~ L4_REASONING）。 */ private String complexityTier;
+        /** 判定任务领域。 */ private String taskDomain;
+        /** 分类置信度（0~1）。 */ private Double confidence;
+        /** 是否触发保守升档。 */ private Boolean escalated;
+        /** 路由决策耗时（毫秒）。 */ private Long routeLatencyMs;
+        /** 命中候选序号（1 表示首选命中）。 */ private Integer attemptIndex;
+        /** 实际执行的模型业务 ID。 */ private String actualServiceId;
+        /** 实际执行的模型别名。 */ private String actualModelAlias;
+        /** 实际执行的模型厂商。 */ private String actualProvider;
+        /** 实际执行的底层模型名。 */ private String actualModelName;
+        /** 能力分（0~1）。 */ private Double capabilityScore;
+        /** 成本分（0~1）。 */ private Double costScore;
+        /** 延迟分（0~1）。 */ private Double latencyScore;
+        /** 可用性分（0~1）。 */ private Double availabilityScore;
+        /** 综合得分。 */ private Double totalScore;
+        /** 预估单次费用（CNY 分）。 */ private Double estimatedCostFen;
+        /** 是否为未配置定价模型。 */ private Boolean unpriced;
+        /** 是否触发质量门槛放宽。 */ private Boolean qualityGateRelaxed;
+        /** 淘汰候选数。 */ private Integer rejectedCount;
+        /** Top-3 竞争候选简表。 */ private List<RouteCandidateBriefVO> topCandidates;
+    }
+
     /** 重试必须沿用的原始请求与配置，不随当前工作区修改。 */
     @Data @Builder(toBuilder = true) @NoArgsConstructor @AllArgsConstructor
     @ToString(onlyExplicitlyIncluded = true) @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -126,6 +164,9 @@ public final class WorkbenchTypes {
         /** 来源预设版本。 */ private BigDecimal presetVersion;
         /** 重试请求幂等键。 */ private String retryKey;
         /** 被重试的原尝试标识。 */ private String retrySource;
+        /** 是否为智能路由自动选路尝试。 */ private Boolean autoRouted;
+        /** 原始请求的虚拟路由别名（如 auto / auto:cost）。 */ private String requestedModel;
+        /** 序言锁定后的智能路由实时决策明细。 */ private RoutingDecisionVO routingDecision;
     }
 
     /** 不含金额与接收人的费用拒绝详情。 */
@@ -175,15 +216,23 @@ public final class WorkbenchTypes {
     }
 
     /** 工作台可用模型；缓存元数据时不固定价格。 */
-    @Data @NoArgsConstructor @AllArgsConstructor
+    @Data @NoArgsConstructor @AllArgsConstructor @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class ModelVO {
-        /** 模型业务标识。 */ private String serviceId;
+        /** 模型业务标识（真实模型为数字 ID，虚拟路由为 auto / auto:*）。 */ private String serviceId;
         /** 租户内模型名。 */ private String name;
         /** 供应商标识。 */ private String provider;
         /** 模型说明。 */ private String description;
         /** 上下文 Token 上限。 */ private Long contextWindow;
         /** 有效工作台能力。 */ private CapabilitiesVO capabilities;
         /** 当前价格；未配置时为空。 */ private PricingVO pricing;
+        /** 是否为虚拟智能路由选项。 */ private Boolean virtualRoute;
+        /** 虚拟智能路由对应的策略标识。 */ private String routeStrategy;
+
+        /** 兼容既有 7 参真实模型构造器。 */
+        public ModelVO(String serviceId, String name, String provider, String description,
+                       Long contextWindow, CapabilitiesVO capabilities, PricingVO pricing) {
+            this(serviceId, name, provider, description, contextWindow, capabilities, pricing, null, null);
+        }
     }
 
     /** 一次栏位调用的完整私有视图。 */
@@ -233,10 +282,19 @@ public final class WorkbenchTypes {
     }
 
     /** SSE 接受事件。 */
-    @Data @NoArgsConstructor @AllArgsConstructor
+    @Data @NoArgsConstructor @AllArgsConstructor @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class AcceptedVO {
         /** 尝试标识。 */ private String attemptId;
         /** 转发请求标识。 */ private String requestId;
+        /** 智能路由锁定的真实模型业务 ID（固定模型为空）。 */ private String actualServiceId;
+        /** 智能路由锁定的真实模型别名（固定模型为空）。 */ private String actualModelName;
+        /** 智能路由锁定的真实模型厂商（固定模型为空）。 */ private String actualProvider;
+        /** 智能路由实时决策明细（固定模型为空）。 */ private RoutingDecisionVO routingDecision;
+
+        /** 兼容既有 2 参固定模型接受事件构造器。 */
+        public AcceptedVO(String attemptId, String requestId) {
+            this(attemptId, requestId, null, null, null, null);
+        }
     }
 
     /** SSE 正文增量。 */

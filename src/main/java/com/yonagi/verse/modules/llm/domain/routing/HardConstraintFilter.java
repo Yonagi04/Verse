@@ -35,6 +35,20 @@ public class HardConstraintFilter {
                                 ComplexityAssessment assessment,
                                 TenantPlanEntitlement entitlement,
                                 double contextSafetyRatio) {
+        return filter(candidates, runtimeByServiceId, profile, assessment, entitlement, contextSafetyRatio, false);
+    }
+
+    /**
+     * 对候选模型集合执行硬约束与运行态过滤（PlayGround 路径可跳过普通 API {@code max_output_tokens} 校验，
+     * 由工作台独立参数能力规则 {@code PlaygroundModelParameterPolicy} 负责校验）。
+     */
+    public FilterOutcome filter(List<RouteCandidateDescriptor> candidates,
+                                Map<Long, CandidateRuntimeSnapshot> runtimeByServiceId,
+                                RequestProfile profile,
+                                ComplexityAssessment assessment,
+                                TenantPlanEntitlement entitlement,
+                                double contextSafetyRatio,
+                                boolean ignoreApiMaxOutputLimit) {
         double safeRatio = contextSafetyRatio > 0.5D && contextSafetyRatio <= 1.0D
                 ? contextSafetyRatio : DEFAULT_CONTEXT_SAFETY_RATIO;
         List<RouteCandidateDescriptor> qualified = new ArrayList<>();
@@ -46,7 +60,8 @@ public class HardConstraintFilter {
                 : assessment.tier().estimatedOutputTokens();
 
         for (RouteCandidateDescriptor candidate : candidates) {
-            String staticReason = checkStaticConstraints(candidate, profile, entitlement, outputReserve, safeRatio);
+            String staticReason = checkStaticConstraints(
+                    candidate, profile, entitlement, outputReserve, safeRatio, ignoreApiMaxOutputLimit);
             if (staticReason != null) {
                 rejected.add(new RejectedCandidate(candidate.serviceId(), candidate.name(), staticReason, false));
                 continue;
@@ -71,7 +86,8 @@ public class HardConstraintFilter {
                                           RequestProfile profile,
                                           TenantPlanEntitlement entitlement,
                                           long outputReserve,
-                                          double safeRatio) {
+                                          double safeRatio,
+                                          boolean ignoreApiMaxOutputLimit) {
         if (!candidate.participateInAuto()) {
             return "OPTED_OUT_OF_AUTO";
         }
@@ -93,7 +109,8 @@ public class HardConstraintFilter {
                 return "MISSING_TAG:" + requiredTag;
             }
         }
-        if (profile.requestedMaxOutputTokens() != null
+        if (!ignoreApiMaxOutputLimit
+                && profile.requestedMaxOutputTokens() != null
                 && candidate.maxOutputTokens() != null
                 && profile.requestedMaxOutputTokens() > candidate.maxOutputTokens()) {
             return "MAX_OUTPUT_TOKENS_EXCEEDED";

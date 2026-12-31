@@ -6,6 +6,7 @@ import com.yonagi.verse.modules.llm.api.ChatMessage;
 import com.yonagi.verse.modules.llm.api.ForwardResult;
 import com.yonagi.verse.modules.llm.api.LlmForwardService;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
+import com.yonagi.verse.modules.llm.api.PlaygroundAutoStreamResult;
 import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
 import com.yonagi.verse.modules.llm.api.StreamForwardResult;
 import com.yonagi.verse.modules.llm.domain.routing.RouteAliasResolver;
@@ -118,6 +119,15 @@ public class DefaultLlmForwardService implements LlmForwardService {
                                                               Map<String, Object> parameters,
                                                               String requestId, Instant requestStartedAt) {
         return streamOrchestrator.playgroundChatStream(ctx, serviceId, messages, parameters, requestId, requestStartedAt);
+    }
+
+    @Override
+    public PlaygroundAutoStreamResult playgroundAutoChatStream(UserContext ctx, String routeAlias,
+                                                               List<ChatMessage> messages,
+                                                               Map<String, Object> parameters,
+                                                               String requestId, Instant requestStartedAt) {
+        return streamOrchestrator.playgroundAutoChatStream(
+                ctx, routeAlias, messages, parameters, requestId, requestStartedAt);
     }
 
     @Override

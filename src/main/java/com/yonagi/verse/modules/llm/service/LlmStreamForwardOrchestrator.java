@@ -15,7 +15,9 @@ import com.yonagi.verse.modules.llm.api.InvocationSource;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.ModelResolver;
+import com.yonagi.verse.modules.llm.api.PlaygroundAutoStreamResult;
 import com.yonagi.verse.modules.llm.api.PlaygroundModelParameterPolicy;
+import com.yonagi.verse.modules.llm.api.PlaygroundRouteDecision;
 import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
 import com.yonagi.verse.modules.llm.api.RouteResponseHeaders;
 import com.yonagi.verse.modules.llm.api.StreamForwardResult;
@@ -47,6 +49,8 @@ import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -181,6 +185,259 @@ public class LlmStreamForwardOrchestrator {
         }
         return streamChatCore(ctx, tenant, service, body.toJSONString(), requestId,
                 requestStartedAt, InvocationSource.PLAYGROUND);
+    }
+
+    /**
+     * PlayGround 二期工作台智能路由流式转发：
+     * <ol>
+     *     <li>调用 {@link SmartModelRouter#planForPlayground}（跳过普通 API {@code max_output_tokens} 限制）；</li>
+     *     <li>全池预滤 {@link PlaygroundModelParameterPolicy} 静态参数（含 {@code system} 与 snake_case 转换）与上下文窗口，不消耗 {@code maxFailoverAttempts}；</li>
+     *     <li>在兼容候选前 {@code maxFailoverAttempts} 内执行 CB / 模型限流 / 预算 {@code begin} &amp; {@code prepareStream}（全 LLM 超限不调 {@code abandon}）；</li>
+     *     <li>返回携带幂等 {@code abandonIfUnsubscribed} 回调与 {@link PlaygroundRouteDecision} 的 {@link PlaygroundAutoStreamResult}。</li>
+     * </ol>
+     */
+    public PlaygroundAutoStreamResult playgroundAutoChatStream(UserContext ctx, String routeAlias,
+                                                               List<ChatMessage> messages,
+                                                               Map<String, Object> parameters,
+                                                               String requestId, Instant requestStartedAt) {
+        if (ctx == null || ctx.getCurrentTenantId() == null || ctx.getUserId() == null
+                || ctx.getApiKeyId() != null || routeAlias == null || routeAlias.isBlank()
+                || messages == null || messages.isEmpty()) {
+            throw new IllegalArgumentException("PlayGround 智能路由调用参数无效");
+        }
+        if (smartModelRouter == null) {
+            throw new ClientException(LlmForwardErrorCodeEnum.ROUTER_FAILED);
+        }
+        if (parameters == null || !PLAYGROUND_ALLOWED_PARAMS.containsAll(parameters.keySet())) {
+            throw new IllegalArgumentException("PlayGround 参数无效");
+        }
+        TenantSnapshot tenant = guard.requireActiveTenant(ctx.getCurrentTenantId());
+
+        JSONArray safeMessages = new JSONArray();
+        String systemText = null;
+        long totalChars = 0L;
+        for (ChatMessage message : messages) {
+            if (message == null || !("user".equals(message.role()) || "assistant".equals(message.role())
+                    || "system".equals(message.role()))
+                    || message.content() == null) {
+                throw new IllegalArgumentException("PlayGround 消息无效");
+            }
+            if ("system".equals(message.role()) && !message.content().isBlank()) {
+                systemText = message.content();
+            }
+            totalChars += message.content().length();
+            JSONObject safe = new JSONObject();
+            safe.put("role", message.role());
+            safe.put("content", message.content());
+            safeMessages.add(safe);
+        }
+
+        // 合成路由特征分析体不带工作台 max_tokens，避免普通 API max_output_tokens 误杀工作台候选。
+        JSONObject routingBody = new JSONObject();
+        routingBody.put("model", routeAlias);
+        routingBody.put("messages", safeMessages);
+        routingBody.put("stream", true);
+
+        RoutingPlan plan = smartModelRouter.planForPlayground(
+                ctx, tenant, routingBody.toJSONString(), routeAlias, requestStartedAt);
+
+        Map<String, Object> camelConfig = new HashMap<>();
+        if (systemText != null) {
+            camelConfig.put("system", systemText);
+        }
+        if (parameters.containsKey("temperature")) {
+            camelConfig.put("temperature", parameters.get("temperature"));
+        }
+        if (parameters.containsKey("top_p")) {
+            camelConfig.put("topP", parameters.get("top_p"));
+        }
+        if (parameters.containsKey("max_tokens")) {
+            camelConfig.put("maxTokens", parameters.get("max_tokens"));
+        }
+
+        // 全池预滤工作台参数与上下文兼容（不消耗 maxFailoverAttempts 运行态额度）。
+        List<CompatiblePlaygroundCandidate> compatible = new ArrayList<>();
+        for (RoutingPlan.PlannedCandidate candidate : plan.candidates()) {
+            LlmServiceDO svc = candidate.service();
+            UpstreamProtocol protocol = candidate.protocol();
+            var caps = PlaygroundModelParameterPolicy.capabilities(svc.getProviderSettings(), protocol);
+            Map<String, Object> resolvedParams;
+            try {
+                resolvedParams = PlaygroundModelParameterPolicy.parameters(camelConfig, caps);
+            } catch (ClientException incompatible) {
+                continue;
+            }
+            long resolvedOutput = resolvedParams.get("max_tokens") instanceof Number num ? num.longValue() : 0L;
+            if (svc.getContextWindow() != null && totalChars + resolvedOutput > svc.getContextWindow()) {
+                continue;
+            }
+            compatible.add(new CompatiblePlaygroundCandidate(candidate, resolvedParams));
+        }
+        if (compatible.isEmpty()) {
+            throw PlaygroundModelParameterPolicy.invalidConfigException();
+        }
+        int staticParamRejected = plan.candidates().size() - compatible.size();
+
+        RateLimitContext tenantKeyCtx = guard.buildRateContext(ctx, tenant, compatible.getFirst().planned().service());
+        rateLimiter.checkTenantAndKey(tenantKeyCtx);
+
+        boolean invocationStarted = false;
+        boolean abandoned = false;
+        int limit = Math.min(compatible.size(), Math.max(1, plan.policy().maxFailoverAttempts()));
+
+        try {
+            for (int idx = 0; idx < limit; idx++) {
+                CompatiblePlaygroundCandidate entry = compatible.get(idx);
+                RoutingPlan.PlannedCandidate planned = entry.planned();
+                LlmServiceDO candidate = planned.service();
+                UpstreamProtocol protocol = planned.protocol();
+                String serviceIdStr = String.valueOf(candidate.getServiceId());
+                int attemptIndex = idx + 1;
+
+                if (circuitBreaker.isOpen(serviceIdStr)) {
+                    recordFailover("circuit_open");
+                    continue;
+                }
+                RateLimitContext candidateRateCtx = guard.buildRateContext(ctx, tenant, candidate);
+                if (!rateLimiter.tryAcquireModel(candidate.getServiceId(),
+                        candidateRateCtx.getModelRpm(), candidateRateCtx.getModelTpm())) {
+                    recordFailover("rate_limit");
+                    continue;
+                }
+
+                JSONObject upstreamBody = new JSONObject();
+                upstreamBody.put("model", candidate.getName());
+                upstreamBody.put("messages", safeMessages);
+                upstreamBody.put("stream", true);
+                upstreamBody.putAll(entry.resolvedParameters());
+                if (protocol == null || protocol == UpstreamProtocol.OPENAI_COMPAT
+                        || protocol == UpstreamProtocol.AZURE_OPENAI_V1
+                        || protocol == UpstreamProtocol.AZURE_OPENAI_DEPLOYMENT) {
+                    upstreamBody.put("stream_options", JSONObject.of("include_usage", true));
+                }
+                String effectiveBody = upstreamBody.toJSONString();
+                ForwardContext forwardContext = guard.buildForwardContext(
+                        tenant, candidate, effectiveBody, ModelOperation.CHAT_COMPLETIONS, protocol);
+
+                if (!invocationStarted) {
+                    try {
+                        costBudgetService.begin(ctx, candidate.getServiceId(), requestId,
+                                requestStartedAt, BudgetInvocationMode.STREAM);
+                        invocationStarted = true;
+                    } catch (CostLimitExceededException e) {
+                        if (LlmBlockingExecutionPipeline.isModelOnlyBudgetLimit(e)) {
+                            recordFailover("llm_budget");
+                            continue;
+                        }
+                        throw e;
+                    }
+                }
+
+                try {
+                    costBudgetService.prepareStream(ctx, candidate.getServiceId(), requestId);
+                } catch (CostLimitExceededException rejected) {
+                    if (LlmBlockingExecutionPipeline.isModelOnlyBudgetLimit(rejected)) {
+                        recordFailover("llm_budget");
+                        continue;
+                    }
+                    abandoned = true;
+                    costBudgetService.noteFailure(requestId, "BUDGET_CHECK", guard.errorCode(rejected));
+                    costBudgetService.abandon(ctx, requestId);
+                    throw rejected;
+                } catch (RuntimeException rejected) {
+                    abandoned = true;
+                    costBudgetService.noteFailure(requestId, "BUDGET_CHECK", guard.errorCode(rejected));
+                    costBudgetService.abandon(ctx, requestId);
+                    throw rejected;
+                }
+
+                RouteResponseHeaders routeHeaders = plan.headersFor(planned, attemptIndex);
+                AtomicBoolean subscribed = new AtomicBoolean();
+                Runnable abandonIfUnsubscribed = () -> {
+                    if (subscribed.compareAndSet(false, true)) {
+                        costBudgetService.abandon(ctx, requestId);
+                    }
+                };
+                Flux<ServerSentEvent<String>> flux = buildChatFlux(
+                        ctx, tenant, candidate, candidateRateCtx, forwardContext, effectiveBody,
+                        requestId, requestStartedAt, InvocationSource.PLAYGROUND, plan, routeHeaders, subscribed);
+                PlaygroundRouteDecision decision = buildPlaygroundDecision(
+                        plan, planned, attemptIndex, plan.rejected().size() + staticParamRejected);
+                return new PlaygroundAutoStreamResult(flux, decision, abandonIfUnsubscribed);
+            }
+        } catch (RuntimeException escaped) {
+            if (invocationStarted && !abandoned) {
+                abandoned = true;
+                costBudgetService.noteFailure(requestId, guard.failureStage(escaped), guard.errorCode(escaped));
+                costBudgetService.abandon(ctx, requestId);
+            }
+            throw escaped;
+        }
+
+        if (invocationStarted) {
+            costBudgetService.noteFailure(requestId, "DISPATCH", LlmForwardErrorCodeEnum.ROUTER_FAILED.code());
+            costBudgetService.abandon(ctx, requestId);
+        }
+        throw new ClientException("当前租户符合条件的候选模型均暂不可用，请稍后重试",
+                LlmForwardErrorCodeEnum.ROUTER_FAILED);
+    }
+
+    private PlaygroundRouteDecision buildPlaygroundDecision(RoutingPlan plan,
+                                                            RoutingPlan.PlannedCandidate selected,
+                                                            int attemptIndex,
+                                                            int totalRejectedCount) {
+        var sc = selected.scored();
+        LlmServiceDO svc = selected.service();
+        List<PlaygroundRouteDecision.CandidateBrief> topBriefs = new ArrayList<>(3);
+        boolean selectedIncluded = false;
+        int limit = Math.min(3, plan.candidates().size());
+        for (int i = 0; i < limit; i++) {
+            RoutingPlan.PlannedCandidate item = plan.candidates().get(i);
+            boolean isSel = item.service().getServiceId().equals(svc.getServiceId());
+            if (isSel) {
+                selectedIncluded = true;
+            }
+            topBriefs.add(new PlaygroundRouteDecision.CandidateBrief(
+                    item.service().getServiceId(),
+                    item.service().getName(),
+                    item.service().getProvider(),
+                    item.scored().totalScore(),
+                    item.scored().estimatedCostFen(),
+                    isSel));
+        }
+        if (!selectedIncluded) {
+            topBriefs.add(new PlaygroundRouteDecision.CandidateBrief(
+                    svc.getServiceId(), svc.getName(), svc.getProvider(),
+                    sc.totalScore(), sc.estimatedCostFen(), true));
+        }
+        return new PlaygroundRouteDecision(
+                plan.requestedModel(),
+                plan.effectiveStrategy().name(),
+                plan.assessment().tier().name(),
+                plan.assessment().domain().name(),
+                plan.assessment().confidence(),
+                plan.assessment().escalated(),
+                plan.routeLatencyMs(),
+                attemptIndex,
+                svc.getServiceId(),
+                svc.getName(),
+                svc.getProvider(),
+                svc.getModelName(),
+                sc.capabilityScore(),
+                sc.costScore(),
+                sc.latencyScore(),
+                sc.availabilityScore(),
+                sc.totalScore(),
+                sc.estimatedCostFen(),
+                sc.unpriced(),
+                sc.qualityGateRelaxed(),
+                totalRejectedCount,
+                List.copyOf(topBriefs));
+    }
+
+    private record CompatiblePlaygroundCandidate(
+            RoutingPlan.PlannedCandidate planned,
+            Map<String, Object> resolvedParameters) {
     }
 
     public Flux<ServerSentEvent<String>> responsesStream(UserContext ctx, String body,
@@ -461,11 +718,21 @@ public class LlmStreamForwardOrchestrator {
                                                         String requestId, Instant requestStartedAt,
                                                         InvocationSource source, RoutingPlan routingPlan,
                                                         RouteResponseHeaders routeHeaders) {
+        return buildChatFlux(ctx, tenant, service, rateCtx, forwardContext, requestBody,
+                requestId, requestStartedAt, source, routingPlan, routeHeaders, new AtomicBoolean());
+    }
+
+    private Flux<ServerSentEvent<String>> buildChatFlux(UserContext ctx, TenantSnapshot tenant,
+                                                        LlmServiceDO service, RateLimitContext rateCtx,
+                                                        ForwardContext forwardContext, String requestBody,
+                                                        String requestId, Instant requestStartedAt,
+                                                        InvocationSource source, RoutingPlan routingPlan,
+                                                        RouteResponseHeaders routeHeaders,
+                                                        AtomicBoolean subscribed) {
         String serviceId = String.valueOf(service.getServiceId());
         boolean auditEnabled = Integer.valueOf(1).equals(tenant.auditEnabled())
                 && tenant.entitlement().auditEnabled();
-        AtomicBoolean subscribed = new AtomicBoolean();
-        // API 许可只能消费一次，避免冷 Flux 二次订阅重复执行上游。
+        // API 许可只能消费一次，避免冷 Flux 二次订阅重复执行上游或复用到已 abandon 的占位。
         return Flux.defer(() -> {
             if (!subscribed.compareAndSet(false, true)) {
                 return Flux.error(new IllegalStateException("stream already subscribed"));

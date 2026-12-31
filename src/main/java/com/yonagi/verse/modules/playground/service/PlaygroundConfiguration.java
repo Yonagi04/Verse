@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -27,8 +28,24 @@ import java.util.regex.Pattern;
 /** 工作台配置规范化及模型级参数范围规则。 */
 public final class PlaygroundConfiguration {
     private static final Pattern SERVICE_ID = Pattern.compile("[1-9][0-9]{0,18}");
+    private static final Set<String> SUPPORTED_AUTO_ALIASES = Set.of(
+            "auto", "auto:balanced", "auto:cost", "auto:quality", "auto:speed");
 
     private PlaygroundConfiguration() {
+    }
+
+    /** 判断工作台栏位标识是否为受支持的智能路由虚拟别名。 */
+    public static boolean isAutoAlias(String serviceId) {
+        return normalizeAutoAlias(serviceId) != null;
+    }
+
+    /** 规范化智能路由虚拟别名（非法或非路由标识返回 {@code null}）。 */
+    public static String normalizeAutoAlias(String serviceId) {
+        if (serviceId == null) {
+            return null;
+        }
+        String normalized = serviceId.trim().toLowerCase(Locale.ROOT);
+        return SUPPORTED_AUTO_ALIASES.contains(normalized) ? normalized : null;
     }
 
     /** 生成独立规范化配置（默认最大 3 栏位）；调用方栏位不会被生成标识或默认值原地改写。 */
@@ -52,14 +69,24 @@ public final class PlaygroundConfiguration {
                 throw invalid();
             }
             String id = normalizedLaneId(lane.getLaneId());
-            String serviceId = lane.getServiceId();
-            if (!ids.add(id) || serviceId == null || !SERVICE_ID.matcher(serviceId).matches()) {
-                throw invalid();
-            }
-            try {
-                Long.parseLong(serviceId);
-            } catch (NumberFormatException ex) {
-                throw invalid();
+            String rawServiceId = lane.getServiceId();
+            String autoAlias = normalizeAutoAlias(rawServiceId);
+            String normalizedServiceId;
+            if (autoAlias != null) {
+                if (!ids.add(id)) {
+                    throw invalid();
+                }
+                normalizedServiceId = autoAlias;
+            } else {
+                if (!ids.add(id) || rawServiceId == null || !SERVICE_ID.matcher(rawServiceId).matches()) {
+                    throw invalid();
+                }
+                try {
+                    Long.parseLong(rawServiceId);
+                } catch (NumberFormatException ex) {
+                    throw invalid();
+                }
+                normalizedServiceId = rawServiceId;
             }
             RunConfigDTO run = lane.getConfig();
             if (run != null && run.getSystem() != null && run.getSystem().length() > 100_000) {
@@ -67,7 +94,7 @@ public final class PlaygroundConfiguration {
             }
             RunConfigDTO copy = run == null ? new RunConfigDTO()
                     : new RunConfigDTO(run.getSystem(), run.getTemperature(), run.getTopP(), run.getMaxTokens());
-            lanes.add(new LaneDTO(id, serviceId, copy));
+            lanes.add(new LaneDTO(id, normalizedServiceId, copy));
         }
         boolean synced = !Boolean.FALSE.equals(input.getSynced());
         if (synced && lanes.stream().anyMatch(lane -> !lanes.getFirst().getConfig().equals(lane.getConfig()))) {
