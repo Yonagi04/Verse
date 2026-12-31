@@ -427,6 +427,31 @@ public class LlmRoutingManageService {
         dto.setEstimatedInputTokens(outcome.requestProfile().estimatedInputTokens());
         dto.setRequiredTags(List.copyOf(outcome.requestProfile().requiredTags()));
         dto.setRouteLatencyMs(outcome.routeLatencyMs());
+        LlmRoutingProperties.ClassifierMode mode = routingProperties != null
+                && routingProperties.getClassifier() != null
+                && routingProperties.getClassifier().getMode() != null
+                ? routingProperties.getClassifier().getMode()
+                : LlmRoutingProperties.ClassifierMode.HEURISTIC;
+        dto.setClassifierMode(mode.name());
+        dto.setClassificationSource(outcome.assessment().source().name());
+        dto.setClassifyLatencyMs(outcome.assessment().classifyLatencyMs());
+        if (outcome.assessment().semantic() != null) {
+            var sem = outcome.assessment().semantic();
+            LlmRouteSimulateRespDTO.SemanticInsightItem insight = new LlmRouteSimulateRespDTO.SemanticInsightItem();
+            insight.setObservedOnly(sem.observedOnly());
+            insight.setHeuristicTier(sem.heuristicTier() == null ? null : sem.heuristicTier().name());
+            insight.setHeuristicDomain(sem.heuristicDomain() == null ? null : sem.heuristicDomain().name());
+            insight.setSemanticTier(sem.semanticTier() == null ? null : sem.semanticTier().name());
+            insight.setSemanticDomain(sem.semanticDomain() == null ? null : sem.semanticDomain().name());
+            insight.setAgreedWithHeuristic(sem.agreedWithHeuristic());
+            insight.setTopSimilarity(sem.topSimilarity());
+            insight.setTierProbability(sem.tierProbability());
+            insight.setMargin(sem.margin());
+            insight.setMatchedAnchorId(sem.matchedAnchorId());
+            insight.setMatchedAnchorCategory(sem.matchedAnchorCategory());
+            insight.setAbstained(sem.abstained());
+            dto.setSemanticInsight(insight);
+        }
 
         List<LlmRouteSimulateRespDTO.RankedCandidateItem> ranked = new ArrayList<>(outcome.rankedCandidates().size());
         int rank = 1;

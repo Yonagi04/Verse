@@ -1157,6 +1157,10 @@ public class PlaygroundWorkbenchService {
                 .qualityGateRelaxed(decision.qualityGateRelaxed())
                 .rejectedCount(decision.rejectedCount())
                 .topCandidates(briefs)
+                .classificationSource(decision.classificationSource())
+                .classifyLatencyMs(decision.classifyLatencyMs())
+                .semanticTopSimilarity(decision.semanticTopSimilarity())
+                .semanticMatchedCategory(decision.semanticMatchedCategory())
                 .build();
     }
 

@@ -149,6 +149,10 @@ public final class WorkbenchTypes {
         /** 是否触发质量门槛放宽。 */ private Boolean qualityGateRelaxed;
         /** 淘汰候选数。 */ private Integer rejectedCount;
         /** Top-3 竞争候选简表。 */ private List<RouteCandidateBriefVO> topCandidates;
+        /** 生效复杂度分类来源（HEURISTIC / SEMANTIC_HYBRID / 降级来源，可空）。 */ private String classificationSource;
+        /** 复杂度分类阶段耗时（毫秒，可空）。 */ private Long classifyLatencyMs;
+        /** 语义原型命中最高相似度（0~1，可空）。 */ private Double semanticTopSimilarity;
+        /** 语义原型命中中文类目名（可空）。 */ private String semanticMatchedCategory;
     }
 
     /** 重试必须沿用的原始请求与配置，不随当前工作区修改。 */

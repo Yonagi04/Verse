@@ -46,10 +46,48 @@ public record PlaygroundRouteDecision(
         boolean unpriced,
         /** 是否触发了质量门槛放宽。 */
         boolean qualityGateRelaxed,
-        /** 被硬过滤、质量门槛或工作台参数兼容淘汰的候选数量。 */
+        /** 淘汰候选数量。 */
         int rejectedCount,
         /** 参与竞争的 Top-3 候选简表（含当前选中模型）。 */
-        List<CandidateBrief> topCandidates) {
+        List<CandidateBrief> topCandidates,
+        /** 生效复杂度分类来源或降级标识（历史快照可空）。 */
+        String classificationSource,
+        /** 复杂度分类阶段耗时（毫秒，可空）。 */
+        Long classifyLatencyMs,
+        /** 语义原型命中的最高余弦相似度（仅语义参与时非空）。 */
+        Double semanticTopSimilarity,
+        /** 语义原型命中的中文锚点类目名（仅语义参与时非空）。 */
+        String semanticMatchedCategory) {
+
+    /** 兼容既有 22 参构造器（语义扩展字段默认空）。 */
+    public PlaygroundRouteDecision(
+            String requestedModel,
+            String effectiveStrategy,
+            String complexityTier,
+            String taskDomain,
+            double confidence,
+            boolean escalated,
+            long routeLatencyMs,
+            int attemptIndex,
+            Long actualServiceId,
+            String actualModelAlias,
+            String actualProvider,
+            String actualModelName,
+            double capabilityScore,
+            double costScore,
+            double latencyScore,
+            double availabilityScore,
+            double totalScore,
+            Double estimatedCostFen,
+            boolean unpriced,
+            boolean qualityGateRelaxed,
+            int rejectedCount,
+            List<CandidateBrief> topCandidates) {
+        this(requestedModel, effectiveStrategy, complexityTier, taskDomain, confidence, escalated,
+                routeLatencyMs, attemptIndex, actualServiceId, actualModelAlias, actualProvider, actualModelName,
+                capabilityScore, costScore, latencyScore, availabilityScore, totalScore, estimatedCostFen,
+                unpriced, qualityGateRelaxed, rejectedCount, topCandidates, null, null, null, null);
+    }
 
     /** 路由竞争 Top 候选简表项。 */
     public record CandidateBrief(

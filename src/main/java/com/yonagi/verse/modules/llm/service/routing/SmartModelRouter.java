@@ -13,6 +13,7 @@ import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.LlmPlanPolicy;
 import com.yonagi.verse.modules.llm.domain.RateLimiter;
 import com.yonagi.verse.modules.llm.domain.routing.CandidateRuntimeSnapshot;
+import com.yonagi.verse.modules.llm.domain.routing.ClassificationInvocationMode;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityAssessment;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityClassifier;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityTier;
@@ -167,7 +168,8 @@ public class SmartModelRouter {
         }
 
         RequestProfile requestProfile = featureExtractor.extract(body, operation);
-        ComplexityAssessment assessment = classifySafely(requestProfile);
+        ComplexityAssessment assessment = classifySafely(
+                requestProfile, shadowReadOnly ? ClassificationInvocationMode.TENANT_SHADOW : ClassificationInvocationMode.LIVE);
         boolean strategyOverridden = resolved.explicitStrategy() != null;
         RouteStrategy effectiveStrategy = strategyOverridden ? resolved.explicitStrategy() : policy.defaultStrategy();
         RouteWeights effectiveWeights = policy.resolveWeights(effectiveStrategy, strategyOverridden);
@@ -229,7 +231,7 @@ public class SmartModelRouter {
         requirePlanEntitled(tenant);
         RoutePolicyConfig policy = resolvePolicy(tenant.tenantId());
         RequestProfile requestProfile = featureExtractor.extract(body, operation);
-        ComplexityAssessment assessment = classifySafely(requestProfile);
+        ComplexityAssessment assessment = classifySafely(requestProfile, ClassificationInvocationMode.DRY_RUN);
         boolean overridden = overrideStrategy != null;
         RouteStrategy effectiveStrategy = overridden ? overrideStrategy : policy.defaultStrategy();
         RouteWeights effectiveWeights = policy.resolveWeights(effectiveStrategy, overridden);
@@ -263,7 +265,7 @@ public class SmartModelRouter {
         }
 
         RequestProfile requestProfile = featureExtractor.extract(body, ModelOperation.CHAT_COMPLETIONS);
-        ComplexityAssessment assessment = classifySafely(requestProfile);
+        ComplexityAssessment assessment = classifySafely(requestProfile, ClassificationInvocationMode.LIVE);
         boolean strategyOverridden = resolved.explicitStrategy() != null;
         RouteStrategy effectiveStrategy = strategyOverridden ? resolved.explicitStrategy() : policy.defaultStrategy();
         RouteWeights effectiveWeights = policy.resolveWeights(effectiveStrategy, strategyOverridden);
@@ -553,9 +555,10 @@ public class SmartModelRouter {
                         filterOutcome.qualified(), filterOutcome.runtimeDegraded(), allRejected));
     }
 
-    private ComplexityAssessment classifySafely(RequestProfile profile) {
+    private ComplexityAssessment classifySafely(RequestProfile profile, ClassificationInvocationMode invocationMode) {
         try {
-            return complexityClassifier.classify(profile, properties.getLowConfidenceEscalationThreshold());
+            return complexityClassifier.classify(
+                    profile, properties.getLowConfidenceEscalationThreshold(), invocationMode);
         } catch (RuntimeException e) {
             log.warn("[llm-routing] 复杂度分类器异常，安全降级为 L2_MODERATE", e);
             return new ComplexityAssessment(ComplexityTier.L2_MODERATE,

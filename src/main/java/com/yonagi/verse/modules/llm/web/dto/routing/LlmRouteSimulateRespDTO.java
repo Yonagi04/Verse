@@ -54,6 +54,18 @@ public class LlmRouteSimulateRespDTO {
     /** 模拟路由决策耗时（毫秒）。 */
     private long routeLatencyMs;
 
+    /** 当前平台复杂度分类器运行模式（HEURISTIC / SHADOW_COMPARE / HYBRID）。 */
+    private String classifierMode;
+
+    /** 本次生效的复杂度分类来源或降级标识。 */
+    private String classificationSource;
+
+    /** 复杂度分类阶段耗时（毫秒）。 */
+    private Long classifyLatencyMs;
+
+    /** 可选语义原型诊断洞察（仅语义评估生效或双跑观测时返回，降级/关闭时为空）。 */
+    private SemanticInsightItem semanticInsight;
+
     /** 入围候选模型按综合得分排序明细。 */
     private List<RankedCandidateItem> rankedCandidates;
 
@@ -136,5 +148,46 @@ public class LlmRouteSimulateRespDTO {
 
         /** 是否为运行态临时淘汰（熔断/冷却/限流/预算）。 */
         private boolean runtimeOnly;
+    }
+
+    /** 语义原型分类诊断洞察条目（全包装类型兼容可选缺失语义）。 */
+    @Data
+    public static class SemanticInsightItem {
+
+        /** 是否仅旁路双跑观测而未参与最终决策（SHADOW_COMPARE 下为 true）。 */
+        private Boolean observedOnly;
+
+        /** 纯规则基线判定的复杂度档位。 */
+        private String heuristicTier;
+
+        /** 纯规则基线判定的任务领域。 */
+        private String heuristicDomain;
+
+        /** 语义原型判定的复杂度档位（弃权时为空）。 */
+        private String semanticTier;
+
+        /** 语义原型判定的任务领域（弃权时为空）。 */
+        private String semanticDomain;
+
+        /** 语义档位是否与规则档位一致。 */
+        private Boolean agreedWithHeuristic;
+
+        /** 胜出档位内最高锚点余弦相似度（0~1）。 */
+        private Double topSimilarity;
+
+        /** 胜出档位 Top-K 投票概率（0~1）。 */
+        private Double tierProbability;
+
+        /** 前两名档位投票概率差值（0~1）。 */
+        private Double margin;
+
+        /** 胜出档位最相似锚点标识。 */
+        private String matchedAnchorId;
+
+        /** 胜出档位最相似锚点中文类目名。 */
+        private String matchedAnchorCategory;
+
+        /** 是否因低于最低相似度门槛弃权。 */
+        private Boolean abstained;
     }
 }

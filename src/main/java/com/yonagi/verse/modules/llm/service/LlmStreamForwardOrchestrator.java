@@ -423,13 +423,16 @@ public class LlmStreamForwardOrchestrator {
                     svc.getServiceId(), svc.getName(), svc.getProvider(),
                     sc.totalScore(), sc.estimatedCostFen(), true));
         }
+        var assess = plan.assessment();
+        var sem = assess.semantic();
+        boolean hasSemanticHit = sem != null && !sem.abstained() && !sem.observedOnly();
         return new PlaygroundRouteDecision(
                 plan.requestedModel(),
                 plan.effectiveStrategy().name(),
-                plan.assessment().tier().name(),
-                plan.assessment().domain().name(),
-                plan.assessment().confidence(),
-                plan.assessment().escalated(),
+                assess.tier().name(),
+                assess.domain().name(),
+                assess.confidence(),
+                assess.escalated(),
                 plan.routeLatencyMs(),
                 attemptIndex,
                 svc.getServiceId(),
@@ -445,7 +448,11 @@ public class LlmStreamForwardOrchestrator {
                 sc.unpriced(),
                 sc.qualityGateRelaxed(),
                 totalRejectedCount,
-                List.copyOf(topBriefs));
+                List.copyOf(topBriefs),
+                assess.source().name(),
+                assess.classifyLatencyMs(),
+                hasSemanticHit ? sem.topSimilarity() : null,
+                hasSemanticHit ? sem.matchedAnchorCategory() : null);
     }
 
     private record CompatiblePlaygroundCandidate(
