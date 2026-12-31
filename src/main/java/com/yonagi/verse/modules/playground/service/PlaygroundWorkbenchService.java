@@ -322,8 +322,10 @@ public class PlaygroundWorkbenchService {
         }
         // 参数冲突属于整个配置错误；模型失效只影响该栏。
         requireSmartRoutingIfAutoLanes(payload.getLanes(), entitlement);
+        boolean hasAutoLane = false;
         for (LaneDTO lane : payload.getLanes()) {
             if (PlaygroundConfiguration.isAutoAlias(lane.getServiceId())) {
+                hasAutoLane = true;
                 validateAutoLaneConfig(lane.getConfig());
                 continue;
             }
@@ -332,6 +334,9 @@ public class PlaygroundWorkbenchService {
                 PlaygroundConfiguration.parameters(lane.getConfig(), caps(resolved));
             }
         }
+        // 多栏智能路由对比在事务内仅查询一次实时可用性，避免持锁循环重复查库。
+        boolean autoAvailable = hasAutoLane && llmRoutingReadPort != null
+                && !llmRoutingReadPort.availablePlaygroundAutoOptions(tenant).isEmpty();
         int number = history.stream().mapToInt(PlaygroundAttemptDO::getRoundNo).max().orElse(0) + 1;
         workspace.setGenerating(1);
         workspace.setUpdateTime(now());
@@ -346,7 +351,7 @@ public class PlaygroundWorkbenchService {
             PlaygroundAttemptDO attempt = attempt(workspace, normalizedKey, number, lane.getLaneId(), 1,
                     prompt.trim(), initialServiceId);
             if (isAutoLane) {
-                prepareAutoAttempt(tenant, payload, history, lane, attempt);
+                prepareAutoAttempt(payload, history, lane, attempt, autoAvailable);
             } else {
                 prepareAttempt(tenant, payload, history, lane, attempt);
             }
@@ -357,8 +362,8 @@ public class PlaygroundWorkbenchService {
         return new RoundVO(normalizedKey, accepted);
     }
 
-    private void prepareAutoAttempt(Long tenant, PayloadDTO payload, List<PlaygroundAttemptDO> history,
-                                    LaneDTO lane, PlaygroundAttemptDO attempt) {
+    private void prepareAutoAttempt(PayloadDTO payload, List<PlaygroundAttemptDO> history,
+                                    LaneDTO lane, PlaygroundAttemptDO attempt, boolean autoAvailable) {
         RunConfigDTO config = lane.getConfig();
         List<MessageDTO> messages = context(payload, history, lane.getLaneId(), Integer.MAX_VALUE, false);
         if (config.getSystem() != null && !config.getSystem().isBlank()) {
@@ -380,9 +385,7 @@ public class PlaygroundWorkbenchService {
                 .presetVersion(payload.getPresetVersion())
                 .build();
         attempt.setSnapshot(WorkbenchJson.write(snapshot));
-        boolean available = llmRoutingReadPort != null
-                && !llmRoutingReadPort.availablePlaygroundAutoOptions(tenant).isEmpty();
-        if (!available) {
+        if (!autoAvailable) {
             attempt.setStatus(FAILED);
             attempt.setErrorJson(WorkbenchJson.write(error(
                     new ClientException(PlaygroundErrorCodeEnum.MODEL_UNAVAILABLE))));
@@ -1084,7 +1087,7 @@ public class PlaygroundWorkbenchService {
         }
         if (config.getTopP() != null) {
             double v = config.getTopP().doubleValue();
-            if (!Double.isFinite(v) || v <= 0.0D || v > 1.0D) {
+            if (!Double.isFinite(v) || v < 0.0D || v > 1.0D) {
                 throw PlaygroundConfiguration.invalid();
             }
         }

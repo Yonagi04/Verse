@@ -126,11 +126,44 @@ class LlmStreamForwardOrchestratorPlaygroundAutoTest {
         assertEquals(104L, result.decision().actualServiceId());
         assertEquals("m4", result.decision().actualModelAlias());
         assertEquals(3, result.decision().rejectedCount());
+        // topCandidates 仅来自通过工作台预滤的兼容候选，不含已被参数淘汰的 m1/m2/m3
+        assertEquals(1, result.decision().topCandidates().size());
+        assertEquals(104L, result.decision().topCandidates().getFirst().serviceId());
+        assertEquals(true, result.decision().topCandidates().getFirst().selected());
 
         // 验证幂等 abandonIfUnsubscribed：多次调用仅执行 1 次 abandon
         result.abandonIfUnsubscribed().run();
         result.abandonIfUnsubscribed().run();
         verify(budgetPort, times(1)).abandon(ctx, "req-1");
+    }
+
+    @Test
+    void topCandidatesKeepsTopThreeAndIncludesFailoverSelectedCandidate() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(200L);
+        RoutingPlan.PlannedCandidate c1 = candidate(301L, "m1", null);
+        RoutingPlan.PlannedCandidate c2 = candidate(302L, "m2", null);
+        RoutingPlan.PlannedCandidate c3 = candidate(303L, "m3", null);
+        RoutingPlan.PlannedCandidate c4 = candidate(304L, "m4", null);
+        when(smartModelRouter.planForPlayground(eq(ctx), any(), anyString(), eq("auto"), any()))
+                .thenReturn(plan(4, List.of(c1, c2, c3, c4)));
+        when(circuitBreaker.isOpen("301")).thenReturn(true);
+        when(circuitBreaker.isOpen("302")).thenReturn(true);
+        when(circuitBreaker.isOpen("303")).thenReturn(true);
+        when(circuitBreaker.isOpen("304")).thenReturn(false);
+
+        PlaygroundAutoStreamResult result = orchestrator.playgroundAutoChatStream(
+                ctx, "auto",
+                List.of(new ChatMessage("user", "你好")),
+                Map.of(),
+                "req-top3", Instant.now());
+
+        assertEquals(304L, result.decision().actualServiceId());
+        assertEquals(4, result.decision().attemptIndex());
+        assertEquals(3, result.decision().topCandidates().size());
+        assertEquals(List.of(301L, 302L, 304L),
+                result.decision().topCandidates().stream().map(c -> c.serviceId()).toList());
+        assertEquals(List.of(false, false, true),
+                result.decision().topCandidates().stream().map(c -> c.selected()).toList());
     }
 
     @Test

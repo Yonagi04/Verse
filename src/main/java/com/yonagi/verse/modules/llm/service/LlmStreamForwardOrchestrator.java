@@ -370,7 +370,7 @@ public class LlmStreamForwardOrchestrator {
                         ctx, tenant, candidate, candidateRateCtx, forwardContext, effectiveBody,
                         requestId, requestStartedAt, InvocationSource.PLAYGROUND, plan, routeHeaders, subscribed);
                 PlaygroundRouteDecision decision = buildPlaygroundDecision(
-                        plan, planned, attemptIndex, plan.rejected().size() + staticParamRejected);
+                        plan, compatible, planned, attemptIndex, plan.rejected().size() + staticParamRejected);
                 return new PlaygroundAutoStreamResult(flux, decision, abandonIfUnsubscribed);
             }
         } catch (RuntimeException escaped) {
@@ -391,6 +391,7 @@ public class LlmStreamForwardOrchestrator {
     }
 
     private PlaygroundRouteDecision buildPlaygroundDecision(RoutingPlan plan,
+                                                            List<CompatiblePlaygroundCandidate> compatible,
                                                             RoutingPlan.PlannedCandidate selected,
                                                             int attemptIndex,
                                                             int totalRejectedCount) {
@@ -398,9 +399,9 @@ public class LlmStreamForwardOrchestrator {
         LlmServiceDO svc = selected.service();
         List<PlaygroundRouteDecision.CandidateBrief> topBriefs = new ArrayList<>(3);
         boolean selectedIncluded = false;
-        int limit = Math.min(3, plan.candidates().size());
+        int limit = Math.min(3, compatible.size());
         for (int i = 0; i < limit; i++) {
-            RoutingPlan.PlannedCandidate item = plan.candidates().get(i);
+            RoutingPlan.PlannedCandidate item = compatible.get(i).planned();
             boolean isSel = item.service().getServiceId().equals(svc.getServiceId());
             if (isSel) {
                 selectedIncluded = true;
@@ -414,6 +415,10 @@ public class LlmStreamForwardOrchestrator {
                     isSel));
         }
         if (!selectedIncluded) {
+            // 运行态 failover 命中第 4/5 候选时保留前 2 名竞争者 + 实际选中项，严守 Top-3 上限。
+            if (topBriefs.size() >= 3) {
+                topBriefs.remove(topBriefs.size() - 1);
+            }
             topBriefs.add(new PlaygroundRouteDecision.CandidateBrief(
                     svc.getServiceId(), svc.getName(), svc.getProvider(),
                     sc.totalScore(), sc.estimatedCostFen(), true));
