@@ -18,6 +18,9 @@ public class HardConstraintFilter {
     /** 默认上下文窗口安全比例（92%）。 */
     private static final double DEFAULT_CONTEXT_SAFETY_RATIO = 0.92D;
 
+    /** 静态淘汰原因码：上下文窗口不足。 */
+    public static final String REASON_CONTEXT_WINDOW_INSUFFICIENT = "CONTEXT_WINDOW_INSUFFICIENT";
+
     /**
      * 对候选模型集合执行硬约束与运行态过滤。
      *
@@ -123,7 +126,7 @@ public class HardConstraintFilter {
             // 无符号/防溢出比较：避免客户端传入接近 Long.MAX_VALUE 的 max_tokens 触发有符号加法溢出绕过约束。
             if (effectiveOutputReserve > effectiveWindow
                     || profile.estimatedInputTokens() > effectiveWindow - effectiveOutputReserve) {
-                return "CONTEXT_WINDOW_INSUFFICIENT";
+                return REASON_CONTEXT_WINDOW_INSUFFICIENT;
             }
         }
         return null;

@@ -148,9 +148,26 @@ public final class PlaygroundModelParameterPolicy {
         }
     };
 
+    private static final IErrorCode CONTEXT_LIMIT = new IErrorCode() {
+        @Override
+        public String code() {
+            return "A001008";
+        }
+
+        @Override
+        public String message() {
+            return "模型上下文超限";
+        }
+    };
+
     /** 返回统一的工作台模型参数非法异常（错误码 {@code A001014}），供跨模块调用复用。 */
     public static ClientException invalidConfigException() {
         return new ClientException(INVALID_CONFIG);
+    }
+
+    /** 返回统一的工作台上下文超限异常（错误码 {@code A001008}），与固定模型链路 {@code CONTEXT_LIMIT} 保持契约一致。 */
+    public static ClientException contextLimitException() {
+        return new ClientException(CONTEXT_LIMIT);
     }
 
     private static ClientException invalid() {

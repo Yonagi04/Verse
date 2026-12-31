@@ -7,6 +7,7 @@ import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.llm.api.InvocationBudgetPort;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
+import com.yonagi.verse.modules.llm.api.PlaygroundModelParameterPolicy;
 import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.LlmPlanPolicy;
@@ -277,6 +278,11 @@ public class SmartModelRouter {
             if (!eval.filterOutcome().runtimeDegraded().isEmpty()) {
                 throw new ClientException("当前租户符合条件的模型均暂不可用（熔断、冷却、限流或预算已达上限），请稍后重试",
                         LlmForwardErrorCodeEnum.ROUTER_FAILED);
+            }
+            boolean rejectedByContext = eval.filterOutcome().rejected().stream()
+                    .anyMatch(item -> HardConstraintFilter.REASON_CONTEXT_WINDOW_INSUFFICIENT.equals(item.reason()));
+            if (rejectedByContext) {
+                throw PlaygroundModelParameterPolicy.contextLimitException();
             }
             throw new ClientException("当前租户没有满足请求能力、协议或上下文要求的可用模型",
                     LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED);

@@ -150,6 +150,38 @@ class LlmStreamForwardOrchestratorPlaygroundAutoTest {
     }
 
     @Test
+    void throwsA001008WhenCandidatesPassParametersButExceedContextWindow() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(200L);
+        String tempCapable = "{\"playground\":{\"system\":true,\"temperature\":{\"min\":0,\"max\":2}}}";
+        // 1. 全部候选参数兼容，仅因上下文窗口不足全部被淘汰 -> 必须返回 A001008（CONTEXT_LIMIT）而非 A001014
+        RoutingPlan.PlannedCandidate shortCtx = candidate(105L, "m-short", tempCapable, 50L);
+        when(smartModelRouter.planForPlayground(eq(ctx), any(), anyString(), eq("auto"), any()))
+                .thenReturn(plan(3, List.of(shortCtx)));
+
+        ClientException ex = assertThrows(ClientException.class, () -> orchestrator.playgroundAutoChatStream(
+                ctx, "auto",
+                List.of(new ChatMessage("user", "a".repeat(60))),
+                Map.of("temperature", new BigDecimal("0.7")),
+                "req-ctx-1", Instant.now()));
+        assertEquals("A001008", ex.getErrorCode());
+        assertEquals("模型上下文超限", ex.getErrorMessage());
+        verify(budgetPort, never()).begin(any(), anyLong(), anyString(), any(), any());
+
+        // 2. 混合淘汰：候选 1 参数不兼容，候选 2 参数兼容但上下文超限 -> 参数在池内有合法支持，主因为上下文超限，返回 A001008
+        RoutingPlan.PlannedCandidate paramIncompatible = candidate(106L, "m-no-temp", null, 64000L);
+        when(smartModelRouter.planForPlayground(eq(ctx), any(), anyString(), eq("auto"), any()))
+                .thenReturn(plan(3, List.of(paramIncompatible, shortCtx)));
+
+        ClientException mixedEx = assertThrows(ClientException.class, () -> orchestrator.playgroundAutoChatStream(
+                ctx, "auto",
+                List.of(new ChatMessage("user", "a".repeat(60))),
+                Map.of("temperature", new BigDecimal("0.7")),
+                "req-ctx-2", Instant.now()));
+        assertEquals("A001008", mixedEx.getErrorCode());
+        verify(budgetPort, never()).begin(any(), anyLong(), anyString(), any(), any());
+    }
+
+    @Test
     void prepareStreamModelBudgetLimitSwitchesCandidateWithoutCallingAbandon() {
         UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(200L);
         RoutingPlan.PlannedCandidate c1 = candidate(201L, "m1", null);
@@ -173,15 +205,20 @@ class LlmStreamForwardOrchestratorPlaygroundAutoTest {
     }
 
     private static RoutingPlan.PlannedCandidate candidate(Long serviceId, String name, String providerSettings) {
+        return candidate(serviceId, name, providerSettings, 64000L);
+    }
+
+    private static RoutingPlan.PlannedCandidate candidate(Long serviceId, String name,
+                                                          String providerSettings, Long contextWindow) {
         LlmServiceDO svc = new LlmServiceDO();
         svc.setServiceId(serviceId);
         svc.setName(name);
         svc.setProvider("openai");
         svc.setModelName(name);
         svc.setProviderSettings(providerSettings);
-        svc.setContextWindow(64000L);
+        svc.setContextWindow(contextWindow);
         RouteCandidateDescriptor desc = new RouteCandidateDescriptor(
-                serviceId, name, "openai", name, providerSettings, 64000L, 4096L,
+                serviceId, name, "openai", name, providerSettings, contextWindow, 4096L,
                 null, null, Map.of(ModelOperation.CHAT_COMPLETIONS, UpstreamProtocol.OPENAI_COMPAT),
                 Set.of(), true, null, null, null, null, 0);
         MultiObjectiveRouteScorer.ScoredCandidate scored = new MultiObjectiveRouteScorer.ScoredCandidate(

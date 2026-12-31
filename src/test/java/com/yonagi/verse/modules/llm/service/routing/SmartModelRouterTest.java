@@ -404,6 +404,41 @@ class SmartModelRouterTest {
                         && com.yonagi.verse.modules.llm.domain.routing.MultiObjectiveRouteScorer.REASON_BELOW_QUALITY_GATE.equals(r.reason())));
     }
 
+    @Test
+    void planForPlaygroundReturnsA001008WhenEligibleCandidatesAllRejectedByContextWindow() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L);
+        TenantSnapshot standard = tenant(10L, "TEAM", TenantPlanTier.STANDARD);
+        LlmServiceDO shortCtx = service(201L, 10L, "short-ctx", "openai", "gpt-4o-mini");
+        shortCtx.setContextWindow(128L);
+        LlmServiceDO optedOut = service(202L, 10L, "opted-out", "openai", "gpt-4o");
+
+        when(cacheReader.loadPolicy(10L)).thenReturn(null);
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(shortCtx, List.of(), true),
+                entry(optedOut, List.of(), false)
+        )));
+        when(serviceMapper.selectCallableServiceIds(10L)).thenReturn(List.of(201L, 202L));
+        when(pricingResolver.resolveBatch(eq(10L), anyCollection(), any())).thenReturn(Map.of());
+        when(rateLimiter.peekModelUsage(anyList())).thenReturn(Map.of());
+        when(budgetPort.findKnownUnavailableOrExhaustedModelIds(eq(10L), anyCollection())).thenReturn(Set.of());
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+
+        String longBody = "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\""
+                + "中".repeat(400) + "\"}]}";
+        ClientException ctxEx = assertThrows(ClientException.class,
+                () -> router.planForPlayground(ctx, standard, longBody, "auto", Instant.now()));
+        assertEquals("A001008", ctxEx.getErrorCode());
+
+        // 若池中无任何参与 auto 的候选，不因上下文超限淘汰，仍返回 A000807（CAPABILITY_UNSUPPORTED）
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(optedOut, List.of(), false)
+        )));
+        when(serviceMapper.selectCallableServiceIds(10L)).thenReturn(List.of(202L));
+        ClientException capEx = assertThrows(ClientException.class,
+                () -> router.planForPlayground(ctx, standard, longBody, "auto", Instant.now()));
+        assertEquals(LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED.code(), capEx.getErrorCode());
+    }
+
     private TenantSnapshot tenant(Long id, String type, TenantPlanTier tier) {
         return new TenantSnapshot(id, "t-" + id, type, tier, 1L, 1L, 1, 600, 100_000, 1, 1, 1);
     }

@@ -257,6 +257,7 @@ public class LlmStreamForwardOrchestrator {
 
         // 全池预滤工作台参数与上下文兼容（不消耗 maxFailoverAttempts 运行态额度）。
         List<CompatiblePlaygroundCandidate> compatible = new ArrayList<>();
+        int paramCompatibleCount = 0;
         for (RoutingPlan.PlannedCandidate candidate : plan.candidates()) {
             LlmServiceDO svc = candidate.service();
             UpstreamProtocol protocol = candidate.protocol();
@@ -267,13 +268,20 @@ public class LlmStreamForwardOrchestrator {
             } catch (ClientException incompatible) {
                 continue;
             }
+            paramCompatibleCount++;
             long resolvedOutput = resolvedParams.get("max_tokens") instanceof Number num ? num.longValue() : 0L;
-            if (svc.getContextWindow() != null && totalChars + resolvedOutput > svc.getContextWindow()) {
+            if (svc.getContextWindow() != null
+                    && (svc.getContextWindow() <= 0L
+                    || resolvedOutput > svc.getContextWindow()
+                    || totalChars > svc.getContextWindow() - resolvedOutput)) {
                 continue;
             }
             compatible.add(new CompatiblePlaygroundCandidate(candidate, resolvedParams));
         }
         if (compatible.isEmpty()) {
+            if (paramCompatibleCount > 0) {
+                throw PlaygroundModelParameterPolicy.contextLimitException();
+            }
             throw PlaygroundModelParameterPolicy.invalidConfigException();
         }
         int staticParamRejected = plan.candidates().size() - compatible.size();
