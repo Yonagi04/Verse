@@ -21,9 +21,12 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /**
  * 语义原型锚点目录注册表（{@code @PostConstruct} 加载内置 {@code llm-routing-anchors.yml} 或外部覆写文件，
@@ -40,6 +43,9 @@ public class SemanticAnchorRegistry implements SemanticAnchorLookup {
     private static final String BUILTIN_ANCHORS_RESOURCE = "llm-routing-anchors.yml";
     private static final long MAX_ANCHOR_FILE_BYTES = 2L * 1024L * 1024L;
     private static final int MAX_ANCHORS_COUNT = 512;
+    private static final long MIN_BOOTSTRAP_TIMEOUT_MS = 500L;
+    private static final long MIN_PER_CALL_TIMEOUT_MS = 10L;
+    private static final int MAX_CONSECUTIVE_FAILURES = 3;
 
     private final LlmRoutingProperties properties;
     private final SemanticEmbeddingPort embeddingPort;
@@ -49,61 +55,127 @@ public class SemanticAnchorRegistry implements SemanticAnchorLookup {
 
     @PostConstruct
     public void initialize() {
+        initialize(System::nanoTime);
+    }
+
+    void initialize(LongSupplier nanoClock) {
         LlmRoutingProperties.Classifier cfg = properties.getClassifier();
         if (cfg == null || cfg.getMode() == null || cfg.getMode() == ClassifierMode.HEURISTIC) {
-            this.ready = false;
-            this.preEncodedAnchors = List.of();
+            markUnavailable();
             return;
         }
-        if (!embeddingPort.isReady()) {
-            this.ready = false;
-            this.preEncodedAnchors = List.of();
+        if (embeddingPort == null || !embeddingPort.isReady()) {
+            markUnavailable();
             return;
         }
-        long startMs = System.currentTimeMillis();
-        List<RawAnchor> rawAnchors = loadRawAnchors(cfg.getAnchorsPath());
+        long startNanos = nanoClock.getAsLong();
+        LoadedRawAnchors loaded = loadRawAnchors(cfg.getAnchorsPath());
+        List<RawAnchor> rawAnchors = loaded.anchors();
         if (rawAnchors.isEmpty()) {
             log.warn("[llm-routing-semantic] 未加载到有效语义锚点条目，语义分类将降级回启发式规则");
-            this.ready = false;
-            this.preEncodedAnchors = List.of();
+            markUnavailable();
             return;
         }
 
-        long bootstrapTimeoutMs = Math.max(500L, cfg.getBootstrapTimeoutMs());
-        List<SemanticAnchor> encoded = new ArrayList<>(rawAnchors.size());
+        long bootstrapTimeoutMs = Math.max(MIN_BOOTSTRAP_TIMEOUT_MS, cfg.getBootstrapTimeoutMs());
+        long deadlineNanos = startNanos + TimeUnit.MILLISECONDS.toNanos(bootstrapTimeoutMs);
+        int targetCount = Math.min(rawAnchors.size(), MAX_ANCHORS_COUNT);
+        List<SemanticAnchor> encoded = new ArrayList<>(targetCount);
+        EnumSet<ComplexityTier> coveredTiers = EnumSet.noneOf(ComplexityTier.class);
         int expectedDim = -1;
         int failedCount = 0;
+        int consecutiveFailures = 0;
+        String abortReason = null;
 
-        for (RawAnchor raw : rawAnchors) {
-            if (encoded.size() >= MAX_ANCHORS_COUNT) {
+        for (int i = 0; i < targetCount; i++) {
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - nanoClock.getAsLong());
+            if (remainingMs < MIN_PER_CALL_TIMEOUT_MS) {
+                abortReason = "bootstrap_timeout_budget_exhausted";
                 break;
             }
-            SemanticEmbeddingPort.EmbeddingOutcome outcome =
-                    embeddingPort.embedForBootstrap(raw.text(), bootstrapTimeoutMs);
-            if (outcome.status() != SemanticEmbeddingPort.Status.OK || outcome.vector() == null) {
+            RawAnchor raw = rawAnchors.get(i);
+            SemanticEmbeddingPort.EmbeddingOutcome outcome;
+            try {
+                outcome = embeddingPort.embedForBootstrap(raw.text(), remainingMs);
+            } catch (RuntimeException e) {
                 failedCount++;
+                consecutiveFailures++;
+                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                    abortReason = "consecutive_failures(" + e.getClass().getSimpleName() + ")";
+                    break;
+                }
+                continue;
+            }
+            if (outcome == null) {
+                failedCount++;
+                consecutiveFailures++;
+                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                    abortReason = "consecutive_null_outcomes";
+                    break;
+                }
+                continue;
+            }
+            if (outcome.status() == SemanticEmbeddingPort.Status.UNAVAILABLE) {
+                failedCount++;
+                abortReason = "engine_unavailable";
+                break;
+            }
+            if (outcome.status() != SemanticEmbeddingPort.Status.OK
+                    || outcome.vector() == null || outcome.vector().length == 0) {
+                failedCount++;
+                consecutiveFailures++;
+                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                    abortReason = "consecutive_failures(" + outcome.status() + ")";
+                    break;
+                }
                 continue;
             }
             if (expectedDim < 0) {
                 expectedDim = outcome.vector().length;
             } else if (outcome.vector().length != expectedDim) {
                 failedCount++;
+                consecutiveFailures++;
+                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                    abortReason = "consecutive_dim_mismatch";
+                    break;
+                }
                 continue;
             }
+            consecutiveFailures = 0;
             encoded.add(new SemanticAnchor(
                     raw.id(), raw.category(), raw.tier(), raw.domain(), raw.weight(), outcome.vector()));
+            coveredTiers.add(raw.tier());
         }
 
-        if (encoded.isEmpty()) {
-            log.warn("[llm-routing-semantic] 语义锚点预编码全部失败（失败数={}），降级回启发式规则", failedCount);
-            this.ready = false;
-            this.preEncodedAnchors = List.of();
+        long elapsedMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(nanoClock.getAsLong() - startNanos));
+        if (abortReason != null) {
+            log.warn("[llm-routing-semantic] 语义锚点预编码提前中止（reason={}, loaded={}/{}, failed={}, elapsedMs={}），降级回启发式规则",
+                    abortReason, encoded.size(), targetCount, failedCount, elapsedMs);
+            markUnavailable();
+            return;
+        }
+        if (loaded.builtin() && (failedCount > 0 || encoded.size() != targetCount)) {
+            log.warn("[llm-routing-semantic] 内置语义锚点未完整预编码（loaded={}/{}, failed={}, elapsedMs={}），执行 fail-closed 降级回启发式规则",
+                    encoded.size(), targetCount, failedCount, elapsedMs);
+            markUnavailable();
+            return;
+        }
+        if (encoded.isEmpty() || coveredTiers.size() < ComplexityTier.values().length) {
+            EnumSet<ComplexityTier> missingTiers = EnumSet.complementOf(coveredTiers);
+            log.warn("[llm-routing-semantic] 语义锚点档位覆盖不完整（loaded={}/{}, failed={}, missingTiers={}, elapsedMs={}），执行 fail-closed 降级回启发式规则",
+                    encoded.size(), targetCount, failedCount, missingTiers, elapsedMs);
+            markUnavailable();
             return;
         }
         this.preEncodedAnchors = List.copyOf(encoded);
         this.ready = true;
-        log.info("[llm-routing-semantic] 语义锚点预编码完成: loaded={}, failed={}, dim={}, elapsedMs={}",
-                encoded.size(), failedCount, expectedDim, System.currentTimeMillis() - startMs);
+        log.info("[llm-routing-semantic] 语义锚点预编码完成: source={}, loaded={}, failed={}, dim={}, elapsedMs={}",
+                loaded.builtin() ? "builtin" : "external", encoded.size(), failedCount, expectedDim, elapsedMs);
+    }
+
+    private void markUnavailable() {
+        this.ready = false;
+        this.preEncodedAnchors = List.of();
     }
 
     @Override
@@ -116,7 +188,7 @@ public class SemanticAnchorRegistry implements SemanticAnchorLookup {
         return preEncodedAnchors;
     }
 
-    private List<RawAnchor> loadRawAnchors(String externalPath) {
+    private LoadedRawAnchors loadRawAnchors(String externalPath) {
         if (externalPath != null && !externalPath.isBlank()) {
             Path path = Path.of(externalPath.trim()).toAbsolutePath().normalize();
             if (!Files.isRegularFile(path) || !Files.isReadable(path)) {
@@ -128,7 +200,7 @@ public class SemanticAnchorRegistry implements SemanticAnchorLookup {
                         log.warn("[llm-routing-semantic] 外部锚点文件大小 {} 字节超限，回退内置锚点目录", size);
                     } else {
                         try (InputStream in = Files.newInputStream(path)) {
-                            return parseYamlStream(in);
+                            return new LoadedRawAnchors(parseYamlStream(in), false);
                         }
                     }
                 } catch (IOException | RuntimeException e) {
@@ -139,13 +211,13 @@ public class SemanticAnchorRegistry implements SemanticAnchorLookup {
         ClassPathResource builtin = new ClassPathResource(BUILTIN_ANCHORS_RESOURCE);
         if (!builtin.exists()) {
             log.warn("[llm-routing-semantic] 未找到内置锚点目录 {}", BUILTIN_ANCHORS_RESOURCE);
-            return List.of();
+            return new LoadedRawAnchors(List.of(), true);
         }
         try (InputStream in = builtin.getInputStream()) {
-            return parseYamlStream(in);
+            return new LoadedRawAnchors(parseYamlStream(in), true);
         } catch (IOException | RuntimeException e) {
             log.warn("[llm-routing-semantic] 解析内置锚点目录失败: {}", e.getMessage());
-            return List.of();
+            return new LoadedRawAnchors(List.of(), true);
         }
     }
 
@@ -211,6 +283,9 @@ public class SemanticAnchorRegistry implements SemanticAnchorLookup {
             }
         }
         return fallback;
+    }
+
+    private record LoadedRawAnchors(List<RawAnchor> anchors, boolean builtin) {
     }
 
     record RawAnchor(

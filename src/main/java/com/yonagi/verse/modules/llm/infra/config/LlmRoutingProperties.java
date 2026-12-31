@@ -127,7 +127,7 @@ public class LlmRoutingProperties {
         private int queueCapacity = 2;
         /** 单次热路径推理硬超时（毫秒）。 */
         private long timeoutMs = 35L;
-        /** 启动阶段锚点预编码与预热超时（毫秒）。 */
+        /** 启动阶段锚点预编码总超时预算（毫秒）。 */
         private long bootstrapTimeoutMs = 5_000L;
         /** 停机等待在途 JNI 推理排空宽限期（毫秒）。 */
         private long shutdownGraceMs = 2_000L;

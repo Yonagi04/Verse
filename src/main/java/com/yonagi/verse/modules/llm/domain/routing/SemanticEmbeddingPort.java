@@ -23,10 +23,10 @@ public interface SemanticEmbeddingPort {
     EmbeddingOutcome embed(String text, long timeoutMs);
 
     /**
-     * 启动引导期专用嵌入计算（绕过热路径 LRU 缓存并使用独立较宽超时，用于一次性预编码语义锚点）。
+     * 启动引导期专用嵌入计算（绕过热路径 LRU 缓存并受启动总预算的剩余时间约束，用于一次性预编码语义锚点）。
      *
      * @param text      锚点文本
-     * @param timeoutMs 启动单条推理超时预算（毫秒）
+     * @param timeoutMs 本次调用可用剩余超时预算（毫秒）
      * @return 执行结果
      */
     EmbeddingOutcome embedForBootstrap(String text, long timeoutMs);
