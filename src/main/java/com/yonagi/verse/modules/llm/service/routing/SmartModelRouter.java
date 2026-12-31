@@ -243,6 +243,35 @@ public class SmartModelRouter {
     }
 
     /**
+     * 影子模式同口径只读对比评估：将固定模型 {@code actualServiceId} 并入同一次批量缓存定价读取，
+     * 使用同一套 {@link MultiObjectiveRouteScorer#estimateCostFen} 计算原模型与影子推荐模型费用（零 DB 写与零粘性写）。
+     */
+    public ShadowComparisonOutcome evaluateShadowComparison(UserContext ctx,
+                                                            TenantSnapshot tenant,
+                                                            ModelOperation operation,
+                                                            String body,
+                                                            Long actualServiceId,
+                                                            Instant requestStartedAt) {
+        RoutingPlan shadowPlan = plan(ctx, tenant, operation, body, RouteAliasResolver.AUTO_ALIAS,
+                RouteRequestOptions.EMPTY, requestStartedAt, true);
+        RoutingPlan.PlannedCandidate shadowTop = shadowPlan.candidates().getFirst();
+        Double shadowCostFen = shadowTop.scored().estimatedCostFen();
+        Double actualCostFen = null;
+        if (actualServiceId != null) {
+            if (actualServiceId.equals(shadowTop.service().getServiceId())) {
+                actualCostFen = shadowCostFen;
+            } else {
+                Map<Long, PricingSnapshot> pricingMap = pricingResolver.resolveBatch(
+                        tenant.tenantId(), List.of(actualServiceId), requestStartedAt);
+                PricingSnapshot actualPricing = pricingMap.getOrDefault(actualServiceId, PricingSnapshot.unpriced());
+                actualCostFen = scorer.estimateCostFen(
+                        actualPricing, shadowPlan.requestProfile(), shadowPlan.assessment().tier(), false);
+            }
+        }
+        return new ShadowComparisonOutcome(shadowPlan, actualCostFen, shadowCostFen);
+    }
+
+    /**
      * 刷新多轮会话粘性映射（仅在实盘调用成功且开启粘性时调用）。
      */
     public void recordSessionStickiness(Long tenantId,
@@ -613,6 +642,17 @@ public class SmartModelRouter {
     private record EvaluationContext(
             List<RoutingPlan.PlannedCandidate> candidates,
             HardConstraintFilter.FilterOutcome filterOutcome) {
+    }
+
+    /** 影子模式同口径对比评估输出。 */
+    public record ShadowComparisonOutcome(
+            /** 影子路由计划（已通过全部过滤与排序）。 */
+            RoutingPlan shadowPlan,
+            /** 实际执行模型的同口径估算单次费用（CNY 分；未定价为空）。 */
+            Double actualEstimatedCostFen,
+            /** 影子首选推荐模型的同口径估算单次费用（CNY 分；未定价为空）。 */
+            Double shadowEstimatedCostFen
+    ) {
     }
 
     /** 只读 Dry-Run 模拟结果快照。 */

@@ -290,10 +290,15 @@ public class MultiObjectiveRouteScorer {
         return clamp01(1.0D - (maxSubsetCap - effectiveCapability) / spread);
     }
 
-    private Double estimateCostFen(PricingSnapshot pricing,
-                                   RequestProfile requestProfile,
-                                   ComplexityTier tier,
-                                   boolean stickyHit) {
+    /**
+     * 按请求特征与复杂度档位估算单次调用费用（CNY 分；未定价或非 CNY 返回 {@code null}）。
+     *
+     * <p>供主路由打分与 Shadow Mode 同口径对比共同复用。</p>
+     */
+    public Double estimateCostFen(PricingSnapshot pricing,
+                                  RequestProfile requestProfile,
+                                  ComplexityTier tier,
+                                  boolean stickyHit) {
         if (pricing == null || !pricing.priced()) {
             return null;
         }

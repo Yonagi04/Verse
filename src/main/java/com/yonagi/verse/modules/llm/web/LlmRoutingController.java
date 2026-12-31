@@ -9,9 +9,11 @@ import com.yonagi.verse.common.security.UserContextHolder;
 import com.yonagi.verse.modules.llm.api.LlmManageErrorCodeEnum;
 import com.yonagi.verse.modules.llm.service.routing.LlmRoutingAnalyticsService;
 import com.yonagi.verse.modules.llm.service.routing.LlmRoutingManageService;
+import com.yonagi.verse.modules.llm.service.routing.LlmRoutingShadowReportService;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteAnalyticsRespDTO;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRoutePolicyRespDTO;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRoutePolicyUpdateReqDTO;
+import com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteShadowReportRespDTO;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteSimulateReqDTO;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteSimulateRespDTO;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmServiceRouteProfileUpdateReqDTO;
@@ -39,17 +41,20 @@ public class LlmRoutingController {
 
     private final LlmRoutingManageService routingManageService;
     private final LlmRoutingAnalyticsService routingAnalyticsService;
+    private final LlmRoutingShadowReportService shadowReportService;
 
     @Autowired
     public LlmRoutingController(LlmRoutingManageService routingManageService,
-                                LlmRoutingAnalyticsService routingAnalyticsService) {
+                                LlmRoutingAnalyticsService routingAnalyticsService,
+                                LlmRoutingShadowReportService shadowReportService) {
         this.routingManageService = routingManageService;
         this.routingAnalyticsService = routingAnalyticsService;
+        this.shadowReportService = shadowReportService;
     }
 
     /** 兼容既有单参控制面单测构造器。 */
     public LlmRoutingController(LlmRoutingManageService routingManageService) {
-        this(routingManageService, null);
+        this(routingManageService, null, null);
     }
 
     /**
@@ -110,6 +115,28 @@ public class LlmRoutingController {
         UserContext ctx = requireContext();
         return Results.success(routingAnalyticsService.getAnalytics(
                 ctx, ctx.getCurrentTenantId(), from, to, userId, apiKeyId, serviceId));
+    }
+
+    /**
+     * 查询当前租户近 N（1~30）天的影子模式滚动评估报表（成员可读，免费版返回 entitled=false）。
+     */
+    @GetMapping("/shadow-report")
+    public Result<LlmRouteShadowReportRespDTO> getShadowReport(
+            @RequestParam(defaultValue = "7") int days) {
+        UserContext ctx = requireContext();
+        return Results.success(shadowReportService.getShadowReport(
+                ctx.getUserId(), ctx.getCurrentTenantId(), days));
+    }
+
+    /**
+     * 重置当前租户近 35 天的影子模式评估统计（仅管理员 + 标准版/尊享版）。
+     */
+    @PreAuthorize("hasAnyRole('ADMIN', 'SUPER_ADMIN')")
+    @PostMapping("/shadow-report/reset")
+    public Result<Boolean> resetShadowReport() {
+        UserContext ctx = requireContext();
+        return Results.success(shadowReportService.resetShadowReport(
+                ctx.getUserId(), ctx.getCurrentTenantId()));
     }
 
     private UserContext requireContext() {

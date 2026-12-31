@@ -279,6 +279,9 @@ public class RedisKeyConstant {
     /** 智能路由多轮会话粘性键前缀（{tenantId}:{apiKeyId}:{sha256(sessionId)}）。 */
     public static final String LLM_ROUTING_STICKY_KEY = "verse:llm-routing:sticky:";
 
+    /** 智能路由影子模式按日聚合统计 Hash 前缀（{tenantId}:{yyyyMMdd}，TTL 35 天）。 */
+    public static final String LLM_ROUTING_SHADOW_STATS_KEY = "verse:llm-routing:shadow-stats:";
+
     /** 工作台资源分类缓存键。 */
     public static final String PLAYGROUND_WORKBENCH_KIND_KEY = "verse:playground:workbench:kind:";
 

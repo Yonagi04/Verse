@@ -627,7 +627,7 @@ public class LlmStreamForwardOrchestrator {
                         service.getServiceId(), routingPlan.assessment().tier(), routingPlan.policy());
             } else if (routingPlan == null && shadowCoordinator != null) {
                 shadowCoordinator.maybeSubmitShadow(ctx, tenant, operation, body,
-                        service.getName(), requestId, requestStartedAt);
+                        service.getServiceId(), service.getName(), requestId, requestStartedAt);
             }
         } catch (RuntimeException ignored) {
             // 会话粘性与影子评估均属非关键旁路，异常绝不影响主响应与终态结算。

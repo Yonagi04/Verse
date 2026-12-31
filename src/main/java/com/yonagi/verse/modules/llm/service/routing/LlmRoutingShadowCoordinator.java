@@ -3,9 +3,9 @@ package com.yonagi.verse.modules.llm.service.routing;
 import com.yonagi.verse.common.config.SchedulingConfig;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
-import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
 import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper;
+import com.yonagi.verse.modules.llm.infra.routing.LlmRoutingShadowStatsStore;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PreDestroy;
@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <ul>
  *     <li>固定模型热路径仅执行纯内存 {@code Set.contains} 与权益布尔检查，零同步 DB/Redis IO；</li>
  *     <li>仅在独立有界线程池（默认 1~2 线程，队列 128，满载直接丢弃）中按采样率运行 {@code shadowReadOnly=true} 评估；</li>
- *     <li>影子执行严禁写会话粘性、跳过实时 DB 可用性与预算 SQL，绝不与主链路争抢 Hikari 连接或 {@code QueryCache} 并发槽。</li>
+ *     <li>影子执行严禁写会话粘性、跳过实时 DB 可用性与预算 SQL，统计结果通过单 Key 原子 Lua 写入 Redis 日桶，零 DB 写竞争。</li>
  * </ul>
  */
 @Slf4j
@@ -45,6 +45,7 @@ public class LlmRoutingShadowCoordinator {
     private final ThreadPoolExecutor shadowExecutor;
     private volatile Set<Long> shadowEnabledTenantIds = Set.of();
     private volatile MeterRegistry meterRegistry;
+    private volatile LlmRoutingShadowStatsStore shadowStatsStore;
 
     @Autowired
     public LlmRoutingShadowCoordinator(LlmRoutingProperties properties,
@@ -73,6 +74,11 @@ public class LlmRoutingShadowCoordinator {
     @Autowired(required = false)
     public void setMeterRegistry(MeterRegistry meterRegistry) {
         this.meterRegistry = meterRegistry;
+    }
+
+    @Autowired(required = false)
+    public void setShadowStatsStore(LlmRoutingShadowStatsStore shadowStatsStore) {
+        this.shadowStatsStore = shadowStatsStore;
     }
 
     /**
@@ -111,12 +117,26 @@ public class LlmRoutingShadowCoordinator {
     }
 
     /**
-     * 对固定模型成功请求按采样率异步提交影子对比评估（零同步 IO、零主链路副作用）。
+     * 兼容既有 7 参签名入口（未传 {@code actualServiceId} 时仅执行对比日志，不计入服务对迁移）。
      */
     public void maybeSubmitShadow(UserContext ctx,
                                   TenantSnapshot tenant,
                                   ModelOperation operation,
                                   String body,
+                                  String actualModelAlias,
+                                  String requestId,
+                                  Instant requestStartedAt) {
+        maybeSubmitShadow(ctx, tenant, operation, body, null, actualModelAlias, requestId, requestStartedAt);
+    }
+
+    /**
+     * 对固定模型成功请求按采样率异步提交影子对比评估并原子累加至 Redis 日桶（零同步 IO、零主链路副作用）。
+     */
+    public void maybeSubmitShadow(UserContext ctx,
+                                  TenantSnapshot tenant,
+                                  ModelOperation operation,
+                                  String body,
+                                  Long actualServiceId,
                                   String actualModelAlias,
                                   String requestId,
                                   Instant requestStartedAt) {
@@ -136,21 +156,35 @@ public class LlmRoutingShadowCoordinator {
                 .setCurrentTenantId(ctx.getCurrentTenantId())
                 .setApiKeyId(ctx.getApiKeyId());
         shadowExecutor.execute(() -> runShadowEvaluation(
-                snapshotCtx, tenant, operation, body, actualModelAlias, requestId, requestStartedAt));
+                snapshotCtx, tenant, operation, body, actualServiceId, actualModelAlias, requestId, requestStartedAt));
     }
 
     private void runShadowEvaluation(UserContext ctx,
                                      TenantSnapshot tenant,
                                      ModelOperation operation,
                                      String body,
+                                     Long actualServiceId,
                                      String actualModelAlias,
                                      String requestId,
                                      Instant requestStartedAt) {
         try {
-            RoutingPlan shadowPlan = smartModelRouter.plan(
-                    ctx, tenant, operation, body, "auto",
-                    RouteRequestOptions.EMPTY, requestStartedAt, true);
-            String shadowModel = shadowPlan.candidates().getFirst().service().getName();
+            SmartModelRouter.ShadowComparisonOutcome comparison = smartModelRouter.evaluateShadowComparison(
+                    ctx, tenant, operation, body, actualServiceId, requestStartedAt);
+            RoutingPlan shadowPlan = comparison.shadowPlan();
+            var shadowService = shadowPlan.candidates().getFirst().service();
+            String shadowModel = shadowService.getName();
+            LlmRoutingShadowStatsStore store = this.shadowStatsStore;
+            if (store != null) {
+                store.recordSample(
+                        tenant.tenantId(),
+                        requestStartedAt,
+                        actualServiceId,
+                        shadowService.getServiceId(),
+                        shadowPlan.assessment().tier().name(),
+                        shadowPlan.routeLatencyMs(),
+                        comparison.actualEstimatedCostFen(),
+                        comparison.shadowEstimatedCostFen());
+            }
             log.info("[llm-routing-shadow] requestId={}, tenantId={}, actualModel={}, shadowModel={}, "
                             + "strategy={}, complexity={}, routeLatencyMs={}",
                     requestId, tenant.tenantId(), actualModelAlias, shadowModel,

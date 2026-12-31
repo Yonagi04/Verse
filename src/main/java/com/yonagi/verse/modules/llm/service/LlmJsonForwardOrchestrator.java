@@ -123,6 +123,7 @@ public class LlmJsonForwardOrchestrator {
                 execution.actualRateCtx(), body, execution.response(), requestId, start, operation);
         if (shadowCoordinator != null) {
             shadowCoordinator.maybeSubmitShadow(ctx, tenant, operation, body,
+                    execution.actualService().getServiceId(),
                     execution.actualService().getName(), requestId, requestStartedAt);
         }
         return new ForwardResult(response, null);
