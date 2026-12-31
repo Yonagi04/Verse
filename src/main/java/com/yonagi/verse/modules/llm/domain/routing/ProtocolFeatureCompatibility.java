@@ -93,7 +93,7 @@ public final class ProtocolFeatureCompatibility {
         if (!ANTHROPIC_TOP_KEYS.containsAll(profile.topLevelKeys())) {
             return "ANTHROPIC_UNSUPPORTED_FIELDS";
         }
-        if (profile.hasMultimodalContent()) {
+        if (profile.hasMultimodalContent() || facts.hasNonStringContent()) {
             return "ANTHROPIC_MULTIMODAL_UNSUPPORTED";
         }
         if (facts.messagesMissingOrNull()
@@ -127,7 +127,7 @@ public final class ProtocolFeatureCompatibility {
         if (!GEMINI_TOP_KEYS.containsAll(profile.topLevelKeys())) {
             return "GEMINI_UNSUPPORTED_FIELDS";
         }
-        if (profile.hasMultimodalContent()) {
+        if (profile.hasMultimodalContent() || facts.hasNonStringContent()) {
             return "GEMINI_MULTIMODAL_UNSUPPORTED";
         }
         if (profile.hasEmptyNonToolMessageContent()
@@ -165,7 +165,7 @@ public final class ProtocolFeatureCompatibility {
         if (!BEDROCK_TOP_KEYS.containsAll(profile.topLevelKeys())) {
             return "BEDROCK_UNSUPPORTED_FIELDS";
         }
-        if (profile.hasMultimodalContent()) {
+        if (profile.hasMultimodalContent() || facts.hasNonStringContent()) {
             return "BEDROCK_MULTIMODAL_UNSUPPORTED";
         }
         if (facts.messagesMissingOrNull()
@@ -204,7 +204,8 @@ public final class ProtocolFeatureCompatibility {
         if (!OLLAMA_TOP_KEYS.containsAll(profile.topLevelKeys())) {
             return "OLLAMA_UNSUPPORTED_FIELDS";
         }
-        if (profile.hasMultimodalContent() || profile.toolCount() > 0 || profile.hasToolRoleHistory()) {
+        if (profile.hasMultimodalContent() || facts.hasNonStringContent()
+                || profile.toolCount() > 0 || profile.hasToolRoleHistory()) {
             return "OLLAMA_TOOLS_OR_MULTIMODAL_UNSUPPORTED";
         }
         if (facts.messagesMissingOrNull()

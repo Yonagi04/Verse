@@ -384,6 +384,24 @@ class SmartModelRouterTest {
                 "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
                 "auto", RouteRequestOptions.EMPTY, Instant.now(), true);
         assertEquals(2, shadowPlan.candidates().size());
+
+        // L4 模拟诊断必须在 rejectedCandidates 中显式呈现 BELOW_QUALITY_GATE
+        LlmServiceDO r1 = service(103L, 10L, "r1", "deepseek", "deepseek-reasoner");
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(m2, List.of(), true),
+                entry(r1, List.of("reasoning"), true)
+        )));
+        when(serviceMapper.selectCallableServiceIds(10L)).thenReturn(List.of(102L, 103L));
+        when(rateLimiter.peekModelUsage(anyList())).thenReturn(Map.of());
+        SmartModelRouter.SimulationOutcome l4Sim = router.simulate(
+                standard, ModelOperation.CHAT_COMPLETIONS,
+                "{\"model\":\"auto\",\"reasoning_effort\":\"high\","
+                        + "\"messages\":[{\"role\":\"user\",\"content\":\"请证明定理\"}]}",
+                null, Instant.now());
+        assertEquals(1, l4Sim.rankedCandidates().size());
+        assertTrue(l4Sim.rejectedCandidates().stream()
+                .anyMatch(r -> r.serviceId().equals(102L)
+                        && com.yonagi.verse.modules.llm.domain.routing.MultiObjectiveRouteScorer.REASON_BELOW_QUALITY_GATE.equals(r.reason())));
     }
 
     private TenantSnapshot tenant(Long id, String type, TenantPlanTier tier) {

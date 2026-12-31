@@ -128,11 +128,13 @@ public record RequestProfile(
             boolean hasMalformedToolCall,
             /** 存在 {@code tools[].function.parameters} 缺失或非 JSON 对象。 */
             boolean hasNonObjectOrMissingToolParameters,
+            /** 存在非字符串的消息正文格式（如数组形态 content，原生适配器不支持但纯文本数组不视为多模态复杂度）。 */
+            boolean hasNonStringContent,
             /** 存在超出原生适配器数值类型或范围限制的参数（如 {@code max_tokens > Integer.MAX_VALUE} 或非数值采样参数）。 */
             boolean hasUnsupportedNumericParams
     ) {
         /** 无异常事实的默认空快照（用于 Responses 模式或单测构造）。 */
         public static final ChatProtocolFacts EMPTY = new ChatProtocolFacts(
-                false, false, false, false, false, false, false, false, false, false, false, false);
+                false, false, false, false, false, false, false, false, false, false, false, false, false);
     }
 }

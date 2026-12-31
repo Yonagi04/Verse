@@ -164,6 +164,131 @@ class ProfileResolverAndScorerTest {
         assertTrue(sticky.getFirst().stickyHit());
     }
 
+    @Test
+    void scorerReportsQualityGateRejectionsPreventsColdStartBiasSpreadCliffsStickySelfDowngradeAndNaN() {
+        RequestProfile multiTurnReq = new RequestFeatureExtractor().extract(
+                "{\"model\":\"auto\",\"messages\":["
+                        + "{\"role\":\"user\",\"content\":\"q1\"},"
+                        + "{\"role\":\"assistant\",\"content\":\"a1\"},"
+                        + "{\"role\":\"user\",\"content\":\"q2\"}"
+                        + "]}",
+                ModelOperation.CHAT_COMPLETIONS);
+
+        // 1. L4 质量门槛淘汰的弱模型必须在 gateRejected 中明确输出 BELOW_QUALITY_GATE
+        RouteCandidateDescriptor weakMini = descriptor(10L, "mini", "openai", "gpt-4o-mini",
+                Set.of(), null, null, null, null, 0);
+        RouteCandidateDescriptor strongR1 = descriptor(20L, "r1", "deepseek", "deepseek-reasoner",
+                Set.of("reasoning"), null, null, null, null, 0);
+        ComplexityAssessment l4 = new ComplexityAssessment(ComplexityTier.L4_REASONING, TaskDomain.REASONING, 92, 0.9D, false);
+        MultiObjectiveRouteScorer.ScoringOutcome l4Outcome = scorer.scoreAndRankWithDetails(
+                List.of(weakMini, strongR1), Map.of(), profileResolver,
+                multiTurnReq, l4, RouteStrategy.COST_FIRST.defaultWeights(),
+                UnpricedModelPolicy.MEDIAN_FALLBACK, null, 0.08D, 5);
+        assertEquals(1, l4Outcome.ranked().size());
+        assertTrue(l4Outcome.gateRejected().stream()
+                .anyMatch(r -> r.serviceId().equals(10L)
+                        && MultiObjectiveRouteScorer.REASON_BELOW_QUALITY_GATE.equals(r.reason())));
+
+        // 2. 冷启动公平性：仅 1 个 5000ms 慢模型已预热时绝不能拿到 1.0 满分反压冷启动快模型(speed=95)
+        RouteCandidateDescriptor warmedSlow = descriptor(1L, "slow", "custom", "model-a",
+                Set.of(), 2, 80, 80, 80, 0);
+        RouteCandidateDescriptor coldFast = descriptor(2L, "fast", "openai", "gpt-4o-mini",
+                Set.of(), 2, 80, 80, 80, 0);
+        Map<Long, CandidateRuntimeSnapshot> coldRuntime = Map.of(
+                1L, new CandidateRuntimeSnapshot(1L, false, 0L, 0D, 5000D, 10L, 1D, 1D, 1D, false, false, PricingSnapshot.unpriced()),
+                2L, CandidateRuntimeSnapshot.healthyDefault(2L, PricingSnapshot.unpriced())
+        );
+        ComplexityAssessment l1 = new ComplexityAssessment(ComplexityTier.L1_SIMPLE, TaskDomain.GENERAL, 10, 0.9D, false);
+        List<MultiObjectiveRouteScorer.ScoredCandidate> coldRanked = scorer.scoreAndRank(
+                List.of(warmedSlow, coldFast), coldRuntime, profileResolver,
+                multiTurnReq, l1, RouteStrategy.LATENCY_FIRST.defaultWeights(),
+                UnpricedModelPolicy.MEDIAN_FALLBACK, null, 0.08D, 3);
+        assertEquals(2L, coldRanked.getFirst().candidate().serviceId());
+        double slowLatencyScore = coldRanked.stream()
+                .filter(c -> c.candidate().serviceId().equals(1L)).findFirst().orElseThrow().latencyScore();
+        assertTrue(slowLatencyScore < 0.6D, "5000ms 独自预热慢模型不应拿满分: " + slowLatencyScore);
+
+        // 3. 最小跨度锚定：400ms vs 405ms 与微小价差不产生 1.0 vs 0.0 悬崖
+        Map<Long, CandidateRuntimeSnapshot> closeRuntime = Map.of(
+                1L, new CandidateRuntimeSnapshot(1L, false, 0L, 0D, 400D, 10L, 1D, 1D, 1D, false, false, tokenPrice("10", "20")),
+                2L, new CandidateRuntimeSnapshot(2L, false, 0L, 0D, 405D, 10L, 1D, 1D, 1D, false, false, tokenPrice("10.01", "20.01"))
+        );
+        List<MultiObjectiveRouteScorer.ScoredCandidate> closeRanked = scorer.scoreAndRank(
+                List.of(warmedSlow, coldFast), closeRuntime, profileResolver,
+                multiTurnReq, l1, RouteStrategy.BALANCED.defaultWeights(),
+                UnpricedModelPolicy.MEDIAN_FALLBACK, null, 0.08D, 3);
+        double secondLatency = closeRanked.stream()
+                .filter(c -> c.candidate().serviceId().equals(2L)).findFirst().orElseThrow().latencyScore();
+        double secondCost = closeRanked.stream()
+                .filter(c -> c.candidate().serviceId().equals(2L)).findFirst().orElseThrow().costScore();
+        assertTrue(secondLatency > 0.95D && secondCost > 0.95D);
+
+        // 4. 粘性 50% 折扣不得污染启发式能力画像（自定义高价模型第 2 轮命中粘性不自我降档）
+        RouteCandidateDescriptor customLow = descriptor(31L, "custom-low", "custom", "acme-basic",
+                Set.of(), null, null, null, null, 0);
+        RouteCandidateDescriptor customHigh = descriptor(32L, "custom-high", "custom", "acme-flagship",
+                Set.of(), null, null, null, null, 0);
+        Map<Long, CandidateRuntimeSnapshot> customRuntime = Map.of(
+                31L, CandidateRuntimeSnapshot.healthyDefault(31L, tokenPrice("10", "20")),
+                32L, CandidateRuntimeSnapshot.healthyDefault(32L, tokenPrice("100", "200"))
+        );
+        ModelCapabilityProfile withoutSticky = scorer.scoreAndRank(
+                List.of(customLow, customHigh), customRuntime, profileResolver,
+                multiTurnReq, l1, RouteStrategy.BALANCED.defaultWeights(),
+                UnpricedModelPolicy.MEDIAN_FALLBACK, null, 0.12D, 3)
+                .stream().filter(c -> c.candidate().serviceId().equals(32L)).findFirst().orElseThrow().profile();
+        ModelCapabilityProfile withSticky = scorer.scoreAndRank(
+                List.of(customLow, customHigh), customRuntime, profileResolver,
+                multiTurnReq, l1, RouteStrategy.BALANCED.defaultWeights(),
+                UnpricedModelPolicy.MEDIAN_FALLBACK, 32L, 0.12D, 3)
+                .stream().filter(c -> c.candidate().serviceId().equals(32L)).findFirst().orElseThrow().profile();
+        assertEquals(withoutSticky.capabilityTier(), withSticky.capabilityTier());
+        assertEquals(withoutSticky.generalScore(), withSticky.generalScore());
+
+        // 5. NaN / Infinity 与超界 stickinessBonus 防护
+        Map<Long, CandidateRuntimeSnapshot> nanRuntime = Map.of(
+                1L, new CandidateRuntimeSnapshot(1L, false, 0L, Double.NaN, Double.POSITIVE_INFINITY,
+                        10L, Double.NaN, 1D, 1D, false, false, PricingSnapshot.unpriced())
+        );
+        List<MultiObjectiveRouteScorer.ScoredCandidate> safeRanked = scorer.scoreAndRank(
+                List.of(warmedSlow), nanRuntime, profileResolver,
+                multiTurnReq, l1, RouteStrategy.BALANCED.defaultWeights(),
+                UnpricedModelPolicy.MEDIAN_FALLBACK, 1L, 9.99D, 3);
+        assertTrue(Double.isFinite(safeRanked.getFirst().totalScore()));
+        assertTrue(safeRanked.getFirst().stickinessBonus() <= 0.50D);
+    }
+
+    @Test
+    void profileResolverAndCatalogAvoidFalseTierClassification() {
+        // MiniMax-Text-01 不应因含 mini 子串被误降为 Tier 1（无论目录还是启发式均应 >= Tier 3）
+        assertTrue(profileResolver.resolve(descriptor(1L, "mm", "minimax", "MiniMax-Text-01",
+                Set.of(), null, null, null, null, 0), null).capabilityTier() >= 3);
+        assertTrue(profileResolver.resolve(descriptor(2L, "mm-custom", "custom", "MiniMax-Text-01",
+                Set.of(), null, null, null, null, 0), null).capabilityTier() >= 3);
+
+        // ver1-lite / tier1-fast 不应因含 r1 子串被误升为 Tier 4
+        assertEquals(1, profileResolver.resolve(descriptor(3L, "v1", "custom", "ver1-lite",
+                Set.of(), null, null, null, null, 0), null).capabilityTier());
+        assertEquals(1, profileResolver.resolve(descriptor(4L, "t1", "custom", "tier1-fast-mini",
+                Set.of(), null, null, null, null, 0), null).capabilityTier());
+
+        // gpt-5.1-mini 启发式也不应误标为 Tier 4
+        assertEquals(1, profileResolver.resolve(descriptor(5L, "g5m", "custom", "gpt-5.1-mini",
+                Set.of(), null, null, null, null, 0), null).capabilityTier());
+
+        // deepseek-r1 小参数蒸馏版应归入 Tier 1 而非满血 Tier 4
+        assertEquals(1, profileResolver.resolve(descriptor(6L, "r1-1.5b", "ollama", "deepseek-r1:1.5b",
+                Set.of(), null, null, null, null, 0), null).capabilityTier());
+        assertEquals(1, profileResolver.resolve(descriptor(7L, "r1-7b", "deepseek", "deepseek-r1-distill-qwen-7b",
+                Set.of(), null, null, null, null, 0), null).capabilityTier());
+
+        // qwen3-coder-480b / qwen2.5-110b 超大模型应归入 Tier 3 而非 Tier 1
+        assertEquals(3, profileResolver.resolve(descriptor(8L, "q480", "qwen", "qwen3-coder-480b",
+                Set.of(), null, null, null, null, 0), null).capabilityTier());
+        assertEquals(3, profileResolver.resolve(descriptor(9L, "q110", "qwen", "qwen2.5-110b",
+                Set.of(), null, null, null, null, 0), null).capabilityTier());
+    }
+
     private RouteCandidateDescriptor descriptor(Long id, String name, String provider, String modelName,
                                                 Set<String> tags, Integer tier, Integer gen, Integer reas,
                                                 Integer code, int boost) {

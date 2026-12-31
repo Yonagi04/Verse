@@ -98,7 +98,21 @@ entries:
     codingScore: 89
     speedScore: 78
 
-  # DeepSeek
+  # DeepSeek（先小参数蒸馏版，再旗舰满血版）
+  - provider: "deepseek|siliconflow|openrouter|bedrock|ollama"
+    pattern: ".*deepseek[-_]?r1.*(?<![0-9])(distill.*(1\\.5|7|8|14)b|(1\\.5|7|8|14)b)(?![0-9]).*"
+    tier: 1
+    generalScore: 72
+    reasoningScore: 76
+    codingScore: 72
+    speedScore: 92
+  - provider: "deepseek|siliconflow|openrouter|bedrock|ollama"
+    pattern: ".*deepseek[-_]?r1.*(?<![0-9])(32|70)b(?![0-9]).*"
+    tier: 2
+    generalScore: 82
+    reasoningScore: 86
+    codingScore: 83
+    speedScore: 84
   - provider: "deepseek|siliconflow|openrouter|bedrock|ollama"
     pattern: ".*deepseek[-_]?r1.*|.*deepseek[-_]?reasoner.*"
     tier: 4
@@ -123,21 +137,21 @@ entries:
     codingScore: 90
     speedScore: 66
   - provider: "qwen|siliconflow|openrouter|ollama"
-    pattern: ".*qwen.*max.*|.*qwen3-235b.*|.*qwen.*coder.*plus.*"
+    pattern: ".*qwen.*max.*|.*qwen.*(?<![0-9])(110|235|480)b(?![0-9]).*|.*qwen.*coder.*plus.*"
     tier: 3
     generalScore: 90
     reasoningScore: 87
     codingScore: 92
     speedScore: 78
   - provider: "qwen|siliconflow|openrouter|ollama"
-    pattern: ".*qwen.*plus.*|.*qwen.*32b.*|.*qwen.*72b.*"
+    pattern: ".*qwen.*plus.*|.*qwen.*(?<![0-9])(32|72)b(?![0-9]).*"
     tier: 2
     generalScore: 83
     reasoningScore: 80
     codingScore: 84
     speedScore: 86
   - provider: "qwen|siliconflow|openrouter|ollama"
-    pattern: ".*qwen.*turbo.*|.*qwen.*flash.*|.*qwen.*[0-9]+b.*"
+    pattern: ".*qwen.*turbo.*|.*qwen.*flash.*|.*qwen.*(?<![0-9])(0\\.5|1\\.5|3|4|7|8|14)b(?![0-9]).*"
     tier: 1
     generalScore: 72
     reasoningScore: 67
@@ -180,6 +194,13 @@ entries:
     reasoningScore: 69
     codingScore: 74
     speedScore: 94
+  - provider: "minimax|openrouter"
+    pattern: ".*minimax[-_]?(text-01|m1).*"
+    tier: 3
+    generalScore: 89
+    reasoningScore: 88
+    codingScore: 87
+    speedScore: 80
   - provider: "grok|openrouter"
     pattern: ".*grok-[34].*mini.*"
     tier: 2
@@ -187,6 +208,13 @@ entries:
     reasoningScore: 85
     codingScore: 84
     speedScore: 88
+  - provider: "minimax|openrouter"
+    pattern: ".*minimax[-_]?(text-01|m1).*"
+    tier: 3
+    generalScore: 89
+    reasoningScore: 88
+    codingScore: 87
+    speedScore: 80
   - provider: "grok|openrouter"
     pattern: ".*grok-[34].*"
     tier: 4

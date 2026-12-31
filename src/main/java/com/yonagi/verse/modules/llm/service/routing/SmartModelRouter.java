@@ -428,7 +428,7 @@ public class SmartModelRouter {
             return new EvaluationContext(List.of(), filterOutcome);
         }
 
-        List<MultiObjectiveRouteScorer.ScoredCandidate> ranked = scorer.scoreAndRank(
+        MultiObjectiveRouteScorer.ScoringOutcome scoringOutcome = scorer.scoreAndRankWithDetails(
                 filterOutcome.qualified(),
                 runtimeByService,
                 profileResolver,
@@ -440,6 +440,7 @@ public class SmartModelRouter {
                 properties.getStickinessBonus(),
                 properties.getTelemetry().getMinLatencySamples());
 
+        List<MultiObjectiveRouteScorer.ScoredCandidate> ranked = scoringOutcome.ranked();
         List<RoutingPlan.PlannedCandidate> planned = new ArrayList<>(ranked.size());
         for (MultiObjectiveRouteScorer.ScoredCandidate item : ranked) {
             RouteCandidateCacheReader.CachedCandidateEntry raw = entryById.get(item.candidate().serviceId());
@@ -449,12 +450,22 @@ public class SmartModelRouter {
             UpstreamProtocol protocol = item.candidate().protocolFor(requestProfile.operation());
             planned.add(new RoutingPlan.PlannedCandidate(raw.service(), protocol, item));
         }
-        return new EvaluationContext(List.copyOf(planned), filterOutcome);
+        List<HardConstraintFilter.RejectedCandidate> allRejected = filterOutcome.rejected();
+        if (!scoringOutcome.gateRejected().isEmpty()) {
+            List<HardConstraintFilter.RejectedCandidate> merged = new ArrayList<>(
+                    filterOutcome.rejected().size() + scoringOutcome.gateRejected().size());
+            merged.addAll(filterOutcome.rejected());
+            merged.addAll(scoringOutcome.gateRejected());
+            allRejected = List.copyOf(merged);
+        }
+        return new EvaluationContext(List.copyOf(planned),
+                new HardConstraintFilter.FilterOutcome(
+                        filterOutcome.qualified(), filterOutcome.runtimeDegraded(), allRejected));
     }
 
     private ComplexityAssessment classifySafely(RequestProfile profile) {
         try {
-            return complexityClassifier.classify(profile);
+            return complexityClassifier.classify(profile, properties.getLowConfidenceEscalationThreshold());
         } catch (RuntimeException e) {
             log.warn("[llm-routing] 复杂度分类器异常，安全降级为 L2_MODERATE", e);
             return new ComplexityAssessment(ComplexityTier.L2_MODERATE,

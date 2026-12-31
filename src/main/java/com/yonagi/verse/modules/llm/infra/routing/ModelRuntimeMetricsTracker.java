@@ -513,7 +513,8 @@ public class ModelRuntimeMetricsTracker {
             return fallback;
         }
         try {
-            return Double.parseDouble(String.valueOf(raw));
+            double parsed = Double.parseDouble(String.valueOf(raw));
+            return Double.isFinite(parsed) ? parsed : fallback;
         } catch (NumberFormatException ignored) {
             return fallback;
         }

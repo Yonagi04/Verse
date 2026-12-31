@@ -18,6 +18,14 @@ public class HeuristicComplexityClassifier implements ComplexityClassifier {
 
     @Override
     public ComplexityAssessment classify(RequestProfile profile) {
+        return classify(profile, DEFAULT_ESCALATION_THRESHOLD);
+    }
+
+    @Override
+    public ComplexityAssessment classify(RequestProfile profile, double escalationThreshold) {
+        double safeThreshold = Double.isFinite(escalationThreshold)
+                ? Math.max(0.0D, Math.min(1.0D, escalationThreshold))
+                : DEFAULT_ESCALATION_THRESHOLD;
         TaskDomain domain = resolveDomain(profile);
 
         // 显式要求中/高推理力度或高强度数学/证明信号直接归入 L4_REASONING
@@ -38,10 +46,10 @@ public class HeuristicComplexityClassifier implements ComplexityClassifier {
             score = Math.max(score, 65);
         }
 
-        double confidence = computeConfidence(score, profile);
+        double confidence = computeConfidence(score, baseTier, profile);
         boolean escalated = false;
         ComplexityTier finalTier = baseTier;
-        if (confidence < DEFAULT_ESCALATION_THRESHOLD && baseTier != ComplexityTier.L4_REASONING) {
+        if (confidence < safeThreshold && baseTier != ComplexityTier.L4_REASONING) {
             finalTier = baseTier.escalateOne();
             escalated = true;
         }
@@ -126,18 +134,25 @@ public class HeuristicComplexityClassifier implements ComplexityClassifier {
         return ComplexityTier.L4_REASONING;
     }
 
-    private double computeConfidence(int score, RequestProfile profile) {
+    private double computeConfidence(int score, ComplexityTier baseTier, RequestProfile profile) {
         if (profile.codeSignalScore() >= 70 || profile.reasoningSignalScore() >= 50) {
             return 0.88D;
         }
-        int distToBoundary = Math.min(
-                Math.abs(score - L1_UPPER),
-                Math.min(Math.abs(score - L2_UPPER), Math.abs(score - L3_UPPER))
-        );
-        if (distToBoundary <= BOUNDARY_MARGIN) {
+        if (baseTier == ComplexityTier.L4_REASONING) {
+            return 0.85D;
+        }
+        // 仅衡量当前档位距离其上界下方的边缘区间（[20..25]、[50..55]、[75..80]），保证分值到最终档位严格单调非递减。
+        int upperBound = switch (baseTier) {
+            case L1_SIMPLE -> L1_UPPER;
+            case L2_MODERATE -> L2_UPPER;
+            case L3_COMPLEX -> L3_UPPER;
+            case L4_REASONING -> 100;
+        };
+        int distToUpper = Math.max(0, upperBound - score);
+        if (distToUpper <= BOUNDARY_MARGIN) {
             return 0.58D;
         }
-        if (distToBoundary <= BOUNDARY_MARGIN * 2) {
+        if (distToUpper <= BOUNDARY_MARGIN * 2) {
             return 0.75D;
         }
         return 0.85D;

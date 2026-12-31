@@ -50,6 +50,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -211,7 +212,7 @@ public class LlmStreamForwardOrchestrator {
                     LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN, true, UpstreamExecutionOutcome.NOT_SENT);
         }
         ForwardContext forwardContext = guard.buildForwardContext(
-                service, requestBody, ModelOperation.RESPONSES, protocol);
+                tenant, service, requestBody, ModelOperation.RESPONSES, protocol);
 
         costBudgetService.begin(ctx, service.getServiceId(), requestId, requestStartedAt, BudgetInvocationMode.STREAM);
         try {
@@ -275,10 +276,8 @@ public class LlmStreamForwardOrchestrator {
                 }
                 // 先完成输出限额校验与上游密钥解密，避免 begin/prepareStream 后因本地准备异常留下悬空调用行。
                 String effectiveBody = guard.apiOutputBody(candidate, originalBody, operation);
-                ForwardContext forwardContext = operation == ModelOperation.RESPONSES
-                        ? guard.buildForwardContext(candidate, effectiveBody, ModelOperation.RESPONSES, planned.protocol())
-                        : guard.buildForwardContext(tenant, candidate, effectiveBody,
-                        ModelOperation.CHAT_COMPLETIONS, planned.protocol());
+                ForwardContext forwardContext = guard.buildForwardContext(
+                        tenant, candidate, effectiveBody, operation, planned.protocol());
 
                 if (!invocationStarted) {
                     try {
@@ -395,15 +394,16 @@ public class LlmStreamForwardOrchestrator {
                     })
                     .doOnComplete(() -> {
                         ResponsesStreamAccumulator.Snapshot snapshot = terminal.snapshot();
-                        if (LlmAuditEvent.STATUS_SUCCESS.equals(snapshot.status())) {
-                            recordTelemetrySuccess(service.getServiceId(), ttftMs.get(),
-                                    Math.max(1L, System.currentTimeMillis() - subscribeStart));
-                            recordStickinessOrShadow(ctx, tenant, ModelOperation.RESPONSES,
-                                    requestBody, service, requestId, requestStartedAt, routingPlan);
-                        }
+                        // 终态结算与审计必须先于旁路遥测/粘性执行，防止旁路异常跳过预算 finalizing 与落库。
                         finalizeResponsesStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody,
                                 requestId, start, snapshot, snapshot.status(),
                                 UpstreamExecutionOutcome.UNKNOWN, attemptId.get(), routeHeaders);
+                        if (LlmAuditEvent.STATUS_SUCCESS.equals(snapshot.status())) {
+                            recordTelemetrySuccessSafely(service.getServiceId(), ttftMs.get(),
+                                    Math.max(1L, System.currentTimeMillis() - subscribeStart));
+                            recordStickinessOrShadowSafely(ctx, tenant, ModelOperation.RESPONSES,
+                                    requestBody, service, requestId, requestStartedAt, routingPlan);
+                        }
                     })
                     .doOnCancel(() -> finalizeResponsesStreamOnce(finalized, ctx, tenant, service, rateCtx,
                             requestBody, requestId, start, terminal.snapshot(), LlmAuditEvent.STATUS_ABORTED,
@@ -413,9 +413,7 @@ public class LlmStreamForwardOrchestrator {
                         if (!firstEvent.get() && !finalized.get()) {
                             circuitBreaker.recordFailure(serviceId);
                         }
-                        if (error instanceof UpstreamFailureException ufe) {
-                            recordTelemetryFailure(service.getServiceId(), ufe);
-                        }
+                        recordTelemetryFailureSafely(service.getServiceId(), error);
                         finalizeResponsesStreamOnce(finalized, ctx, tenant, service, rateCtx,
                                 requestBody, requestId, start, terminal.snapshot(), LlmAuditEvent.STATUS_FAIL,
                                 streamFailureOutcome(error, receivedEvent.get()), attemptId.get(), routeHeaders);
@@ -512,19 +510,20 @@ public class LlmStreamForwardOrchestrator {
                         }
                     })
                     .doOnComplete(() -> {
-                        if (!accumulator.failed()) {
-                            recordTelemetrySuccess(service.getServiceId(), ttftMs.get(),
-                                    Math.max(1L, System.currentTimeMillis() - subscribeStart));
-                            if (source == InvocationSource.API_KEY) {
-                                recordStickinessOrShadow(ctx, tenant, ModelOperation.CHAT_COMPLETIONS,
-                                        requestBody, service, requestId, requestStartedAt, routingPlan);
-                            }
-                        }
+                        // 终态结算与审计必须先于旁路遥测/粘性执行，防止旁路异常跳过预算 finalizing 与落库。
                         finalizeStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody,
                                 requestId, start, accumulator,
                                 accumulator.failed() ? LlmAuditEvent.STATUS_FAIL : LlmAuditEvent.STATUS_SUCCESS,
                                 accumulator.failed() ? LlmForwardErrorCodeEnum.FORWARD_FAILED.code() : null, source,
                                 UpstreamExecutionOutcome.UNKNOWN, attemptId.get(), routeHeaders);
+                        if (!accumulator.failed()) {
+                            recordTelemetrySuccessSafely(service.getServiceId(), ttftMs.get(),
+                                    Math.max(1L, System.currentTimeMillis() - subscribeStart));
+                            if (source == InvocationSource.API_KEY) {
+                                recordStickinessOrShadowSafely(ctx, tenant, ModelOperation.CHAT_COMPLETIONS,
+                                        requestBody, service, requestId, requestStartedAt, routingPlan);
+                            }
+                        }
                     })
                     .doOnCancel(() -> finalizeStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody,
                             requestId, start, accumulator, LlmAuditEvent.STATUS_ABORTED, null, source,
@@ -533,9 +532,7 @@ public class LlmStreamForwardOrchestrator {
                         if (!firstChunk.get() && !finalized.get()) {
                             circuitBreaker.recordFailure(serviceId);
                         }
-                        if (e instanceof UpstreamFailureException ufe) {
-                            recordTelemetryFailure(service.getServiceId(), ufe);
-                        }
+                        recordTelemetryFailureSafely(service.getServiceId(), e);
                         finalizeStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody, requestId,
                                 start, accumulator, LlmAuditEvent.STATUS_FAIL, guard.errorCode(e), source,
                                 streamFailureOutcome(e, firstChunk.get()), attemptId.get(), routeHeaders);
@@ -620,28 +617,47 @@ public class LlmStreamForwardOrchestrator {
                 requestId, start, status, null, ModelOperation.RESPONSES, routeHeaders);
     }
 
-    private void recordStickinessOrShadow(UserContext ctx, TenantSnapshot tenant, ModelOperation operation,
-                                          String body, LlmServiceDO service, String requestId,
-                                          Instant requestStartedAt, RoutingPlan routingPlan) {
-        if (routingPlan != null && smartModelRouter != null) {
-            smartModelRouter.recordSessionStickiness(
-                    tenant.tenantId(), ctx.getApiKeyId(), routingPlan.sessionId(),
-                    service.getServiceId(), routingPlan.assessment().tier(), routingPlan.policy());
-        } else if (routingPlan == null && shadowCoordinator != null) {
-            shadowCoordinator.maybeSubmitShadow(ctx, tenant, operation, body,
-                    service.getName(), requestId, requestStartedAt);
+    private void recordStickinessOrShadowSafely(UserContext ctx, TenantSnapshot tenant, ModelOperation operation,
+                                                String body, LlmServiceDO service, String requestId,
+                                                Instant requestStartedAt, RoutingPlan routingPlan) {
+        try {
+            if (routingPlan != null && smartModelRouter != null) {
+                smartModelRouter.recordSessionStickiness(
+                        tenant.tenantId(), ctx.getApiKeyId(), routingPlan.sessionId(),
+                        service.getServiceId(), routingPlan.assessment().tier(), routingPlan.policy());
+            } else if (routingPlan == null && shadowCoordinator != null) {
+                shadowCoordinator.maybeSubmitShadow(ctx, tenant, operation, body,
+                        service.getName(), requestId, requestStartedAt);
+            }
+        } catch (RuntimeException ignored) {
+            // 会话粘性与影子评估均属非关键旁路，异常绝不影响主响应与终态结算。
         }
     }
 
-    private void recordTelemetrySuccess(Long serviceId, long ttftMs, long e2eMs) {
-        if (metricsTracker != null) {
+    private void recordTelemetrySuccessSafely(Long serviceId, long ttftMs, long e2eMs) {
+        if (metricsTracker == null) {
+            return;
+        }
+        try {
             metricsTracker.recordSuccess(serviceId, ttftMs, e2eMs);
+        } catch (RuntimeException ignored) {
+            // 遥测采集异常不得中断流终态收尾。
         }
     }
 
-    private void recordTelemetryFailure(Long serviceId, UpstreamFailureException e) {
-        if (metricsTracker != null) {
-            metricsTracker.recordFailure(serviceId, e);
+    private void recordTelemetryFailureSafely(Long serviceId, Throwable error) {
+        if (metricsTracker == null || error == null) {
+            return;
+        }
+        try {
+            if (error instanceof UpstreamFailureException ufe) {
+                metricsTracker.recordFailure(serviceId, ufe);
+            } else if (error instanceof TimeoutException) {
+                // Reactor 流式空闲超时发出 TimeoutException，需折算为上游健康超时失败以触发降权与连续超时冷却。
+                metricsTracker.recordFailure(serviceId, UpstreamErrors.timeout());
+            }
+        } catch (RuntimeException ignored) {
+            // 遥测采集异常不得中断流终态收尾。
         }
     }
 

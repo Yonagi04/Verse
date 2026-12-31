@@ -190,4 +190,75 @@ class RequestFeatureExtractorAndClassifierTest {
         assertTrue(profile.estimatedInputTokens() > 20_000L);
         assertTrue(elapsedMs < 200L, "大文本特征提取应保持有界扫描低延迟，实际耗时=" + elapsedMs + "ms");
     }
+
+    @Test
+    void classifierEscalationIsStrictlyMonotonicAndRespectsConfiguredThreshold() {
+        // score=26..30（进入 L2 后紧邻下界 25）绝不应反向升档至 L3；而 score=50..55（紧邻 L2 上界 55）才保守升档 L3
+        // 构造纯结构分值：tokens>=300(+12), turns>=6(+12), system>=400(+4) => score=28（L2 下界附近）
+        RequestProfile score28 = new RequestProfile(
+                ModelOperation.CHAT_COMPLETIONS, false,
+                java.util.Set.of("model", "messages"), java.util.Set.of("role", "content"), java.util.Set.of("user"),
+                RequestProfile.ToolChoiceKind.ABSENT,
+                false, false, false, false, false, false, false, java.util.Set.of(),
+                500L, null, 6, 450, 0, 0, 0, false, RequestProfile.ChatProtocolFacts.EMPTY);
+        ComplexityAssessment assessment28 = classifier.classify(score28);
+        assertEquals(28, assessment28.rawScore());
+        assertEquals(ComplexityTier.L2_MODERATE, assessment28.tier());
+        assertFalse(assessment28.escalated());
+
+        // 构造 score=52（L2 上界下方边缘区间 [50..55]）：tokens>=8000(+30), turns>=6(+12), sys>=1500(+8), 4000+maxOut? -> 用 +20:
+        // tokens>=2000(+22), turns>=6(+12), sys>=1500(+8), tool=1(+8) => 50
+        RequestProfile score50 = new RequestProfile(
+                ModelOperation.CHAT_COMPLETIONS, false,
+                java.util.Set.of("model", "messages"), java.util.Set.of("role", "content"), java.util.Set.of("user"),
+                RequestProfile.ToolChoiceKind.ABSENT,
+                false, false, false, false, false, false, false, java.util.Set.of(),
+                2500L, null, 6, 1600, 1, 0, 0, false, RequestProfile.ChatProtocolFacts.EMPTY);
+        ComplexityAssessment escalated50 = classifier.classify(score50, 0.65D);
+        assertEquals(50, escalated50.rawScore());
+        assertEquals(ComplexityTier.L3_COMPLEX, escalated50.tier());
+        assertTrue(escalated50.escalated());
+
+        // 降低阈值到 0.50D（低于边界置信度 0.58D）时不再触发升档，验证配置真正生效
+        ComplexityAssessment notEscalated50 = classifier.classify(score50, 0.50D);
+        assertEquals(ComplexityTier.L2_MODERATE, notEscalated50.tier());
+        assertFalse(notEscalated50.escalated());
+    }
+
+    @Test
+    void longSystemPromptDoesNotStarveUserScanAndRegexesAvoidFalsePositives() {
+        String longSystem = "这是一段非常冗长的系统提示词说明。".repeat(400); // > 6000 chars
+        String body = "{\"model\":\"auto\",\"messages\":["
+                + "{\"role\":\"system\",\"content\":\"" + longSystem + "\"},"
+                + "{\"role\":\"user\",\"content\":\"请帮我排查 @Transactional 事务回滚和 NullPointerException 报错\"}"
+                + "]}";
+        RequestProfile profile = extractor.extract(body, ModelOperation.CHAT_COMPLETIONS);
+        assertTrue(profile.codeSignalScore() >= 60, "长 System Prompt 不应饿死用户问题扫描且应正确识别 @Transactional");
+
+        // 普通英文句子包含 select ... from 不应误报代码信号
+        String plainEnglish = "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\","
+                + "\"content\":\"Please select the best option from the list above.\"}]}";
+        assertEquals(0, extractor.extract(plainEnglish, ModelOperation.CHAT_COMPLETIONS).codeSignalScore());
+
+        // 真实 SQL 语句应命中代码信号
+        String realSql = "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\","
+                + "\"content\":\"Optimize: SELECT id, name FROM t_order WHERE status = 1\"}]}";
+        assertTrue(extractor.extract(realSql, ModelOperation.CHAT_COMPLETIONS).codeSignalScore() > 0);
+
+        // Chat 纯文本 JSONArray（LangChain/Vercel AI SDK 常见格式）不应标记为真实多模态，但保留 hasNonStringContent 供原生协议过滤
+        String textPartsBody = "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\","
+                + "\"content\":[{\"type\":\"text\",\"text\":\"hello world\"}]}]}";
+        RequestProfile textPartsProfile = extractor.extract(textPartsBody, ModelOperation.CHAT_COMPLETIONS);
+        assertFalse(textPartsProfile.hasMultimodalContent());
+        assertTrue(textPartsProfile.chatProtocolFacts().hasNonStringContent());
+
+        // Responses function_call 历史条目的 arguments 计入估算输入 Token
+        String largeArgs = "x".repeat(1200);
+        String responsesWithFnCall = "{\"model\":\"auto\",\"input\":["
+                + "{\"type\":\"function_call\",\"name\":\"search_docs\",\"arguments\":\"{\\\"q\\\":\\\"" + largeArgs + "\\\"}\"}"
+                + "]}";
+        RequestProfile fnCallProfile = extractor.extract(responsesWithFnCall, ModelOperation.RESPONSES);
+        assertTrue(fnCallProfile.hasToolRoleHistory());
+        assertTrue(fnCallProfile.estimatedInputTokens() >= 300L);
+    }
 }

@@ -15,13 +15,13 @@ import java.util.regex.Pattern;
 public class ModelCapabilityProfileResolver {
 
     private static final Pattern TIER4_HINT = Pattern.compile(
-            "(r1|reasoner|thinking|qwq|\\bo1\\b|\\bo3\\b|\\bo4\\b|opus|gpt-5(?!-(mini|nano)))",
+            "(?:(?<![a-z0-9])r1(?![a-z0-9])(?!.*(?:distill|1\\.5b|7b|8b|14b))|(?<![a-z0-9])(?:reasoner|thinking|qwq|o1|o3|o4|opus)(?![a-z0-9])|(?<![a-z0-9])gpt-5(?:\\.\\d++)?(?!-(?:mini|nano))(?![a-z0-9.]))",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern TIER1_HINT = Pattern.compile(
-            "(mini|nano|lite|turbo|flash|haiku|air|\\b[1-9]b\\b|\\b1[0-4]b\\b)",
+            "(?:(?<![a-z0-9])(?:mini|nano|lite|turbo|flash|haiku|air)(?![a-z0-9])|(?<![a-z0-9])(?:0\\.5|1\\.5|[1-9]|1[0-4])b(?![a-z0-9]))",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern TIER3_HINT = Pattern.compile(
-            "(sonnet|\\bpro\\b|\\bmax\\b|gpt-4o|gpt-4\\.1|405b|235b|maverick|kimi-k2|coder-plus)",
+            "(?:(?<![a-z0-9])(?:sonnet|pro|max)(?![a-z0-9])|gpt-4o|gpt-4\\.1|(?<![a-z0-9])(?:110b|235b|405b|480b)(?![a-z0-9])|maverick|kimi-k2|coder-plus|minimax-(?:text-01|m1))",
             Pattern.CASE_INSENSITIVE);
 
     private final ModelCatalogLookup catalogLookup;

@@ -312,7 +312,8 @@ public class LlmRoutingManageService {
         Map<Long, LlmServiceRouteProfileDO> profilesByService = new HashMap<>();
         List<LlmServiceRouteProfileDO> rows = profileMapper.selectList(
                 Wrappers.lambdaQuery(LlmServiceRouteProfileDO.class)
-                        .eq(LlmServiceRouteProfileDO::getTenantId, tenantId));
+                        .eq(LlmServiceRouteProfileDO::getTenantId, tenantId)
+                        .in(LlmServiceRouteProfileDO::getServiceId, serviceIds));
         if (rows != null) {
             for (LlmServiceRouteProfileDO row : rows) {
                 profilesByService.put(row.getServiceId(), row);

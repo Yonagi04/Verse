@@ -371,6 +371,76 @@ class LlmAutoRoutingExecutionTest {
     }
 
     @Test
+    void streamRecordsTimeoutInTelemetryFinalizesBeforeSideEffectsAndPassesTenantForResponses() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        when(tenantAccess.requireActiveTenant(10L)).thenReturn(tenant);
+
+        LlmServiceDO m1 = service(401L, "stream-timeout-m", 512L);
+        SmartModelRouter mockRouter = mock(SmartModelRouter.class);
+        ModelRuntimeMetricsTracker failingTracker = mock(ModelRuntimeMetricsTracker.class);
+        doThrow(new RuntimeException("telemetry boom")).when(failingTracker).recordSuccess(anyLong(), anyLong(), anyLong());
+        doThrow(new RuntimeException("sticky boom")).when(mockRouter)
+                .recordSessionStickiness(anyLong(), any(), any(), anyLong(), any(), any());
+
+        LlmUpstreamProperties shortTimeoutProps = new LlmUpstreamProperties();
+        shortTimeoutProps.setStreamIdleTimeoutMs(50L);
+
+        LlmStreamForwardOrchestrator realTrackerOrch = new LlmStreamForwardOrchestrator(
+                modelResolver, providerAdapter, mock(LlmServiceMapper.class),
+                rateLimiter, circuitBreaker, new UsageNormalizerRegistry(List.of()),
+                budgets, shortTimeoutProps, guard, publisher);
+        realTrackerOrch.setSmartModelRouter(mockRouter);
+        realTrackerOrch.setMetricsTracker(metricsTracker);
+
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.CHAT_COMPLETIONS), anyString(),
+                eq("auto"), eq(RouteRequestOptions.EMPTY), any(), eq(false)))
+                .thenReturn(buildPlan(List.of(m1), 2));
+
+        // 1. 连续 3 次流式空闲超时（Reactor TimeoutException）必须计入遥测失败并触发冷却
+        when(providerAdapter.stream(any())).thenReturn(Flux.never());
+        for (int i = 0; i < 3; i++) {
+            StreamForwardResult res = realTrackerOrch.chatCompletionStreamWithHeaders(
+                    ctx, "{\"model\":\"auto\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                    RouteRequestOptions.EMPTY, "req-stream-to-" + i, Instant.now());
+            assertThrows(RuntimeException.class, () -> res.stream().collectList().block());
+        }
+        assertTrue(metricsTracker.snapshot(401L).successRate() < 0.5D);
+        assertTrue(metricsTracker.snapshot(401L).cooldownRemainingMs() > 0L);
+
+        // 2. doOnComplete 即使遥测和粘性旁路抛异常，终态结算 publishTokenUsage 仍必须执行
+        LlmStreamForwardOrchestrator sideEffectFailOrch = new LlmStreamForwardOrchestrator(
+                modelResolver, providerAdapter, mock(LlmServiceMapper.class),
+                rateLimiter, circuitBreaker, new UsageNormalizerRegistry(List.of()),
+                budgets, new LlmUpstreamProperties(), guard, publisher);
+        sideEffectFailOrch.setSmartModelRouter(mockRouter);
+        sideEffectFailOrch.setMetricsTracker(failingTracker);
+        when(providerAdapter.stream(any())).thenReturn(Flux.just(
+                ServerSentEvent.builder("{\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}").build(),
+                ServerSentEvent.builder("[DONE]").build()));
+        StreamForwardResult completeRes = sideEffectFailOrch.chatCompletionStreamWithHeaders(
+                ctx, "{\"model\":\"auto\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                RouteRequestOptions.EMPTY, "req-stream-side-fail", Instant.now());
+        completeRes.stream().collectList().block();
+        verify(publisher).publishTokenUsage(eq(ctx), eq(10L), eq(m1), any(), eq("req-stream-side-fail"),
+                eq("SUCCESS"), anyString(), anyLong(), eq(ModelOperation.CHAT_COMPLETIONS), any(), any(), any(), any());
+
+        // 3. streamAutoCore 转发 RESPONSES 必须传入 tenant 保留媒体上限配额
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.RESPONSES), anyString(),
+                eq("auto"), eq(RouteRequestOptions.EMPTY), any(), eq(false)))
+                .thenReturn(buildPlan(List.of(m1), 2));
+        ArgumentCaptor<ForwardContext> respCtxCaptor = ArgumentCaptor.forClass(ForwardContext.class);
+        when(providerAdapter.stream(respCtxCaptor.capture())).thenReturn(Flux.empty());
+        StreamForwardResult respRes = realTrackerOrch.responsesStreamWithHeaders(
+                ctx, "{\"model\":\"auto\",\"stream\":true,\"input\":\"hi\"}",
+                RouteRequestOptions.EMPTY, "req-resp-tenant", Instant.now());
+        respRes.stream().collectList().block();
+        assertNotNull(respCtxCaptor.getValue().getMaxUploadBytes());
+    }
+
+    @Test
     void mediaOrchestratorRejectsAutoAliasWithA000807() {
         UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
         when(tenantAccess.requireActiveTenant(10L)).thenReturn(standardTenant());

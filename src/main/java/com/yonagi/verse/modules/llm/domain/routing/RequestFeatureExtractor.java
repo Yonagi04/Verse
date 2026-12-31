@@ -39,8 +39,10 @@ public class RequestFeatureExtractor {
     /** 能力标签：深度推理。 */
     public static final String TAG_REASONING = "reasoning";
 
-    /** 单段特征扫描字符上限，兼顾准确性与亚毫秒延迟。 */
-    private static final int MAX_SCAN_CHARS = 4_000;
+    /** 系统提示词特征扫描独立预算（避免长 System Prompt 饿死用户问题扫描）。 */
+    private static final int MAX_SYSTEM_SCAN_CHARS = 1_500;
+    /** 用户消息特征扫描独立预算（优先扫描最新一轮用户问题）。 */
+    private static final int MAX_USER_SCAN_CHARS = 3_000;
     /** 单张多模态图片保守估算输入 Token 数。 */
     private static final long IMAGE_ESTIMATED_TOKENS = 1_024L;
     /** 单段多模态音频保守估算输入 Token 数。 */
@@ -56,7 +58,7 @@ public class RequestFeatureExtractor {
     private static final Pattern STACK_TRACE_PATTERN = Pattern.compile(
             "(Exception|Traceback|NullPointerException|StackOverflow|at\\s+[a-zA-Z0-9_.$]+\\(|Caused by:|TypeError|SyntaxError)");
     private static final Pattern CODE_KEYWORD_PATTERN = Pattern.compile(
-            "\\b(public\\s+class|private\\s+final|function\\s+\\w+|async\\s+def|import\\s+[\\w.]+|SELECT\\s+.+\\s+FROM|CREATE\\s+TABLE|kubectl|Dockerfile|@Transactional|interface\\s+\\w+)\\b",
+            "(?:(?<![a-zA-Z0-9_])@Transactional\\b|\\b(?:public\\s+class|private\\s+final|function\\s+\\w+|async\\s+def|import\\s+[\\w.]+|CREATE\\s+TABLE|kubectl|Dockerfile|interface\\s+\\w+)\\b|\\bSELECT\\s+(?:\\*\\s+FROM\\s+[a-zA-Z0-9_.\"`]+|[a-zA-Z0-9_.,`\"\\s()]+\\s+FROM\\s+[a-zA-Z0-9_.\"`]+(?:\\s+(?:WHERE|JOIN|INNER|LEFT|RIGHT|GROUP|ORDER|LIMIT|HAVING|AS|ON)\\b|;)))",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern CODE_INTENT_CN_PATTERN = Pattern.compile(
             "(重构|排查|根因|调试|优化代码|死锁|并发|单元测试|性能瓶颈|代码审查|修复\\s*bug|架构设计|设计模式|SQL\\s*优化)",
@@ -118,6 +120,7 @@ public class RequestFeatureExtractor {
         boolean hasEmptyContentWithToolCalls = false;
         boolean hasEmptyAssistantBlocks = false;
         boolean hasMalformedToolCall = false;
+        boolean hasNonStringContent = false;
 
         long tokenUnits = 0L;
         int turnCount = 0;
@@ -193,16 +196,17 @@ public class RequestFeatureExtractor {
                     }
                     if ("system".equals(role) || "developer".equals(role)) {
                         systemPromptLength += text.length();
-                        appendBounded(systemScan, text);
+                        appendBounded(systemScan, text, MAX_SYSTEM_SCAN_CHARS);
                     } else if ("user".equals(role)) {
                         turnCount++;
                         userTexts.add(text);
                     }
                 } else if (content instanceof JSONArray parts) {
-                    hasMultimodal = true;
+                    hasNonStringContent = true;
                     StringBuilder partText = new StringBuilder();
                     for (Object partObj : parts) {
                         if (!(partObj instanceof JSONObject part)) {
+                            hasMultimodal = true;
                             continue;
                         }
                         String type = optionalStringOrNull(part, "type");
@@ -210,24 +214,29 @@ public class RequestFeatureExtractor {
                             String text = optionalStringOrNull(part, "text");
                             if (text != null) {
                                 tokenUnits += estimateTextTokens(text);
-                                appendBounded(partText, text);
+                                appendBounded(partText, text, MAX_USER_SCAN_CHARS);
                             }
                         } else if ("image_url".equals(type) || "input_image".equals(type)) {
+                            hasMultimodal = true;
                             requiredTags.add(TAG_IMAGE_UNDERSTANDING);
                             tokenUnits += IMAGE_ESTIMATED_TOKENS;
                         } else if ("input_audio".equals(type) || "audio".equals(type)) {
+                            hasMultimodal = true;
                             requiredTags.add(TAG_AUDIO_INPUT);
                             tokenUnits += AUDIO_ESTIMATED_TOKENS;
+                        } else {
+                            hasMultimodal = true;
                         }
                     }
                     if ("system".equals(role) || "developer".equals(role)) {
                         systemPromptLength += partText.length();
-                        appendBounded(systemScan, partText.toString());
+                        appendBounded(systemScan, partText.toString(), MAX_SYSTEM_SCAN_CHARS);
                     } else if ("user".equals(role)) {
                         turnCount++;
                         userTexts.add(partText.toString());
                     }
                 } else if (content != null) {
+                    hasNonStringContent = true;
                     hasMultimodal = true;
                 } else {
                     // content 缺失或显式为 null：除携带非空 tool_calls 的 assistant 外，原生适配器均视为不合法正文。
@@ -279,6 +288,7 @@ public class RequestFeatureExtractor {
                 tools.hasMalformedToolDefinition(),
                 hasMalformedToolCall,
                 tools.hasNonObjectOrMissingParameters(),
+                hasNonStringContent,
                 hasUnsupportedNumericParams
         );
 
@@ -324,7 +334,7 @@ public class RequestFeatureExtractor {
         if (instructions != null && !instructions.isEmpty()) {
             systemPromptLength = instructions.length();
             tokenUnits += estimateTextTokens(instructions);
-            appendBounded(systemScan, instructions);
+            appendBounded(systemScan, instructions, MAX_SYSTEM_SCAN_CHARS);
         }
 
         Object input = json.get("input");
@@ -344,6 +354,12 @@ public class RequestFeatureExtractor {
                     continue;
                 }
                 String itemType = optionalStringOrNull(item, "type");
+                if ("function_call".equals(itemType)) {
+                    hasToolRoleHistory = true;
+                    tokenUnits += estimateTextTokens(optionalStringOrNull(item, "name"));
+                    tokenUnits += estimateTextTokens(optionalStringOrNull(item, "arguments"));
+                    continue;
+                }
                 if ("function_call_output".equals(itemType)) {
                     hasToolRoleHistory = true;
                     tokenUnits += estimateTextTokens(optionalStringOrNull(item, "output"));
@@ -355,7 +371,7 @@ public class RequestFeatureExtractor {
                     tokenUnits += estimateTextTokens(text);
                     if ("system".equals(role) || "developer".equals(role)) {
                         systemPromptLength += text.length();
-                        appendBounded(systemScan, text);
+                        appendBounded(systemScan, text, MAX_SYSTEM_SCAN_CHARS);
                     } else if (role == null || "user".equals(role)) {
                         turnCount++;
                         userTexts.add(text);
@@ -371,7 +387,7 @@ public class RequestFeatureExtractor {
                             String text = optionalStringOrNull(part, "text");
                             if (text != null) {
                                 tokenUnits += estimateTextTokens(text);
-                                appendBounded(partText, text);
+                                appendBounded(partText, text, MAX_USER_SCAN_CHARS);
                             }
                         } else if ("input_image".equals(partType) || "image_url".equals(partType)) {
                             hasMultimodal = true;
@@ -385,7 +401,7 @@ public class RequestFeatureExtractor {
                     }
                     if ("system".equals(role) || "developer".equals(role)) {
                         systemPromptLength += partText.length();
-                        appendBounded(systemScan, partText.toString());
+                        appendBounded(systemScan, partText.toString(), MAX_SYSTEM_SCAN_CHARS);
                     } else if (role == null || "user".equals(role)) {
                         turnCount++;
                         userTexts.add(partText.toString());
@@ -614,28 +630,36 @@ public class RequestFeatureExtractor {
     }
 
     private String buildScanSample(String systemText, List<String> userTexts) {
-        StringBuilder sb = new StringBuilder();
-        appendBounded(sb, systemText);
+        // 系统提示词与用户消息分配独立预算，且用户消息从最新一轮逆序扫描，防止长 System Prompt 饿死当前问题。
+        StringBuilder userBuf = new StringBuilder();
         if (!userTexts.isEmpty()) {
             int startIdx = Math.max(0, userTexts.size() - RECENT_USER_TURNS_FOR_SCAN);
-            for (int i = startIdx; i < userTexts.size(); i++) {
-                if (sb.length() >= MAX_SCAN_CHARS) {
+            for (int i = userTexts.size() - 1; i >= startIdx; i--) {
+                if (userBuf.length() >= MAX_USER_SCAN_CHARS) {
                     break;
                 }
-                if (!sb.isEmpty()) {
-                    sb.append('\n');
+                if (!userBuf.isEmpty()) {
+                    userBuf.append('\n');
                 }
-                appendBounded(sb, userTexts.get(i));
+                appendBounded(userBuf, userTexts.get(i), MAX_USER_SCAN_CHARS);
             }
         }
-        return sb.toString();
+        StringBuilder systemBuf = new StringBuilder();
+        appendBounded(systemBuf, systemText, MAX_SYSTEM_SCAN_CHARS);
+        if (systemBuf.isEmpty()) {
+            return userBuf.toString();
+        }
+        if (userBuf.isEmpty()) {
+            return systemBuf.toString();
+        }
+        return userBuf.append('\n').append(systemBuf).toString();
     }
 
-    private void appendBounded(StringBuilder target, String text) {
-        if (text == null || text.isEmpty() || target.length() >= MAX_SCAN_CHARS) {
+    private void appendBounded(StringBuilder target, String text, int maxChars) {
+        if (text == null || text.isEmpty() || target.length() >= maxChars) {
             return;
         }
-        int remaining = MAX_SCAN_CHARS - target.length();
+        int remaining = maxChars - target.length();
         if (text.length() <= remaining) {
             target.append(text);
         } else {

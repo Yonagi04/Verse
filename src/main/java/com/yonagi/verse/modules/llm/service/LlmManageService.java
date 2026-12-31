@@ -44,7 +44,9 @@ import com.yonagi.verse.common.util.SensitiveUtil;
 import com.yonagi.verse.common.util.SnowflakeIdUtil;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceCapabilityDO;
+import com.yonagi.verse.modules.llm.infra.entity.LlmServiceRouteProfileDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceRouteProfileMapper;
 import com.yonagi.verse.modules.llm.web.dto.CapabilityBindingReqDTO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.web.dto.LlmServiceAddReqDTO;
@@ -108,10 +110,16 @@ public class LlmManageService {
             "建议在删除模型前观测模型的使用情况，并利用租户内公告进行周知租户成员，提前完成资源迁移。如有疑问，请联系技术支持。";
 
     private ModelBudgetConfigPort costConfiguration;
+    private LlmServiceRouteProfileMapper routeProfileMapper;
 
     @Autowired
     public void setCostConfiguration(ModelBudgetConfigPort service) {
         this.costConfiguration = service;
+    }
+
+    @Autowired(required = false)
+    public void setRouteProfileMapper(LlmServiceRouteProfileMapper routeProfileMapper) {
+        this.routeProfileMapper = routeProfileMapper;
     }
 
     private final LlmServiceMapper llmServiceMapper;
@@ -990,6 +998,12 @@ public class LlmManageService {
                     .eq(LlmServiceDO::getTenantId, tenantId)
                     .eq(LlmServiceDO::getDelFlag, 1)
                     .set(LlmServiceDO::getUpdateTime, new Date()));
+        }
+        if (routeProfileMapper != null) {
+            // 同事务清理该服务的智能路由画像覆写，避免软删服务后在 t_llm_service_route_profile 堆积孤儿行。
+            routeProfileMapper.delete(Wrappers.lambdaQuery(LlmServiceRouteProfileDO.class)
+                    .eq(LlmServiceRouteProfileDO::getTenantId, tenantId)
+                    .eq(LlmServiceRouteProfileDO::getServiceId, serviceId));
         }
         record(tenantId, TenantActivityDraft.of(TenantActivityType.LLM_SERVICE_REMOVED).actor(userId)
                 .target(TenantActivityTargetType.LLM_SERVICE, serviceId, llmServiceDO.getName()));

@@ -97,7 +97,8 @@ public class RouteCandidateCacheReader {
         Map<Long, LlmServiceRouteProfileDO> profilesByService = new HashMap<>();
         List<LlmServiceRouteProfileDO> profiles = profileMapper.selectList(
                 Wrappers.lambdaQuery(LlmServiceRouteProfileDO.class)
-                        .eq(LlmServiceRouteProfileDO::getTenantId, tenantId));
+                        .eq(LlmServiceRouteProfileDO::getTenantId, tenantId)
+                        .in(LlmServiceRouteProfileDO::getServiceId, serviceIds));
         if (profiles != null) {
             for (LlmServiceRouteProfileDO profile : profiles) {
                 profilesByService.put(profile.getServiceId(), profile);
