@@ -298,15 +298,15 @@ class SmartModelRouterTest {
             coordinator.updateLocalTenantState(10L, true);
             coordinator.maybeSubmitShadow(ctx, tenant(10L, "TEAM", TenantPlanTier.FREE),
                     ModelOperation.CHAT_COMPLETIONS, "{\"model\":\"m1\"}", "m1", "req-2", Instant.now());
-            verify(mockRouter, never()).plan(any(), any(), any(), any(), any(), any(), any(), eq(true));
+            verify(mockRouter, never()).evaluateShadowComparison(any(), any(), any(), any(), any(), any());
 
             // refreshShadowTenants + 采样率 1.0 时异步执行只读影子评估
             properties.getShadow().setSampleRate(1.0D);
             when(policyMapper.selectShadowEnabledTenantIds(anyInt())).thenReturn(List.of(10L));
             coordinator.refreshShadowTenants();
             java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            when(mockRouter.plan(any(), any(), eq(ModelOperation.CHAT_COMPLETIONS), anyString(),
-                    eq("auto"), eq(RouteRequestOptions.EMPTY), any(), eq(true)))
+            when(mockRouter.evaluateShadowComparison(any(), any(), eq(ModelOperation.CHAT_COMPLETIONS),
+                    anyString(), any(), any()))
                     .thenAnswer(inv -> {
                         latch.countDown();
                         throw new RuntimeException("shadow ignore");

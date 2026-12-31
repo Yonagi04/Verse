@@ -11,8 +11,12 @@ import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
 import com.yonagi.verse.modules.llm.api.RouteResponseHeaders;
 import com.yonagi.verse.modules.llm.api.StreamForwardResult;
 import com.yonagi.verse.modules.llm.service.InFlightRequestCoalescer;
+import com.yonagi.verse.modules.llm.service.routing.LlmRoutingAnalyticsService;
 import com.yonagi.verse.modules.llm.service.routing.LlmRoutingManageService;
+import com.yonagi.verse.modules.llm.service.routing.LlmRoutingShadowReportService;
+import com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteAnalyticsRespDTO;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRoutePolicyRespDTO;
+import com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteShadowReportRespDTO;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteSimulateRespDTO;
 import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import org.junit.jupiter.api.AfterEach;
@@ -201,5 +205,55 @@ class LlmRoutingControllerTest {
                 .when(forwardService).chatCompletionStreamWithHeaders(any(), anyString(), any(), anyString(), any());
         assertEquals(400, forwardController.chatCompletion("{\"model\":\"auto:bad\",\"stream\":true}", null, null)
                 .getStatusCode().value());
+    }
+
+    @Test
+    void analyticsAndShadowReportEndpointsSerializeSnowflakeIdsAsStrings() throws Exception {
+        LlmRoutingAnalyticsService analyticsService = mock(LlmRoutingAnalyticsService.class);
+        LlmRoutingShadowReportService shadowService = mock(LlmRoutingShadowReportService.class);
+        MockMvc fullMvc = MockMvcBuilders.standaloneSetup(
+                        new LlmRoutingController(manageService, analyticsService, shadowService))
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .build();
+
+        UserContextHolder.set(new UserContext().setUserId(1L).setCurrentTenantId(10L));
+
+        LlmRouteAnalyticsRespDTO analytics = new LlmRouteAnalyticsRespDTO();
+        analytics.setEntitled(true);
+        analytics.setCanReadAll(true);
+        LlmRouteAnalyticsRespDTO.Savings savings = new LlmRouteAnalyticsRespDTO.Savings();
+        savings.setAvailable(true);
+        savings.setBaselineServiceId(900719925474099312L);
+        savings.setBaselineModelAlias("claude-sonnet");
+        analytics.setSavings(savings);
+        when(analyticsService.getAnalytics(any(), eq(10L), any(), any(), any(), any(), any())).thenReturn(analytics);
+
+        fullMvc.perform(get("/api/v1/llm-routing/analytics"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("0"))
+                .andExpect(jsonPath("$.data.entitled").value(true))
+                .andExpect(jsonPath("$.data.savings.baselineServiceId").value("900719925474099312"));
+
+        LlmRouteShadowReportRespDTO shadow = new LlmRouteShadowReportRespDTO();
+        shadow.setEntitled(true);
+        shadow.setShadowModeEnabled(true);
+        LlmRouteShadowReportRespDTO.TransitionItem trans = new LlmRouteShadowReportRespDTO.TransitionItem();
+        trans.setOtherBucket(false);
+        trans.setActualServiceId(900719925474099312L);
+        trans.setShadowServiceId(900719925474099313L);
+        shadow.setTopTransitions(List.of(trans));
+        when(shadowService.getShadowReport(1L, 10L, 14)).thenReturn(shadow);
+        when(shadowService.resetShadowReport(1L, 10L)).thenReturn(Boolean.TRUE);
+
+        fullMvc.perform(get("/api/v1/llm-routing/shadow-report").param("days", "14"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("0"))
+                .andExpect(jsonPath("$.data.topTransitions[0].actualServiceId").value("900719925474099312"))
+                .andExpect(jsonPath("$.data.topTransitions[0].shadowServiceId").value("900719925474099313"));
+
+        fullMvc.perform(post("/api/v1/llm-routing/shadow-report/reset"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("0"))
+                .andExpect(jsonPath("$.data").value(true));
     }
 }

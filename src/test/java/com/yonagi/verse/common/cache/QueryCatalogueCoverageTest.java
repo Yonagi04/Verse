@@ -154,6 +154,9 @@ class QueryCatalogueCoverageTest {
                     "/api/v1/tenants/{tenantId}/plan",
                     // 租户智能路由策略与启用模型合并画像为低频控制面读，需实时聚合套餐权益、活跃定价与最新覆写，显式不缓存。
                     "/api/v1/llm-routing/policy",
+                    // 智能路由效果分析依赖高频写表 t_token_usage / t_llm_audit_log（90d 封顶直查防写栅栏风暴）；影子报表直读 Redis 预聚合日桶，均显式不走查询缓存。
+                    "/api/v1/llm-routing/analytics",
+                    "/api/v1/llm-routing/shadow-report",
                     // 支付渠道目录仅读内存配置，订单状态、列表与自动续费订阅实时态要求强实时 0 陈旧，显式不缓存。
                     "/api/v1/billing/providers",
                     "/api/v1/billing/orders/list",
