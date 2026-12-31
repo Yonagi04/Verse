@@ -25,6 +25,8 @@ import com.yonagi.verse.modules.llm.api.UpstreamCompletionProof;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.RateLimitContext;
 import com.yonagi.verse.modules.llm.domain.RateLimiter;
+import com.yonagi.verse.modules.llm.domain.routing.ComplexityAssessment;
+import com.yonagi.verse.modules.llm.domain.routing.MultiObjectiveRouteScorer;
 import com.yonagi.verse.modules.llm.domain.routing.RouteAliasResolver;
 import com.yonagi.verse.modules.llm.infra.config.LlmUpstreamProperties;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
@@ -261,7 +263,8 @@ public class LlmStreamForwardOrchestrator {
         for (RoutingPlan.PlannedCandidate candidate : plan.candidates()) {
             LlmServiceDO svc = candidate.service();
             UpstreamProtocol protocol = candidate.protocol();
-            var caps = PlaygroundModelParameterPolicy.capabilities(svc.getProviderSettings(), protocol);
+            PlaygroundModelParameterPolicy.ModelCapabilities caps =
+                    PlaygroundModelParameterPolicy.capabilities(svc.getProviderSettings(), protocol);
             Map<String, Object> resolvedParams;
             try {
                 resolvedParams = PlaygroundModelParameterPolicy.parameters(camelConfig, caps);
@@ -395,7 +398,7 @@ public class LlmStreamForwardOrchestrator {
                                                             RoutingPlan.PlannedCandidate selected,
                                                             int attemptIndex,
                                                             int totalRejectedCount) {
-        var sc = selected.scored();
+        MultiObjectiveRouteScorer.ScoredCandidate sc = selected.scored();
         LlmServiceDO svc = selected.service();
         List<PlaygroundRouteDecision.CandidateBrief> topBriefs = new ArrayList<>(3);
         boolean selectedIncluded = false;
@@ -423,8 +426,8 @@ public class LlmStreamForwardOrchestrator {
                     svc.getServiceId(), svc.getName(), svc.getProvider(),
                     sc.totalScore(), sc.estimatedCostFen(), true));
         }
-        var assess = plan.assessment();
-        var sem = assess.semantic();
+        ComplexityAssessment assess = plan.assessment();
+        ComplexityAssessment.SemanticDiagnostic sem = assess.semantic();
         boolean hasSemanticHit = sem != null && !sem.abstained() && !sem.observedOnly();
         return new PlaygroundRouteDecision(
                 plan.requestedModel(),
@@ -850,7 +853,7 @@ public class LlmStreamForwardOrchestrator {
             costBudgetService.noteFailure(requestId, "UPSTREAM",
                     errorCode == null ? LlmForwardErrorCodeEnum.FORWARD_FAILED.code() : errorCode);
         }
-        var snapshot = accumulator.snapshot();
+        StreamResponseAccumulator.Snapshot snapshot = accumulator.snapshot();
         JSONObject responseEnvelope = snapshot.envelope();
         JSONObject usage = snapshot.usage();
         String response = snapshot.response();

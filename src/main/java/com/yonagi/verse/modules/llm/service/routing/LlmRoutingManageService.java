@@ -9,6 +9,7 @@ import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.identity.api.UserErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.LlmManageErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
+import com.yonagi.verse.modules.llm.domain.routing.ComplexityAssessment;
 import com.yonagi.verse.modules.llm.domain.routing.HardConstraintFilter;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfile;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfileResolver;
@@ -436,7 +437,7 @@ public class LlmRoutingManageService {
         dto.setClassificationSource(outcome.assessment().source().name());
         dto.setClassifyLatencyMs(outcome.assessment().classifyLatencyMs());
         if (outcome.assessment().semantic() != null) {
-            var sem = outcome.assessment().semantic();
+            ComplexityAssessment.SemanticDiagnostic sem = outcome.assessment().semantic();
             LlmRouteSimulateRespDTO.SemanticInsightItem insight = new LlmRouteSimulateRespDTO.SemanticInsightItem();
             insight.setObservedOnly(sem.observedOnly());
             insight.setHeuristicTier(sem.heuristicTier() == null ? null : sem.heuristicTier().name());
