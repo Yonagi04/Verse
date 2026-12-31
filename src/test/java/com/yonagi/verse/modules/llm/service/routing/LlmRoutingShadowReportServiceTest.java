@@ -26,6 +26,8 @@ import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -35,8 +37,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -82,7 +87,7 @@ class LlmRoutingShadowReportServiceTest {
         when(smartModelRouter.resolvePolicy(200L)).thenReturn(new RoutePolicyConfig(
                 true, RouteStrategy.BALANCED, null, true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK, true, 1L, true));
 
-        LocalDate today = LocalDate.now();
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
         DailyBucket day1 = new DailyBucket(
                 today.minusDays(1), 10L, 3L, 7L, 8L,
                 100_000L, 30_000L, 25L,
@@ -162,6 +167,75 @@ class LlmRoutingShadowReportServiceTest {
         ShadowWindowSnapshot snap = noRedisStore.readWindow(1L, 7);
         assertTrue(snap.degraded());
         assertEquals(7, snap.buckets().size());
+    }
+
+    @Test
+    void topTransitionsTruncatesToTopTenSortedDeterministicallyAndAppendsOtherBucket() {
+        when(tenantAccess.requireMember(1L, 205L)).thenReturn(snapshot(205L, TenantPlanTier.STANDARD));
+        when(smartModelRouter.resolvePolicy(205L)).thenReturn(new RoutePolicyConfig(
+                true, RouteStrategy.BALANCED, null, true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK, true, 1L, true));
+
+        // 构造 12 个常规分歧对（含同计数并列）+ 1 个 OTHER 溢出桶，验证仅保留 Top-10 常规对 + OTHER
+        Map<String, PairBucket> pairs = new LinkedHashMap<>();
+        for (int i = 1; i <= 12; i++) {
+            long actualId = 100L + i;
+            long shadowId = 200L + i;
+            long count = (i == 5 || i == 6) ? 20L : (long) (30 - i);
+            String key = actualId + ":" + shadowId;
+            pairs.put(key, new PairBucket(key, false, count, count * 10_000L, count * 4_000L));
+        }
+        pairs.put("OTHER", new PairBucket("OTHER", true, 5L, 50_000L, 20_000L));
+
+        LocalDate fixedDay = LocalDate.of(2026, 12, 31);
+        DailyBucket bucket = new DailyBucket(
+                fixedDay, 300L, 50L, 250L, 250L, 2_500_000L, 1_000_000L, 600L,
+                Map.of("L2_MODERATE", 300L), pairs);
+        when(statsStore.readWindow(205L, 1)).thenReturn(new ShadowWindowSnapshot(List.of(bucket), false));
+        when(serviceMapper.selectList(any())).thenReturn(List.of());
+
+        LlmRouteShadowReportRespDTO resp = service.getShadowReport(1L, 205L, 1);
+
+        assertEquals(11, resp.getTopTransitions().size());
+        // 常规项严格截断为 10 条，第 11 条为 OTHER 汇总
+        assertFalse(resp.getTopTransitions().get(9).getOtherBucket());
+        assertTrue(resp.getTopTransitions().get(10).getOtherBucket());
+        assertEquals(5L, resp.getTopTransitions().get(10).getSampleCount());
+        // 最高计数 29（101:201）排第一；并列 20（105:205 与 106:206）按 actualId 升序稳定排列
+        assertEquals(101L, resp.getTopTransitions().getFirst().getActualServiceId());
+        assertEquals(29L, resp.getTopTransitions().getFirst().getSampleCount());
+        List<Long> topActualIds = resp.getTopTransitions().subList(0, 10).stream()
+                .map(LlmRouteShadowReportRespDTO.TransitionItem::getActualServiceId)
+                .toList();
+        assertTrue(topActualIds.indexOf(105L) < topActualIds.indexOf(106L));
+        assertFalse(topActualIds.contains(111L));
+        assertFalse(topActualIds.contains(112L));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void shadowStoreSkipsNullActualServiceIdAndResetsViaPipeline() {
+        org.springframework.data.redis.core.StringRedisTemplate redis =
+                mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        LlmRoutingShadowStatsStore store = new LlmRoutingShadowStatsStore(redis);
+
+        // actualServiceId 为空时绝不写 Redis，避免误计 samples/diverged
+        store.recordSample(200L, null, null, 102L, "L1_SIMPLE", 3L, null, 0.2D);
+        verify(redis, never()).execute(any(org.springframework.data.redis.core.script.RedisScript.class), anyList(), any(Object[].class));
+
+        // reset 通过 executePipelined 逐键删除 38 个日桶，禁止使用多 Key delete(Collection)
+        org.springframework.data.redis.core.RedisOperations<String, String> ops =
+                mock(org.springframework.data.redis.core.RedisOperations.class);
+        when(redis.executePipelined(any(org.springframework.data.redis.core.SessionCallback.class)))
+                .thenAnswer(inv -> {
+                    org.springframework.data.redis.core.SessionCallback<Object> cb = inv.getArgument(0);
+                    cb.execute(ops);
+                    return List.of();
+                });
+
+        store.reset(200L);
+        verify(redis, times(1)).executePipelined(any(org.springframework.data.redis.core.SessionCallback.class));
+        verify(redis, never()).delete(anyCollection());
+        verify(ops, times(38)).delete(any(String.class));
     }
 
     private static TenantSnapshot snapshot(Long tenantId, TenantPlanTier tier) {

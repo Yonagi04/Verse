@@ -51,6 +51,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -236,6 +237,168 @@ class PlaygroundAutoRoutingTest {
         assertNull(retried.getSnapshot().getProvider());
         assertEquals("智能路由 · 质量优先", retried.getSnapshot().getModelName());
         assertEquals("auto:quality", retried.getSnapshot().getRequest().getModel());
+    }
+
+    @Test
+    void roundAcceptsTopPZeroAndQueriesAutoOptionsOnlyOnceAcrossMultipleAutoLanes() {
+        UserContext actor = new UserContext().setUserId(5L).setCurrentTenantId(200L);
+        when(playgroundAccess.requireEnabled(actor, 200L)).thenReturn(snapshot(200L, TenantPlanTier.STANDARD));
+        when(routingReadPort.displayNameForAlias(any())).thenReturn("智能路由");
+        when(routingReadPort.availablePlaygroundAutoOptions(200L)).thenReturn(List.of(
+                new LlmRoutingReadPort.VirtualRouteModelOption(
+                        "auto", "智能路由 · 默认策略", "BALANCED", "自动选路", 128000L,
+                        new PlaygroundModelParameterPolicy.ModelCapabilities(
+                                true,
+                                new PlaygroundModelParameterPolicy.ParameterRange(0.0D, 2.0D),
+                                new PlaygroundModelParameterPolicy.ParameterRange(0.0D, 1.0D),
+                                4096L))));
+        when(usageLookup.findPlaygroundUsage(anyLong(), anyLong(), any())).thenReturn(Optional.empty());
+
+        String lane1 = UUID.randomUUID().toString();
+        String lane2 = UUID.randomUUID().toString();
+        WorkbenchTypes.RunConfigDTO topPZeroCfg = new WorkbenchTypes.RunConfigDTO(
+                "", new BigDecimal("0.0"), new BigDecimal("0"), new BigDecimal("256"));
+        WorkbenchTypes.PayloadDTO payload = WorkbenchTypes.PayloadDTO.builder()
+                .lanes(List.of(
+                        new WorkbenchTypes.LaneDTO(lane1, "auto", topPZeroCfg),
+                        new WorkbenchTypes.LaneDTO(lane2, "auto:cost", topPZeroCfg)))
+                .synced(true)
+                .prefix(List.of())
+                .build();
+        PlaygroundWorkspaceDO ws = new PlaygroundWorkspaceDO();
+        ws.setWorkspaceId(7100L);
+        ws.setTenantId(200L);
+        ws.setOwnerUserId(5L);
+        ws.setKind("GROUP");
+        ws.setTitle("新会话");
+        ws.setGenerating(0);
+        ws.setRevision(1);
+        ws.setPayload(WorkbenchJson.write(payload));
+
+        when(workspaceMapper.lock(200L, 5L, 7100L)).thenReturn(ws);
+        when(attemptMapper.selectList(any())).thenReturn(List.of());
+
+        WorkbenchTypes.RoundVO round = workbenchService.round(actor, 200L, 7100L, "测试 topP=0", UUID.randomUUID().toString());
+
+        assertEquals(2, round.getAttempts().size());
+        assertEquals("PENDING", round.getAttempts().get(0).getStatus());
+        assertEquals("PENDING", round.getAttempts().get(1).getStatus());
+        verify(routingReadPort, times(1)).availablePlaygroundAutoOptions(200L);
+
+        // 非法负值 topP 仍应被拒绝（A001014）
+        WorkbenchTypes.PayloadDTO badPayload = WorkbenchTypes.PayloadDTO.builder()
+                .lanes(List.of(new WorkbenchTypes.LaneDTO(
+                        lane1, "auto", new WorkbenchTypes.RunConfigDTO("", null, new BigDecimal("-0.01"), null))))
+                .synced(true)
+                .prefix(List.of())
+                .build();
+        ws.setGenerating(0);
+        ws.setPayload(WorkbenchJson.write(badPayload));
+        ClientException badEx = assertThrows(ClientException.class,
+                () -> workbenchService.round(actor, 200L, 7100L, "非法 topP", UUID.randomUUID().toString()));
+        assertEquals(PlaygroundErrorCodeEnum.INVALID_CONFIG.code(), badEx.getErrorCode());
+    }
+
+    @Test
+    void forkRestoresTargetSnapshotAutoAliasOrRealServiceIdAcrossAllThreeBranches() {
+        UserContext actor = new UserContext().setUserId(5L).setCurrentTenantId(200L);
+        when(playgroundAccess.requireEnabled(actor, 200L)).thenReturn(snapshot(200L, TenantPlanTier.STANDARD));
+
+        String laneAuto = UUID.randomUUID().toString();
+        String laneFixed = UUID.randomUUID().toString();
+        WorkbenchTypes.PayloadDTO sourcePayload = WorkbenchTypes.PayloadDTO.builder()
+                .lanes(List.of(
+                        new WorkbenchTypes.LaneDTO(laneAuto, "auto", new WorkbenchTypes.RunConfigDTO()),
+                        new WorkbenchTypes.LaneDTO(laneFixed, "9999", new WorkbenchTypes.RunConfigDTO())))
+                .synced(false)
+                .prefix(List.of())
+                .build();
+        PlaygroundWorkspaceDO source = new PlaygroundWorkspaceDO();
+        source.setWorkspaceId(7200L);
+        source.setTenantId(200L);
+        source.setOwnerUserId(5L);
+        source.setKind("GROUP");
+        source.setTitle("原会话");
+        source.setGenerating(0);
+        source.setRevision(1);
+        source.setPayload(WorkbenchJson.write(sourcePayload));
+
+        // 捕获 create 插入的新分叉工作区供 owned(..., false) 回读
+        java.util.concurrent.atomic.AtomicReference<PlaygroundWorkspaceDO> createdHolder =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        org.mockito.Mockito.doAnswer(inv -> {
+            PlaygroundWorkspaceDO inserted = inv.getArgument(0);
+            createdHolder.set(inserted);
+            return 1;
+        }).when(workspaceMapper).insert(any(PlaygroundWorkspaceDO.class));
+        when(workspaceMapper.lock(200L, 5L, 7200L)).thenReturn(source);
+        when(playgroundAccess.requireWorkspace(eq(actor), eq(200L), anyLong()))
+                .thenAnswer(inv -> createdHolder.get());
+
+        // 分支 1：已完成 auto 尝试（serviceId 已回写真实服务 1002L，但快照记录 autoRouted=true & requestedModel=auto:cost）
+        PlaygroundAttemptDO completedAuto = autoPendingAttempt(5L, 200L, 9101L, 7200L, "auto:cost");
+        completedAuto.setLaneId(laneAuto);
+        completedAuto.setServiceId(1002L);
+        completedAuto.setStatus("COMPLETED");
+        completedAuto.setPrompt("问题1");
+        completedAuto.setReply("回答1");
+        when(attemptMapper.selectOne(any())).thenReturn(completedAuto);
+        when(attemptMapper.selectList(any())).thenReturn(List.of(completedAuto));
+
+        WorkbenchRequestsDTO.ForkReqDTO req1 = new WorkbenchRequestsDTO.ForkReqDTO();
+        req1.setAttemptId("9101");
+        req1.setBefore(false);
+        WorkbenchTypes.WorkspaceVO branch1 = workbenchService.fork(actor, 200L, 7200L, req1);
+        assertEquals("auto:cost", branch1.getPayload().getLanes().getFirst().getServiceId());
+        assertEquals(2, branch1.getPayload().getPrefix().size());
+        assertEquals("回答1", branch1.getPayload().getPrefix().get(1).getContent());
+
+        // 分支 2：失败且 before=true 的 auto 尝试（serviceId 仍为哨兵 0L，快照 requestedModel=auto:quality）
+        PlaygroundAttemptDO failedAuto = autoPendingAttempt(5L, 200L, 9102L, 7200L, "auto:quality");
+        failedAuto.setLaneId(laneAuto);
+        failedAuto.setRoundNo(2);
+        failedAuto.setServiceId(0L);
+        failedAuto.setStatus("FAILED");
+        when(attemptMapper.selectOne(any())).thenReturn(failedAuto);
+        when(attemptMapper.selectList(any())).thenReturn(List.of(completedAuto, failedAuto));
+
+        WorkbenchRequestsDTO.ForkReqDTO req2 = new WorkbenchRequestsDTO.ForkReqDTO();
+        req2.setAttemptId("9102");
+        req2.setBefore(true);
+        WorkbenchTypes.WorkspaceVO branch2 = workbenchService.fork(actor, 200L, 7200L, req2);
+        assertEquals("auto:quality", branch2.getPayload().getLanes().getFirst().getServiceId());
+        assertEquals(2, branch2.getPayload().getPrefix().size());
+
+        // 分支 3：固定模型已完成尝试（优先还原目标尝试真实 serviceId=1009，而非源栏位 9999）
+        PlaygroundAttemptDO fixedCompleted = new PlaygroundAttemptDO();
+        fixedCompleted.setAttemptId(9103L);
+        fixedCompleted.setRequestId("req-9103");
+        fixedCompleted.setTenantId(200L);
+        fixedCompleted.setOwnerUserId(5L);
+        fixedCompleted.setWorkspaceId(7200L);
+        fixedCompleted.setRoundId(UUID.randomUUID().toString());
+        fixedCompleted.setRoundNo(1);
+        fixedCompleted.setLaneId(laneFixed);
+        fixedCompleted.setAttemptNo(1);
+        fixedCompleted.setServiceId(1009L);
+        fixedCompleted.setPrompt("固定问题");
+        fixedCompleted.setReply("固定回答");
+        fixedCompleted.setStatus("COMPLETED");
+        WorkbenchTypes.SnapshotDTO fixedSnap = WorkbenchTypes.SnapshotDTO.builder()
+                .config(new WorkbenchTypes.RunConfigDTO("", new BigDecimal("0.3"), null, null))
+                .modelName("gpt-4o")
+                .autoRouted(false)
+                .build();
+        fixedCompleted.setSnapshot(WorkbenchJson.write(fixedSnap));
+        when(attemptMapper.selectOne(any())).thenReturn(fixedCompleted);
+        when(attemptMapper.selectList(any())).thenReturn(List.of(fixedCompleted));
+
+        WorkbenchRequestsDTO.ForkReqDTO req3 = new WorkbenchRequestsDTO.ForkReqDTO();
+        req3.setAttemptId("9103");
+        req3.setBefore(false);
+        WorkbenchTypes.WorkspaceVO branch3 = workbenchService.fork(actor, 200L, 7200L, req3);
+        assertEquals("1009", branch3.getPayload().getLanes().getFirst().getServiceId());
+        assertEquals(new BigDecimal("0.3"), branch3.getPayload().getLanes().getFirst().getConfig().getTemperature());
     }
 
     private static TenantSnapshot snapshot(Long tenantId, TenantPlanTier tier) {

@@ -1,0 +1,154 @@
+package com.yonagi.verse.modules.llm.service.routing;
+
+import com.yonagi.verse.modules.llm.api.LlmRoutingReadPort.VirtualRouteModelOption;
+import com.yonagi.verse.modules.llm.api.ModelOperation;
+import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import com.yonagi.verse.modules.llm.domain.routing.RoutePolicyConfig;
+import com.yonagi.verse.modules.llm.domain.routing.RouteStrategy;
+import com.yonagi.verse.modules.llm.domain.routing.UnpricedModelPolicy;
+import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
+import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
+import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
+import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class LlmRoutingReadAdapterTest {
+
+    private LlmRoutingProperties properties;
+    private TenantAccessPort tenantAccess;
+    private SmartModelRouter smartModelRouter;
+    private RouteCandidateCacheReader cacheReader;
+    private LlmServiceMapper serviceMapper;
+    private LlmRoutingReadAdapter adapter;
+
+    @BeforeEach
+    void setUp() {
+        properties = new LlmRoutingProperties();
+        tenantAccess = mock(TenantAccessPort.class);
+        smartModelRouter = mock(SmartModelRouter.class);
+        cacheReader = mock(RouteCandidateCacheReader.class);
+        serviceMapper = mock(LlmServiceMapper.class);
+        adapter = new LlmRoutingReadAdapter(properties, tenantAccess, smartModelRouter, cacheReader, serviceMapper);
+    }
+
+    @Test
+    void aggregatesUnionCapabilitiesWhileFilteringNonCallableOptedOutAndDisallowedProtocols() {
+        Long tenantId = 200L;
+        when(tenantAccess.requireActiveTenant(tenantId)).thenReturn(snapshot(tenantId, TenantPlanTier.STANDARD));
+        when(smartModelRouter.resolvePolicy(tenantId)).thenReturn(new RoutePolicyConfig(
+                true, RouteStrategy.COST_FIRST, null, true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK, false, 1L, true));
+
+        // 1. 合格候选 A：OpenAI，temperature=[0.2, 2.0]，无 topP，maxTokens=4096，context=64000，system=false
+        LlmServiceDO svcA = service(101L, "openai-a", 64000L,
+                "{\"playground\":{\"system\":false,\"temperature\":{\"min\":0.2,\"max\":2.0},\"maxTokens\":4096}}");
+        // 2. 合格候选 B：Anthropic（adapterMax=1.0），temperature=[0.0, 2.0]->[0.0, 1.0]，topP=[0.1, 0.9]，maxTokens=8192，context=200000，system=true
+        LlmServiceDO svcB = service(102L, "anthropic-b", 200000L,
+                "{\"playground\":{\"system\":true,\"temperature\":{\"min\":0.0,\"max\":2.0},\"topP\":{\"min\":0.1,\"max\":0.9},\"maxTokens\":8192}}");
+        // 3. 退出智能路由（participateInAuto=false）：超大窗口 999999 不得进入聚合
+        LlmServiceDO svcOptOut = service(103L, "opted-out", 999999L,
+                "{\"playground\":{\"maxTokens\":65536}}");
+        // 4. 不可调用（不在 selectCallableServiceIds 中）：超大窗口 888888 不得进入聚合
+        LlmServiceDO svcUncallable = service(104L, "uncallable", 888888L,
+                "{\"playground\":{\"topP\":{\"min\":0.0,\"max\":1.0}}}");
+        // 5. 仅绑定 EMBEDDINGS，未绑定 CHAT_COMPLETIONS：不得进入聚合
+        LlmServiceDO svcEmbed = service(105L, "embed-only", 777777L,
+                "{\"playground\":{\"maxTokens\":32768}}");
+        // 6. STANDARD 方案不允许的原生协议（BEDROCK_CONVERSE 仅尊享版允许）：不得进入聚合
+        LlmServiceDO svcBedrock = service(106L, "bedrock-premium", 500000L,
+                "{\"playground\":{\"topP\":{\"min\":0.0,\"max\":1.0},\"maxTokens\":16384}}");
+
+        when(cacheReader.loadCandidatePool(tenantId)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(svcA, ModelOperation.CHAT_COMPLETIONS, UpstreamProtocol.OPENAI_COMPAT, true),
+                entry(svcB, ModelOperation.CHAT_COMPLETIONS, UpstreamProtocol.ANTHROPIC_MESSAGES, true),
+                entry(svcOptOut, ModelOperation.CHAT_COMPLETIONS, UpstreamProtocol.OPENAI_COMPAT, false),
+                entry(svcUncallable, ModelOperation.CHAT_COMPLETIONS, UpstreamProtocol.OPENAI_COMPAT, true),
+                entry(svcEmbed, ModelOperation.EMBEDDINGS, UpstreamProtocol.OPENAI_COMPAT, true),
+                entry(svcBedrock, ModelOperation.CHAT_COMPLETIONS, UpstreamProtocol.BEDROCK_CONVERSE, true)
+        )));
+        when(serviceMapper.selectCallableServiceIds(tenantId)).thenReturn(List.of(101L, 102L, 103L, 105L, 106L));
+
+        List<VirtualRouteModelOption> options = adapter.availablePlaygroundAutoOptions(tenantId);
+
+        assertEquals(5, options.size());
+        VirtualRouteModelOption defaultAuto = options.getFirst();
+        assertEquals("auto", defaultAuto.alias());
+        assertEquals("COST_FIRST", defaultAuto.strategy());
+        assertEquals(200000L, defaultAuto.maxContextWindow());
+
+        var caps = defaultAuto.aggregatedCapabilities();
+        assertTrue(caps.system());
+        assertNotNull(caps.temperature());
+        assertEquals(0.0D, caps.temperature().min());
+        assertEquals(2.0D, caps.temperature().max());
+        assertNotNull(caps.topP());
+        assertEquals(0.1D, caps.topP().min());
+        assertEquals(0.9D, caps.topP().max());
+        assertEquals(8192L, caps.maxTokens());
+    }
+
+    @Test
+    void returnsEmptyWhenFreeTenantDisabledPolicyOrGlobalSwitchOff() {
+        Long tenantId = 201L;
+        // 1. FREE 方案返回空
+        when(tenantAccess.requireActiveTenant(tenantId)).thenReturn(snapshot(tenantId, TenantPlanTier.FREE));
+        assertTrue(adapter.availablePlaygroundAutoOptions(tenantId).isEmpty());
+
+        // 2. 策略关闭返回空
+        when(tenantAccess.requireActiveTenant(tenantId)).thenReturn(snapshot(tenantId, TenantPlanTier.STANDARD));
+        when(smartModelRouter.resolvePolicy(tenantId)).thenReturn(RoutePolicyConfig.defaultConfig(false));
+        assertTrue(adapter.availablePlaygroundAutoOptions(tenantId).isEmpty());
+
+        // 3. 全局开关关闭返回空
+        properties.setEnabled(false);
+        assertTrue(adapter.availablePlaygroundAutoOptions(tenantId).isEmpty());
+    }
+
+    @Test
+    void normalizesSupportedAliasesAndResolvesDisplayNames() {
+        assertTrue(adapter.isSupportedRouteAlias(" AUTO:SPEED "));
+        assertEquals("auto:speed", adapter.normalizeRouteAlias(" AUTO:SPEED "));
+        assertEquals("智能路由 · 极速优先", adapter.displayNameForAlias("auto:speed"));
+        assertEquals("智能路由 · 默认策略", adapter.displayNameForAlias("auto"));
+        assertFalse(adapter.isSupportedRouteAlias("auto:unknown"));
+        assertNull(adapter.normalizeRouteAlias("auto:unknown"));
+        assertEquals("智能路由", adapter.displayNameForAlias("auto:unknown"));
+    }
+
+    private static TenantSnapshot snapshot(Long tenantId, TenantPlanTier tier) {
+        return new TenantSnapshot(tenantId, "T", "TEAM", tier, 0L, 1L, 1, null, null, 1, 1, 1);
+    }
+
+    private static LlmServiceDO service(Long id, String name, Long contextWindow, String settings) {
+        LlmServiceDO svc = new LlmServiceDO();
+        svc.setServiceId(id);
+        svc.setName(name);
+        svc.setProvider("openai");
+        svc.setModelName(name);
+        svc.setContextWindow(contextWindow);
+        svc.setProviderSettings(settings);
+        svc.setStatus(1);
+        svc.setDelFlag(0);
+        return svc;
+    }
+
+    private static RouteCandidateCacheReader.CachedCandidateEntry entry(
+            LlmServiceDO svc, ModelOperation op, UpstreamProtocol protocol, boolean participate) {
+        return new RouteCandidateCacheReader.CachedCandidateEntry(
+                svc,
+                List.of(new RouteCandidateCacheReader.OperationBinding(op.name(), protocol.name())),
+                List.of(), participate, null, null, null, null, 0);
+    }
+}

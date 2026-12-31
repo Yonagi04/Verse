@@ -9,12 +9,15 @@ import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.RateLimiter;
+import com.yonagi.verse.modules.llm.domain.routing.ComplexityAssessment;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityTier;
 import com.yonagi.verse.modules.llm.domain.routing.HardConstraintFilter;
 import com.yonagi.verse.modules.llm.domain.routing.HeuristicComplexityClassifier;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfileResolver;
 import com.yonagi.verse.modules.llm.domain.routing.MultiObjectiveRouteScorer;
 import com.yonagi.verse.modules.llm.domain.routing.RequestFeatureExtractor;
+import com.yonagi.verse.modules.llm.domain.routing.RouteCandidateDescriptor;
+import com.yonagi.verse.modules.llm.domain.routing.RoutePolicyConfig;
 import com.yonagi.verse.modules.llm.domain.routing.RouteStrategy;
 import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
 import com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO;
@@ -49,12 +52,14 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -437,6 +442,102 @@ class SmartModelRouterTest {
         ClientException capEx = assertThrows(ClientException.class,
                 () -> router.planForPlayground(ctx, standard, longBody, "auto", Instant.now()));
         assertEquals(LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED.code(), capEx.getErrorCode());
+    }
+
+    @Test
+    void evaluateShadowComparisonReusesShadowCostWhenMatchedAndResolvesActualCostWhenDiverged() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot standard = tenant(10L, "TEAM", TenantPlanTier.STANDARD);
+        LlmServiceDO cheap = service(301L, 10L, "cheap-mini", "openai", "gpt-4o-mini");
+        LlmServiceDO pricey = service(302L, 10L, "pricey-pro", "anthropic", "claude-sonnet");
+
+        when(cacheReader.loadPolicy(10L)).thenReturn(null);
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(cheap, List.of(), true),
+                entry(pricey, List.of(), true)
+        )));
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+        when(pricingResolver.resolveBatch(eq(10L), anyCollection(), any())).thenAnswer(inv -> {
+            @SuppressWarnings("unchecked")
+            java.util.Collection<Long> ids = inv.getArgument(1);
+            Map<Long, PricingSnapshot> map = new java.util.HashMap<>();
+            if (ids.contains(301L)) {
+                map.put(301L, tokenPrice("10", "20"));
+            }
+            if (ids.contains(302L)) {
+                map.put(302L, tokenPrice("1000", "3000"));
+            }
+            return map;
+        });
+
+        String body = "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}";
+        Instant now = Instant.parse("2026-12-31T10:00:00Z");
+
+        // 1. 实际模型与影子推荐模型不同（actual=302 pricey, shadow=301 cheap）-> 同口径计算双边费用且 actual > shadow
+        SmartModelRouter.ShadowComparisonOutcome diverged = router.evaluateShadowComparison(
+                ctx, standard, ModelOperation.CHAT_COMPLETIONS, body, 302L, now);
+        assertEquals(301L, diverged.shadowPlan().candidates().getFirst().service().getServiceId());
+        assertNotNull(diverged.shadowEstimatedCostFen());
+        assertNotNull(diverged.actualEstimatedCostFen());
+        assertTrue(diverged.actualEstimatedCostFen() > diverged.shadowEstimatedCostFen());
+
+        // 2. 实际模型与影子推荐模型一致（actual=301）-> 直接复用影子费用，无需为 301L 再次单查定价
+        org.mockito.Mockito.clearInvocations(pricingResolver);
+        SmartModelRouter.ShadowComparisonOutcome matched = router.evaluateShadowComparison(
+                ctx, standard, ModelOperation.CHAT_COMPLETIONS, body, 301L, now);
+        assertEquals(matched.shadowEstimatedCostFen(), matched.actualEstimatedCostFen());
+        verify(pricingResolver, never()).resolveBatch(eq(10L), eq(List.of(301L)), any());
+    }
+
+    @Test
+    void shadowCoordinatorSevenArgOverloadSkipsStatsStoreWhenActualServiceIdIsNull() throws InterruptedException {
+        LlmRoutePolicyMapper policyMapper = mock(LlmRoutePolicyMapper.class);
+        SmartModelRouter mockRouter = mock(SmartModelRouter.class);
+        com.yonagi.verse.modules.llm.infra.routing.LlmRoutingShadowStatsStore statsStore =
+                mock(com.yonagi.verse.modules.llm.infra.routing.LlmRoutingShadowStatsStore.class);
+        properties.getShadow().setSampleRate(1.0D);
+        LlmRoutingShadowCoordinator coordinator = new LlmRoutingShadowCoordinator(properties, policyMapper, mockRouter);
+        coordinator.setShadowStatsStore(statsStore);
+        try {
+            coordinator.updateLocalTenantState(10L, true);
+            LlmServiceDO shadowSvc = service(301L, 10L, "cheap-mini", "openai", "gpt-4o-mini");
+            RouteCandidateDescriptor desc = new RouteCandidateDescriptor(
+                    301L, "cheap-mini", "openai", "gpt-4o-mini", null, 128_000L, 8192L, null, null,
+                    Map.of(ModelOperation.CHAT_COMPLETIONS, UpstreamProtocol.OPENAI_COMPAT),
+                    Set.of(), true, null, null, null, null, 0);
+            var scored = new com.yonagi.verse.modules.llm.domain.routing.MultiObjectiveRouteScorer.ScoredCandidate(
+                    desc, new com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfile(2, 80, 80, 80, 80, 0, "CATALOG"),
+                    80D, 0.1D, false, 0.8D, 0.9D, 0.9D, 1.0D, 0D, 0.9D, false, false);
+            RoutingPlan shadowPlan = new RoutingPlan(
+                    "auto", RouteStrategy.BALANCED, RouteStrategy.BALANCED.defaultWeights(),
+                    new ComplexityAssessment(ComplexityTier.L1_SIMPLE, com.yonagi.verse.modules.llm.domain.routing.TaskDomain.GENERAL, 10, 0.9D, false),
+                    new RequestFeatureExtractor().extract("{\"model\":\"m1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                            ModelOperation.CHAT_COMPLETIONS),
+                    RoutePolicyConfig.defaultConfig(true),
+                    List.of(new RoutingPlan.PlannedCandidate(shadowSvc, UpstreamProtocol.OPENAI_COMPAT, scored)),
+                    List.of(), 2L, null, false);
+
+            java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+            when(mockRouter.evaluateShadowComparison(any(), any(), eq(ModelOperation.CHAT_COMPLETIONS),
+                    anyString(), eq(null), any()))
+                    .thenAnswer(inv -> {
+                        done.countDown();
+                        return new SmartModelRouter.ShadowComparisonOutcome(shadowPlan, null, 0.1D);
+                    });
+
+            coordinator.maybeSubmitShadow(
+                    new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L),
+                    tenant(10L, "TEAM", TenantPlanTier.STANDARD),
+                    ModelOperation.CHAT_COMPLETIONS,
+                    "{\"model\":\"m1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                    "m1", "req-7arg", Instant.now());
+            assertTrue(done.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            // 等待异步线程跑完 runShadowEvaluation 剩余几行再校验绝未写入 statsStore
+            Thread.sleep(50L);
+            verify(statsStore, never()).recordSample(any(), any(), any(), any(), any(), anyLong(), any(), any());
+        } finally {
+            coordinator.shutdown();
+        }
     }
 
     private TenantSnapshot tenant(Long id, String type, TenantPlanTier tier) {

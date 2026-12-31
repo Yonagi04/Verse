@@ -125,6 +125,45 @@ class PricingResolverTest {
         assertNull(peakSnapshot.cacheHitInputPriceFen());
     }
 
+    @Test
+    void resolveBaseBatchAlwaysReturnsBasePriceIgnoringPeakAndFiltersFutureVersions() {
+        LocalDateTime nowShanghai = LocalDateTime.now(PricingResolver.SHANGHAI);
+        // 30L：存在旧版本与更新的活跃版本，且配置了覆盖全周全天的高峰规则 -> resolveBaseBatch 仍必须返回最新版本的 BASE 价
+        LlmServicePricingDO olderActive = tokenPrice(10L, nowShanghai.minusDays(10), null, "5", "2", "10");
+        olderActive.setServiceId(30L);
+        LlmServicePricingDO latestActive = tokenPrice(11L, nowShanghai.minusDays(1), null, "30", null, "40");
+        latestActive.setServiceId(30L);
+        // 31L：未来生效定价 -> 未生效视为 unpriced
+        LlmServicePricingDO futureActive = tokenPrice(12L, nowShanghai.plusHours(2), null, "50", "25", "80");
+        futureActive.setServiceId(31L);
+
+        LlmPricingPeakPeriodDO allDayPeak = new LlmPricingPeakPeriodDO();
+        allDayPeak.setPeriodId(99L);
+        allDayPeak.setPricingId(11L);
+        allDayPeak.setWeekdayMask(0b1111111);
+        allDayPeak.setStartMinute(0);
+        allDayPeak.setEndMinute(1440);
+        allDayPeak.setPeakCacheMissInputPriceFen(new BigDecimal("999"));
+        allDayPeak.setPeakCacheHitInputPriceFen(new BigDecimal("500"));
+        allDayPeak.setPeakOutputPriceFen(new BigDecimal("1999"));
+
+        when(prices.selectList(any())).thenReturn(List.of(olderActive, latestActive, futureActive));
+        when(peaks.selectList(any())).thenReturn(List.of(allDayPeak));
+
+        var batch = resolver.resolveBaseBatch(TENANT_ID, List.of(30L, 31L, 32L));
+
+        PricingSnapshot s30 = batch.get(30L);
+        assertEquals(11L, s30.pricingId());
+        assertEquals(PricePeriodType.BASE, s30.periodType());
+        assertNull(s30.periodId());
+        assertEquals(new BigDecimal("30"), s30.cacheMissInputPriceFen());
+        assertEquals(new BigDecimal("30"), s30.cacheHitInputPriceFen());
+        assertEquals(new BigDecimal("40"), s30.outputPriceFen());
+
+        assertFalse(batch.get(31L).priced());
+        assertFalse(batch.get(32L).priced());
+    }
+
     private static LlmServicePricingDO tokenPrice(long id, LocalDateTime from, LocalDateTime to,
                                                    String miss, String hit, String output) {
         LlmServicePricingDO price = new LlmServicePricingDO();
