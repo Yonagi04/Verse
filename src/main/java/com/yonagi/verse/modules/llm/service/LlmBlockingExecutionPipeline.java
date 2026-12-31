@@ -198,6 +198,10 @@ public class LlmBlockingExecutionPipeline {
         rateLimiter.checkTenantAndKey(tenantKeyCtx);
 
         boolean invocationStarted = false;
+        boolean terminalHandled = false;
+        LlmServiceDO currentCandidate = null;
+        RoutingPlan.PlannedCandidate currentPlanned = null;
+        int currentAttemptIndex = 0;
         LlmServiceDO lastUpstreamService = null;
         RoutingPlan.PlannedCandidate lastUpstreamPlanned = null;
         int lastUpstreamAttemptIndex = 0;
@@ -205,160 +209,196 @@ public class LlmBlockingExecutionPipeline {
         RuntimeException lastLocalRejection = null;
 
         int limit = Math.min(plan.candidates().size(), Math.max(1, plan.policy().maxFailoverAttempts()));
-        for (int idx = 0; idx < limit; idx++) {
-            RoutingPlan.PlannedCandidate planned = plan.candidates().get(idx);
-            LlmServiceDO candidate = planned.service();
-            String serviceIdStr = String.valueOf(candidate.getServiceId());
-            int attemptIndex = idx + 1;
+        try {
+            for (int idx = 0; idx < limit; idx++) {
+                RoutingPlan.PlannedCandidate planned = plan.candidates().get(idx);
+                LlmServiceDO candidate = planned.service();
+                currentCandidate = candidate;
+                currentPlanned = planned;
+                int attemptIndex = idx + 1;
+                currentAttemptIndex = attemptIndex;
+                String serviceIdStr = String.valueOf(candidate.getServiceId());
 
-            if (circuitBreaker.isOpen(serviceIdStr)) {
-                recordFailover("circuit_open");
-                lastLocalRejection = new UpstreamFailureException(
-                        LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN.message(),
-                        LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN, true, UpstreamExecutionOutcome.NOT_SENT);
-                continue;
-            }
-            RateLimitContext candidateRateCtx = guard.buildRateContext(ctx, tenant, candidate);
-            if (!rateLimiter.tryAcquireModel(candidate.getServiceId(),
-                    candidateRateCtx.getModelRpm(), candidateRateCtx.getModelTpm())) {
-                recordFailover("rate_limit");
-                lastLocalRejection = new ClientException(LlmForwardErrorCodeEnum.RATE_LIMIT_EXCEEDED);
-                continue;
-            }
-            // 每候选基于原始请求体独立校验与注入输出上限，杜绝前一个候选的改写串染。
-            String effectiveBody = guard.apiOutputBody(candidate, originalBody, operation);
+                if (circuitBreaker.isOpen(serviceIdStr)) {
+                    recordFailover("circuit_open");
+                    lastLocalRejection = new UpstreamFailureException(
+                            LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN.message(),
+                            LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN, true, UpstreamExecutionOutcome.NOT_SENT);
+                    continue;
+                }
+                RateLimitContext candidateRateCtx = guard.buildRateContext(ctx, tenant, candidate);
+                if (!rateLimiter.tryAcquireModel(candidate.getServiceId(),
+                        candidateRateCtx.getModelRpm(), candidateRateCtx.getModelTpm())) {
+                    recordFailover("rate_limit");
+                    lastLocalRejection = new ClientException(LlmForwardErrorCodeEnum.RATE_LIMIT_EXCEEDED);
+                    continue;
+                }
+                // 每候选基于原始请求体独立校验与注入输出上限，并提前完成密钥解密，避免在 begin/attempt 后抛异常留下悬空占位。
+                String effectiveBody = guard.apiOutputBody(candidate, originalBody, operation);
+                ForwardContext forwardContext = guard.buildForwardContext(
+                        tenant, candidate, effectiveBody, operation, planned.protocol());
 
-            if (!invocationStarted) {
+                if (!invocationStarted) {
+                    try {
+                        costBudgetService.begin(ctx, candidate.getServiceId(), requestId, requestStartedAt);
+                        invocationStarted = true;
+                    } catch (CostLimitExceededException e) {
+                        if (isModelOnlyBudgetLimit(e)) {
+                            recordFailover("llm_budget");
+                            lastLocalRejection = e;
+                            continue;
+                        }
+                        throw e;
+                    }
+                }
+
+                var control = costBudgetService.attempt(requestId);
+                AtomicReference<Long> recordedAttempt = new AtomicReference<>();
+                AtomicBoolean permitSucceeded = new AtomicBoolean(false);
+                long attemptStart = System.currentTimeMillis();
                 try {
-                    costBudgetService.begin(ctx, candidate.getServiceId(), requestId, requestStartedAt);
-                    invocationStarted = true;
+                    String response = timeLimiter.execute(control, () -> {
+                        costBudgetService.permit(ctx, candidate.getServiceId(), requestId, control);
+                        // permit 返回瞬间即标记 sent=true，立即更新归因服务确保任何后续异常与 attempt.serviceId 精确对齐。
+                        permitSucceeded.set(true);
+                        recordedAttempt.set(costBudgetService.recordUpstreamIntent(
+                                tenant.tenantId(), requestId, candidate.getServiceId(), candidate.getProvider(), operation));
+                        control.checkActive();
+                        String result = providerAdapter.forward(forwardContext);
+                        control.complete(UpstreamExecutionOutcome.COMPLETED);
+                        recordSynchronousEvidence(recordedAttempt.get(), requestId, candidate, operation, result);
+                        return result;
+                    });
+                    long e2eMs = Math.max(1L, System.currentTimeMillis() - attemptStart);
+                    costBudgetService.finalizing(requestId);
+                    circuitBreaker.recordSuccess(serviceIdStr);
+                    recordTelemetrySuccess(candidate.getServiceId(), 0L, e2eMs);
+                    return new AutoBlockingExecutionResult(
+                            candidate, candidateRateCtx, response, attemptIndex, plan.headersFor(planned, attemptIndex));
                 } catch (CostLimitExceededException e) {
+                    control.complete(UpstreamExecutionOutcome.NOT_SENT);
                     if (isModelOnlyBudgetLimit(e)) {
                         recordFailover("llm_budget");
                         lastLocalRejection = e;
                         continue;
                     }
+                    terminalHandled = true;
+                    costBudgetService.noteFailure(requestId, "BUDGET_CHECK", e.getErrorCode());
+                    settleOrAbandonAfterBudgetRejection(ctx, tenant, plan, originalBody, operation, requestId, start,
+                            lastUpstreamService, lastUpstreamPlanned, lastUpstreamAttemptIndex, lastUpstreamFailure);
+                    throw e;
+                } catch (CostBudgetUnavailableException e) {
+                    control.complete(UpstreamExecutionOutcome.NOT_SENT);
+                    terminalHandled = true;
+                    costBudgetService.noteFailure(requestId, "BUDGET_CHECK", e.getErrorCode());
+                    settleOrAbandonAfterBudgetRejection(ctx, tenant, plan, originalBody, operation, requestId, start,
+                            lastUpstreamService, lastUpstreamPlanned, lastUpstreamAttemptIndex, lastUpstreamFailure);
+                    throw e;
+                } catch (UpstreamFailureException e) {
+                    if (permitSucceeded.get()) {
+                        lastUpstreamService = candidate;
+                        lastUpstreamPlanned = planned;
+                        lastUpstreamAttemptIndex = attemptIndex;
+                    }
+                    control.complete(e.getExecutionOutcome());
+                    costBudgetService.recordUpstreamRejection(recordedAttempt.get(), e.getExecutionOutcome());
+                    if (e.getExecutionOutcome() == UpstreamExecutionOutcome.NOT_SENT
+                            && LlmForwardErrorCodeEnum.UPSTREAM_TIMEOUT.code().equals(e.getErrorCode())
+                            && !costBudgetService.hasUpstream(requestId)) {
+                        terminalHandled = true;
+                        costBudgetService.noteFailure(requestId, "BUDGET_CHECK",
+                                new CostBudgetUnavailableException().getErrorCode());
+                        costBudgetService.abandon(ctx, requestId);
+                        throw new CostBudgetUnavailableException();
+                    }
+                    if (e.isUpstreamHealthFailure()) {
+                        circuitBreaker.recordFailure(serviceIdStr);
+                    }
+                    recordTelemetryFailure(candidate.getServiceId(), e);
+                    lastUpstreamFailure = e;
+                    if (UpstreamRetryPolicy.canRetry(operation, e)
+                            && !costBudgetService.blocksAmbiguousRetry(e.getExecutionOutcome())) {
+                        recordFailover("upstream_retryable");
+                        log.warn("[llm-routing] 候选模型可安全重试失败，尝试下一候选: requestId={}, serviceId={}, reason={}",
+                                requestId, candidate.getServiceId(), e.getMessage());
+                        continue;
+                    }
+                    terminalHandled = true;
+                    RouteResponseHeaders headers = plan.headersFor(planned, attemptIndex);
+                    usageAuditPublisher.publishFailureUsage(ctx, tenant, candidate, requestId, start, operation, e, headers);
+                    usageAuditPublisher.publishAudit(ctx, tenant, candidate, originalBody, null, requestId, start,
+                            LlmAuditEvent.STATUS_FAIL, e.getErrorCode(), operation, headers);
+                    throw e;
+                } catch (ClientException e) {
+                    if (permitSucceeded.get()) {
+                        lastUpstreamService = candidate;
+                        lastUpstreamPlanned = planned;
+                        lastUpstreamAttemptIndex = attemptIndex;
+                    }
+                    control.complete(permitSucceeded.get()
+                            ? UpstreamExecutionOutcome.UNKNOWN : UpstreamExecutionOutcome.NOT_SENT);
+                    terminalHandled = true;
+                    costBudgetService.noteFailure(requestId, guard.failureStage(e), e.getErrorCode());
+                    LlmServiceDO attributed = lastUpstreamService != null ? lastUpstreamService : candidate;
+                    RouteResponseHeaders headers = lastUpstreamPlanned != null
+                            ? plan.headersFor(lastUpstreamPlanned, lastUpstreamAttemptIndex)
+                            : plan.headersFor(planned, attemptIndex);
+                    UpstreamExecutionOutcome explicitOutcome = permitSucceeded.get()
+                            ? UpstreamExecutionOutcome.UNKNOWN
+                            : (lastUpstreamFailure != null ? lastUpstreamFailure.getExecutionOutcome() : null);
+                    usageAuditPublisher.settleRejectedAttempt(ctx, tenant, attributed, requestId, start,
+                            operation, explicitOutcome, headers);
+                    usageAuditPublisher.publishAudit(ctx, tenant, attributed, originalBody, null, requestId, start,
+                            LlmAuditEvent.STATUS_FAIL, e.getErrorCode(), operation, headers);
+                    throw e;
+                } catch (RuntimeException e) {
+                    if (permitSucceeded.get()) {
+                        lastUpstreamService = candidate;
+                        lastUpstreamPlanned = planned;
+                        lastUpstreamAttemptIndex = attemptIndex;
+                    }
+                    control.complete(permitSucceeded.get()
+                            ? UpstreamExecutionOutcome.UNKNOWN : UpstreamExecutionOutcome.NOT_SENT);
+                    terminalHandled = true;
+                    costBudgetService.noteFailure(requestId,
+                            costBudgetService.hasUpstream(requestId) ? "UPSTREAM" : "DISPATCH", guard.errorCode(e));
+                    LlmServiceDO attributed = lastUpstreamService != null ? lastUpstreamService : candidate;
+                    RouteResponseHeaders headers = lastUpstreamPlanned != null
+                            ? plan.headersFor(lastUpstreamPlanned, lastUpstreamAttemptIndex)
+                            : plan.headersFor(planned, attemptIndex);
+                    UpstreamExecutionOutcome explicitOutcome = permitSucceeded.get()
+                            ? UpstreamExecutionOutcome.UNKNOWN
+                            : (lastUpstreamFailure != null ? lastUpstreamFailure.getExecutionOutcome() : null);
+                    usageAuditPublisher.settleRejectedAttempt(ctx, tenant, attributed, requestId, start,
+                            operation, explicitOutcome, headers);
                     throw e;
                 }
             }
-
-            var control = costBudgetService.attempt(requestId);
-            AtomicReference<Long> recordedAttempt = new AtomicReference<>();
-            AtomicBoolean permitSucceeded = new AtomicBoolean(false);
-            long attemptStart = System.currentTimeMillis();
-            ForwardContext forwardContext = guard.buildForwardContext(
-                    tenant, candidate, effectiveBody, operation, planned.protocol());
-            try {
-                String response = timeLimiter.execute(control, () -> {
-                    costBudgetService.permit(ctx, candidate.getServiceId(), requestId, control);
-                    // permit 返回瞬间即标记 sent=true，立即更新归因服务确保任何后续异常与 attempt.serviceId 精确对齐。
-                    permitSucceeded.set(true);
-                    recordedAttempt.set(costBudgetService.recordUpstreamIntent(
-                            tenant.tenantId(), requestId, candidate.getServiceId(), candidate.getProvider(), operation));
-                    control.checkActive();
-                    String result = providerAdapter.forward(forwardContext);
-                    control.complete(UpstreamExecutionOutcome.COMPLETED);
-                    recordSynchronousEvidence(recordedAttempt.get(), requestId, candidate, operation, result);
-                    return result;
-                });
-                long e2eMs = Math.max(1L, System.currentTimeMillis() - attemptStart);
-                costBudgetService.finalizing(requestId);
-                circuitBreaker.recordSuccess(serviceIdStr);
-                recordTelemetrySuccess(candidate.getServiceId(), 0L, e2eMs);
-                return new AutoBlockingExecutionResult(
-                        candidate, candidateRateCtx, response, attemptIndex, plan.headersFor(planned, attemptIndex));
-            } catch (CostLimitExceededException e) {
-                control.complete(UpstreamExecutionOutcome.NOT_SENT);
-                if (isModelOnlyBudgetLimit(e)) {
-                    recordFailover("llm_budget");
-                    lastLocalRejection = e;
-                    continue;
-                }
-                costBudgetService.noteFailure(requestId, "BUDGET_CHECK", e.getErrorCode());
-                settleOrAbandonAfterBudgetRejection(ctx, tenant, plan, originalBody, operation, requestId, start,
-                        lastUpstreamService, lastUpstreamPlanned, lastUpstreamAttemptIndex, lastUpstreamFailure);
-                throw e;
-            } catch (CostBudgetUnavailableException e) {
-                control.complete(UpstreamExecutionOutcome.NOT_SENT);
-                costBudgetService.noteFailure(requestId, "BUDGET_CHECK", e.getErrorCode());
-                settleOrAbandonAfterBudgetRejection(ctx, tenant, plan, originalBody, operation, requestId, start,
-                        lastUpstreamService, lastUpstreamPlanned, lastUpstreamAttemptIndex, lastUpstreamFailure);
-                throw e;
-            } catch (UpstreamFailureException e) {
-                if (permitSucceeded.get()) {
-                    lastUpstreamService = candidate;
-                    lastUpstreamPlanned = planned;
-                    lastUpstreamAttemptIndex = attemptIndex;
-                }
-                control.complete(e.getExecutionOutcome());
-                costBudgetService.recordUpstreamRejection(recordedAttempt.get(), e.getExecutionOutcome());
-                if (e.getExecutionOutcome() == UpstreamExecutionOutcome.NOT_SENT
-                        && LlmForwardErrorCodeEnum.UPSTREAM_TIMEOUT.code().equals(e.getErrorCode())
-                        && !costBudgetService.hasUpstream(requestId)) {
-                    costBudgetService.noteFailure(requestId, "BUDGET_CHECK",
-                            new CostBudgetUnavailableException().getErrorCode());
-                    costBudgetService.abandon(ctx, requestId);
-                    throw new CostBudgetUnavailableException();
-                }
-                if (e.isUpstreamHealthFailure()) {
-                    circuitBreaker.recordFailure(serviceIdStr);
-                }
-                recordTelemetryFailure(candidate.getServiceId(), e);
-                lastUpstreamFailure = e;
-                if (UpstreamRetryPolicy.canRetry(operation, e)
-                        && !costBudgetService.blocksAmbiguousRetry(e.getExecutionOutcome())) {
-                    recordFailover("upstream_retryable");
-                    log.warn("[llm-routing] 候选模型可安全重试失败，尝试下一候选: requestId={}, serviceId={}, reason={}",
-                            requestId, candidate.getServiceId(), e.getMessage());
-                    continue;
-                }
-                RouteResponseHeaders headers = plan.headersFor(planned, attemptIndex);
-                usageAuditPublisher.publishFailureUsage(ctx, tenant, candidate, requestId, start, operation, e, headers);
-                usageAuditPublisher.publishAudit(ctx, tenant, candidate, originalBody, null, requestId, start,
-                        LlmAuditEvent.STATUS_FAIL, e.getErrorCode(), operation, headers);
-                throw e;
-            } catch (ClientException e) {
-                if (permitSucceeded.get()) {
-                    lastUpstreamService = candidate;
-                    lastUpstreamPlanned = planned;
-                    lastUpstreamAttemptIndex = attemptIndex;
-                }
-                control.complete(permitSucceeded.get()
-                        ? UpstreamExecutionOutcome.UNKNOWN : UpstreamExecutionOutcome.NOT_SENT);
-                costBudgetService.noteFailure(requestId, guard.failureStage(e), e.getErrorCode());
-                LlmServiceDO attributed = lastUpstreamService != null ? lastUpstreamService : candidate;
-                RouteResponseHeaders headers = lastUpstreamPlanned != null
-                        ? plan.headersFor(lastUpstreamPlanned, lastUpstreamAttemptIndex)
-                        : plan.headersFor(planned, attemptIndex);
-                UpstreamExecutionOutcome explicitOutcome = permitSucceeded.get()
-                        ? UpstreamExecutionOutcome.UNKNOWN
-                        : (lastUpstreamFailure != null ? lastUpstreamFailure.getExecutionOutcome() : null);
-                usageAuditPublisher.settleRejectedAttempt(ctx, tenant, attributed, requestId, start,
-                        operation, explicitOutcome, headers);
-                usageAuditPublisher.publishAudit(ctx, tenant, attributed, originalBody, null, requestId, start,
-                        LlmAuditEvent.STATUS_FAIL, e.getErrorCode(), operation, headers);
-                throw e;
-            } catch (RuntimeException e) {
-                if (permitSucceeded.get()) {
-                    lastUpstreamService = candidate;
-                    lastUpstreamPlanned = planned;
-                    lastUpstreamAttemptIndex = attemptIndex;
-                }
-                control.complete(permitSucceeded.get()
-                        ? UpstreamExecutionOutcome.UNKNOWN : UpstreamExecutionOutcome.NOT_SENT);
+        } catch (RuntimeException escaped) {
+            if (invocationStarted && !terminalHandled) {
+                boolean hasUpstream = costBudgetService.hasUpstream(requestId);
                 costBudgetService.noteFailure(requestId,
-                        costBudgetService.hasUpstream(requestId) ? "UPSTREAM" : "DISPATCH", guard.errorCode(e));
-                LlmServiceDO attributed = lastUpstreamService != null ? lastUpstreamService : candidate;
-                RouteResponseHeaders headers = lastUpstreamPlanned != null
-                        ? plan.headersFor(lastUpstreamPlanned, lastUpstreamAttemptIndex)
-                        : plan.headersFor(planned, attemptIndex);
-                UpstreamExecutionOutcome explicitOutcome = permitSucceeded.get()
-                        ? UpstreamExecutionOutcome.UNKNOWN
-                        : (lastUpstreamFailure != null ? lastUpstreamFailure.getExecutionOutcome() : null);
-                usageAuditPublisher.settleRejectedAttempt(ctx, tenant, attributed, requestId, start,
-                        operation, explicitOutcome, headers);
-                throw e;
+                        hasUpstream ? "UPSTREAM" : guard.failureStage(escaped), guard.errorCode(escaped));
+                if (hasUpstream) {
+                    LlmServiceDO attributed = lastUpstreamService != null
+                            ? lastUpstreamService
+                            : (currentCandidate != null ? currentCandidate : firstCandidate.service());
+                    RouteResponseHeaders headers = lastUpstreamPlanned != null
+                            ? plan.headersFor(lastUpstreamPlanned, lastUpstreamAttemptIndex)
+                            : (currentPlanned != null ? plan.headersFor(currentPlanned, currentAttemptIndex) : null);
+                    UpstreamExecutionOutcome explicitOutcome = lastUpstreamFailure != null
+                            ? lastUpstreamFailure.getExecutionOutcome() : UpstreamExecutionOutcome.UNKNOWN;
+                    usageAuditPublisher.settleRejectedAttempt(ctx, tenant, attributed, requestId, start,
+                            operation, explicitOutcome, headers);
+                    if (escaped instanceof ClientException clientEx) {
+                        usageAuditPublisher.publishAudit(ctx, tenant, attributed, originalBody, null, requestId, start,
+                                LlmAuditEvent.STATUS_FAIL, clientEx.getErrorCode(), operation, headers);
+                    }
+                } else {
+                    costBudgetService.abandon(ctx, requestId);
+                }
             }
+            throw escaped;
         }
 
         // 全部候选耗尽收尾：已有上游执行严格归因于 lastUpstreamService；否则若已建调用行则清理占位。

@@ -49,11 +49,19 @@ public class LlmForwardGuard {
     }
 
     public String requireModelAlias(String body) {
-        JSONObject json = JSON.parseObject(body);
-        if (json == null || !StringUtils.hasText(json.getString("model"))) {
+        if (!StringUtils.hasText(body)) {
             throw new ClientException(LlmForwardErrorCodeEnum.MODEL_NOT_FOUND);
         }
-        return json.getString("model");
+        JSONObject json;
+        try {
+            json = JSON.parseObject(body);
+        } catch (RuntimeException e) {
+            throw new ClientException("请求体不是合法 JSON 对象", LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED);
+        }
+        if (json == null || !(json.get("model") instanceof String model) || !StringUtils.hasText(model)) {
+            throw new ClientException(LlmForwardErrorCodeEnum.MODEL_NOT_FOUND);
+        }
+        return model;
     }
 
     /** 普通文本生成 API 的输出限额；未配置时保留原请求与上游默认行为。 */

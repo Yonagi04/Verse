@@ -248,75 +248,88 @@ public class LlmStreamForwardOrchestrator {
         rateLimiter.checkTenantAndKey(tenantKeyCtx);
 
         boolean invocationStarted = false;
+        boolean abandoned = false;
         RuntimeException lastLocalRejection = null;
         int limit = Math.min(plan.candidates().size(), Math.max(1, plan.policy().maxFailoverAttempts()));
 
-        for (int idx = 0; idx < limit; idx++) {
-            RoutingPlan.PlannedCandidate planned = plan.candidates().get(idx);
-            LlmServiceDO candidate = planned.service();
-            String serviceIdStr = String.valueOf(candidate.getServiceId());
-            int attemptIndex = idx + 1;
+        try {
+            for (int idx = 0; idx < limit; idx++) {
+                RoutingPlan.PlannedCandidate planned = plan.candidates().get(idx);
+                LlmServiceDO candidate = planned.service();
+                String serviceIdStr = String.valueOf(candidate.getServiceId());
+                int attemptIndex = idx + 1;
 
-            if (circuitBreaker.isOpen(serviceIdStr)) {
-                recordFailover("circuit_open");
-                lastLocalRejection = new UpstreamFailureException(
-                        LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN.message(),
-                        LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN, true, UpstreamExecutionOutcome.NOT_SENT);
-                continue;
-            }
-            RateLimitContext candidateRateCtx = guard.buildRateContext(ctx, tenant, candidate);
-            if (!rateLimiter.tryAcquireModel(candidate.getServiceId(),
-                    candidateRateCtx.getModelRpm(), candidateRateCtx.getModelTpm())) {
-                recordFailover("rate_limit");
-                lastLocalRejection = new ClientException(LlmForwardErrorCodeEnum.RATE_LIMIT_EXCEEDED);
-                continue;
-            }
-            String effectiveBody = guard.apiOutputBody(candidate, originalBody, operation);
-
-            if (!invocationStarted) {
-                try {
-                    costBudgetService.begin(ctx, candidate.getServiceId(), requestId,
-                            requestStartedAt, BudgetInvocationMode.STREAM);
-                    invocationStarted = true;
-                } catch (CostLimitExceededException e) {
-                    if (LlmBlockingExecutionPipeline.isModelOnlyBudgetLimit(e)) {
-                        recordFailover("llm_budget");
-                        lastLocalRejection = e;
-                        continue;
-                    }
-                    throw e;
-                }
-            }
-
-            try {
-                costBudgetService.prepareStream(ctx, candidate.getServiceId(), requestId);
-            } catch (CostLimitExceededException rejected) {
-                if (LlmBlockingExecutionPipeline.isModelOnlyBudgetLimit(rejected)) {
-                    // 状态仍在 Phase.PREPARING，严禁调 abandon 杀掉 requestId，直接切换下一候选。
-                    recordFailover("llm_budget");
-                    lastLocalRejection = rejected;
+                if (circuitBreaker.isOpen(serviceIdStr)) {
+                    recordFailover("circuit_open");
+                    lastLocalRejection = new UpstreamFailureException(
+                            LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN.message(),
+                            LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN, true, UpstreamExecutionOutcome.NOT_SENT);
                     continue;
                 }
-                costBudgetService.noteFailure(requestId, "BUDGET_CHECK", guard.errorCode(rejected));
-                costBudgetService.abandon(ctx, requestId);
-                throw rejected;
-            } catch (RuntimeException rejected) {
-                costBudgetService.noteFailure(requestId, "BUDGET_CHECK", guard.errorCode(rejected));
-                costBudgetService.abandon(ctx, requestId);
-                throw rejected;
-            }
+                RateLimitContext candidateRateCtx = guard.buildRateContext(ctx, tenant, candidate);
+                if (!rateLimiter.tryAcquireModel(candidate.getServiceId(),
+                        candidateRateCtx.getModelRpm(), candidateRateCtx.getModelTpm())) {
+                    recordFailover("rate_limit");
+                    lastLocalRejection = new ClientException(LlmForwardErrorCodeEnum.RATE_LIMIT_EXCEEDED);
+                    continue;
+                }
+                // 先完成输出限额校验与上游密钥解密，避免 begin/prepareStream 后因本地准备异常留下悬空调用行。
+                String effectiveBody = guard.apiOutputBody(candidate, originalBody, operation);
+                ForwardContext forwardContext = operation == ModelOperation.RESPONSES
+                        ? guard.buildForwardContext(candidate, effectiveBody, ModelOperation.RESPONSES, planned.protocol())
+                        : guard.buildForwardContext(tenant, candidate, effectiveBody,
+                        ModelOperation.CHAT_COMPLETIONS, planned.protocol());
 
-            RouteResponseHeaders routeHeaders = plan.headersFor(planned, attemptIndex);
-            ForwardContext forwardContext = operation == ModelOperation.RESPONSES
-                    ? guard.buildForwardContext(candidate, effectiveBody, ModelOperation.RESPONSES, planned.protocol())
-                    : guard.buildForwardContext(tenant, candidate, effectiveBody,
-                    ModelOperation.CHAT_COMPLETIONS, planned.protocol());
-            Flux<ServerSentEvent<String>> flux = operation == ModelOperation.RESPONSES
-                    ? buildResponsesFlux(ctx, tenant, candidate, candidateRateCtx, forwardContext,
-                    effectiveBody, requestId, requestStartedAt, plan, routeHeaders)
-                    : buildChatFlux(ctx, tenant, candidate, candidateRateCtx, forwardContext,
-                    effectiveBody, requestId, requestStartedAt, InvocationSource.API_KEY, plan, routeHeaders);
-            return new StreamForwardResult(flux, routeHeaders);
+                if (!invocationStarted) {
+                    try {
+                        costBudgetService.begin(ctx, candidate.getServiceId(), requestId,
+                                requestStartedAt, BudgetInvocationMode.STREAM);
+                        invocationStarted = true;
+                    } catch (CostLimitExceededException e) {
+                        if (LlmBlockingExecutionPipeline.isModelOnlyBudgetLimit(e)) {
+                            recordFailover("llm_budget");
+                            lastLocalRejection = e;
+                            continue;
+                        }
+                        throw e;
+                    }
+                }
+
+                try {
+                    costBudgetService.prepareStream(ctx, candidate.getServiceId(), requestId);
+                } catch (CostLimitExceededException rejected) {
+                    if (LlmBlockingExecutionPipeline.isModelOnlyBudgetLimit(rejected)) {
+                        // 状态仍在 Phase.PREPARING，严禁调 abandon 杀掉 requestId，直接切换下一候选。
+                        recordFailover("llm_budget");
+                        lastLocalRejection = rejected;
+                        continue;
+                    }
+                    abandoned = true;
+                    costBudgetService.noteFailure(requestId, "BUDGET_CHECK", guard.errorCode(rejected));
+                    costBudgetService.abandon(ctx, requestId);
+                    throw rejected;
+                } catch (RuntimeException rejected) {
+                    abandoned = true;
+                    costBudgetService.noteFailure(requestId, "BUDGET_CHECK", guard.errorCode(rejected));
+                    costBudgetService.abandon(ctx, requestId);
+                    throw rejected;
+                }
+
+                RouteResponseHeaders routeHeaders = plan.headersFor(planned, attemptIndex);
+                Flux<ServerSentEvent<String>> flux = operation == ModelOperation.RESPONSES
+                        ? buildResponsesFlux(ctx, tenant, candidate, candidateRateCtx, forwardContext,
+                        effectiveBody, requestId, requestStartedAt, plan, routeHeaders)
+                        : buildChatFlux(ctx, tenant, candidate, candidateRateCtx, forwardContext,
+                        effectiveBody, requestId, requestStartedAt, InvocationSource.API_KEY, plan, routeHeaders);
+                return new StreamForwardResult(flux, routeHeaders);
+            }
+        } catch (RuntimeException escaped) {
+            if (invocationStarted && !abandoned) {
+                abandoned = true;
+                costBudgetService.noteFailure(requestId, guard.failureStage(escaped), guard.errorCode(escaped));
+                costBudgetService.abandon(ctx, requestId);
+            }
+            throw escaped;
         }
 
         if (invocationStarted) {

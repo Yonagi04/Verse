@@ -29,6 +29,7 @@ import java.util.Set;
  * @param codeSignalScore               代码/调试特征分（0~100）
  * @param reasoningSignalScore          推理/数学/架构特征分（0~100）
  * @param explicitReasoningEffort       是否显式请求了中/高强度推理（{@code reasoning_effort} / {@code reasoning.effort}）
+ * @param chatProtocolFacts             Chat 原生协议适配器 1:1 前置兼容事实集合
  */
 public record RequestProfile(
         /** 客户端操作。 */
@@ -74,22 +75,64 @@ public record RequestProfile(
         /** 深度推理特征分（0~100）。 */
         int reasoningSignalScore,
         /** 是否显式请求中/高推理力度。 */
-        boolean explicitReasoningEffort
+        boolean explicitReasoningEffort,
+        /** Chat 原生协议适配器 1:1 前置兼容事实集合。 */
+        ChatProtocolFacts chatProtocolFacts
 ) {
 
-    /** {@code tool_choice} 字段形态分类。 */
+    public RequestProfile {
+        if (chatProtocolFacts == null) {
+            chatProtocolFacts = ChatProtocolFacts.EMPTY;
+        }
+    }
+
+    /** {@code tool_choice} 字段形态分类（与原生适配器严格区分大小写与显式 null）。 */
     public enum ToolChoiceKind {
-        /** 未传 {@code tool_choice}。 */
+        /** 请求体未包含 {@code tool_choice} 键。 */
         ABSENT,
-        /** 字符串 {@code "auto"}。 */
+        /** 精确小写字符串 {@code "auto"}。 */
         AUTO,
-        /** 字符串 {@code "none"}。 */
+        /** 精确小写字符串 {@code "none"}。 */
         NONE,
-        /** 字符串 {@code "required"}。 */
+        /** 精确小写字符串 {@code "required"}。 */
         REQUIRED,
         /** 指定具体工具的对象形态，如 {@code {"type":"function","function":{"name":"..."}}}。 */
         SPECIFIC_OBJECT,
-        /** 其他非标准形态。 */
+        /** 其他非标准形态（包含显式 {@code null}、非精确小写如 {@code "AUTO"} 等）。 */
         OTHER
+    }
+
+    /**
+     * Chat Completions 原生协议适配器的 1:1 结构兼容事实集合。
+     */
+    public record ChatProtocolFacts(
+            /** {@code messages} 键缺失或值为 {@code null}。 */
+            boolean messagesMissingOrNull,
+            /** {@code messages} 为空数组 {@code []}。 */
+            boolean messagesEmpty,
+            /** {@code messages} 中存在非 JSON 对象元素。 */
+            boolean hasNonObjectMessage,
+            /** 存在缺少 {@code role} 或 {@code role} 非字符串的消息。 */
+            boolean hasMissingMessageRole,
+            /** 存在违反角色级字段白名单的消息（如 user 带 tool_calls、assistant 带 tool_call_id）。 */
+            boolean hasRoleDisallowedMessageKeys,
+            /** 存在必填文本正文消息缺失 {@code content} 或 {@code content == null}。 */
+            boolean hasMissingOrNullRequiredContent,
+            /** 存在 {@code assistant} 消息同时带 {@code tool_calls} 与空字符串 {@code content: ""}。 */
+            boolean hasEmptyContentWithToolCalls,
+            /** 存在 {@code assistant} 消息带空 {@code tool_calls: []} 且 {@code content == null}。 */
+            boolean hasEmptyAssistantBlocks,
+            /** 存在 {@code tools} 元素非对象、{@code type != "function"} 或缺少 {@code function} 对象。 */
+            boolean hasMalformedToolDefinition,
+            /** 存在 {@code tool_calls} 元素非对象、{@code type != "function"} 或缺少 {@code function} 对象。 */
+            boolean hasMalformedToolCall,
+            /** 存在 {@code tools[].function.parameters} 缺失或非 JSON 对象。 */
+            boolean hasNonObjectOrMissingToolParameters,
+            /** 存在超出原生适配器数值类型或范围限制的参数（如 {@code max_tokens > Integer.MAX_VALUE} 或非数值采样参数）。 */
+            boolean hasUnsupportedNumericParams
+    ) {
+        /** 无异常事实的默认空快照（用于 Responses 模式或单测构造）。 */
+        public static final ChatProtocolFacts EMPTY = new ChatProtocolFacts(
+                false, false, false, false, false, false, false, false, false, false, false, false);
     }
 }

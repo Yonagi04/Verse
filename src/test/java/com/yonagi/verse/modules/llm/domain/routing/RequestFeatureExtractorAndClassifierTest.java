@@ -139,11 +139,44 @@ class RequestFeatureExtractorAndClassifierTest {
                 0,
                 0,
                 0,
-                false);
+                false,
+                RequestProfile.ChatProtocolFacts.EMPTY);
         ComplexityAssessment assessment = classifier.classify(boundaryProfile);
         assertTrue(assessment.escalated());
         assertEquals(ComplexityTier.L2_MODERATE, assessment.tier());
         assertTrue(assessment.confidence() < 0.65D);
+    }
+
+    @Test
+    void rejectsMalformedFieldTypesWithClientExceptionInsteadOfFastjsonException() {
+        String[] malformedChatBodies = {
+                "{\"model\":\"auto\",\"stream\":\"yes\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "{\"model\":\"auto\",\"messages\":\"hi\"}",
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"assistant\",\"tool_calls\":\"bad\"}]}",
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"type\":\"function\",\"function\":\"bad\"}]}]}",
+                "{\"model\":\"auto\",\"tools\":\"none\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "{\"model\":\"auto\",\"tools\":[{\"type\":\"function\",\"function\":\"bad\"}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "{\"model\":\"auto\",\"response_format\":\"json_object\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        };
+        for (String body : malformedChatBodies) {
+            ClientException ex = assertThrows(ClientException.class,
+                    () -> extractor.extract(body, ModelOperation.CHAT_COMPLETIONS),
+                    "Malformed chat payload should raise 400 ClientException: " + body);
+            assertEquals(LlmForwardErrorCodeEnum.ROUTE_PARAM_INVALID.code(), ex.getErrorCode());
+        }
+
+        String[] malformedResponsesBodies = {
+                "{\"model\":\"auto\",\"reasoning\":true,\"input\":\"hi\"}",
+                "{\"model\":\"auto\",\"text\":\"plain\",\"input\":\"hi\"}",
+                "{\"model\":\"auto\",\"text\":{\"format\":\"json_object\"},\"input\":\"hi\"}",
+                "{\"model\":\"auto\",\"tools\":{},\"input\":\"hi\"}"
+        };
+        for (String body : malformedResponsesBodies) {
+            ClientException ex = assertThrows(ClientException.class,
+                    () -> extractor.extract(body, ModelOperation.RESPONSES),
+                    "Malformed responses payload should raise 400 ClientException: " + body);
+            assertEquals(LlmForwardErrorCodeEnum.ROUTE_PARAM_INVALID.code(), ex.getErrorCode());
+        }
     }
 
     @Test

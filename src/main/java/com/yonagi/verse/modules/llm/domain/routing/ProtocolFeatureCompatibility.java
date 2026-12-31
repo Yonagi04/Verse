@@ -12,8 +12,8 @@ import java.util.Set;
  *
  * <p>与 {@code AnthropicChatAdapter}、{@code GeminiChatAdapter}、{@code BedrockChatAdapter}、
  * {@code OllamaChatAdapter}、{@code AzureChatAdapter}、{@code AzureJsonOperationAdapter} 及
- * {@code OpenAiCompatibleAdapter} 的字段白名单保持严格一致，避免路由命中后在适配器内抛出
- * {@code A000807 CAPABILITY_UNSUPPORTED}。</p>
+ * {@code OpenAiCompatibleAdapter} 的真实前置条件保持 1:1 严格一致，避免路由命中后在适配器内抛出
+ * {@code A000807 CAPABILITY_UNSUPPORTED} 中断故障转移。</p>
  */
 public final class ProtocolFeatureCompatibility {
 
@@ -58,8 +58,9 @@ public final class ProtocolFeatureCompatibility {
             return null;
         }
         return switch (protocol) {
-            case OPENAI_COMPAT, AZURE_OPENAI_V1 -> null;
-            case AZURE_OPENAI_DEPLOYMENT -> checkAzureDeploymentSettings(providerSettings);
+            case OPENAI_COMPAT -> null;
+            case AZURE_OPENAI_V1 -> checkAzureV1(profile);
+            case AZURE_OPENAI_DEPLOYMENT -> checkAzureDeploymentSettings(providerSettings, profile);
             case ANTHROPIC_MESSAGES -> checkAnthropic(profile);
             case GEMINI_GENERATE_CONTENT -> checkGemini(profile);
             case BEDROCK_CONVERSE -> checkBedrock(providerSettings, profile);
@@ -68,51 +69,85 @@ public final class ProtocolFeatureCompatibility {
         };
     }
 
-    private static String checkAzureDeploymentSettings(String providerSettings) {
+    private static String checkAzureV1(RequestProfile profile) {
+        if (profile.chatProtocolFacts().messagesMissingOrNull()) {
+            return "AZURE_MESSAGES_MISSING";
+        }
+        return null;
+    }
+
+    private static String checkAzureDeploymentSettings(String providerSettings, RequestProfile profile) {
         JSONObject settings = parseSettings(providerSettings);
         if (settings == null || isBlank(settings.getString("deployment"))
                 || isBlank(settings.getString("apiVersion"))) {
             return "AZURE_DEPLOYMENT_SETTINGS_INCOMPLETE";
         }
+        if (profile.chatProtocolFacts().messagesMissingOrNull()) {
+            return "AZURE_MESSAGES_MISSING";
+        }
         return null;
     }
 
     private static String checkAnthropic(RequestProfile profile) {
+        RequestProfile.ChatProtocolFacts facts = profile.chatProtocolFacts();
         if (!ANTHROPIC_TOP_KEYS.containsAll(profile.topLevelKeys())) {
             return "ANTHROPIC_UNSUPPORTED_FIELDS";
         }
         if (profile.hasMultimodalContent()) {
             return "ANTHROPIC_MULTIMODAL_UNSUPPORTED";
         }
-        if (!NATIVE_ROLES.containsAll(profile.messageRoles())
-                || !NATIVE_MSG_KEYS.containsAll(profile.messageKeys())) {
+        if (facts.messagesMissingOrNull()
+                || facts.hasNonObjectMessage()
+                || facts.hasMissingMessageRole()
+                || !NATIVE_ROLES.containsAll(profile.messageRoles())
+                || !NATIVE_MSG_KEYS.containsAll(profile.messageKeys())
+                || facts.hasRoleDisallowedMessageKeys()) {
             return "ANTHROPIC_MESSAGE_SHAPE_UNSUPPORTED";
         }
-        if (profile.hasInvalidToolCallArguments()) {
+        if (facts.hasMissingOrNullRequiredContent() || facts.hasEmptyContentWithToolCalls()) {
+            return "ANTHROPIC_CONTENT_UNSUPPORTED";
+        }
+        if (facts.hasMalformedToolDefinition()
+                || facts.hasMalformedToolCall()
+                || profile.hasInvalidToolCallArguments()) {
             return "ANTHROPIC_INVALID_TOOL_ARGUMENTS";
         }
         if (profile.toolChoiceKind() == RequestProfile.ToolChoiceKind.SPECIFIC_OBJECT
                 || profile.toolChoiceKind() == RequestProfile.ToolChoiceKind.OTHER) {
             return "ANTHROPIC_TOOL_CHOICE_UNSUPPORTED";
         }
+        if (facts.hasUnsupportedNumericParams()) {
+            return "ANTHROPIC_NUMERIC_PARAM_UNSUPPORTED";
+        }
         return null;
     }
 
     private static String checkGemini(RequestProfile profile) {
+        RequestProfile.ChatProtocolFacts facts = profile.chatProtocolFacts();
         if (!GEMINI_TOP_KEYS.containsAll(profile.topLevelKeys())) {
             return "GEMINI_UNSUPPORTED_FIELDS";
         }
         if (profile.hasMultimodalContent()) {
             return "GEMINI_MULTIMODAL_UNSUPPORTED";
         }
-        if (profile.hasEmptyNonToolMessageContent()) {
+        if (profile.hasEmptyNonToolMessageContent()
+                || facts.hasEmptyContentWithToolCalls()
+                || facts.hasMissingOrNullRequiredContent()
+                || facts.hasEmptyAssistantBlocks()) {
             return "GEMINI_EMPTY_CONTENT_UNSUPPORTED";
         }
-        if (!NATIVE_ROLES.containsAll(profile.messageRoles())
-                || !NATIVE_MSG_KEYS.containsAll(profile.messageKeys())) {
+        if (facts.messagesMissingOrNull()
+                || facts.hasNonObjectMessage()
+                || facts.hasMissingMessageRole()
+                || !NATIVE_ROLES.containsAll(profile.messageRoles())
+                || !NATIVE_MSG_KEYS.containsAll(profile.messageKeys())
+                || facts.hasRoleDisallowedMessageKeys()) {
             return "GEMINI_MESSAGE_SHAPE_UNSUPPORTED";
         }
-        if (profile.hasInvalidToolCallArguments() || profile.hasUnmatchedToolCallId()) {
+        if (facts.hasMalformedToolDefinition()
+                || facts.hasMalformedToolCall()
+                || profile.hasInvalidToolCallArguments()
+                || profile.hasUnmatchedToolCallId()) {
             return "GEMINI_TOOL_HISTORY_UNSUPPORTED";
         }
         if (profile.toolChoiceKind() != RequestProfile.ToolChoiceKind.ABSENT) {
@@ -122,6 +157,7 @@ public final class ProtocolFeatureCompatibility {
     }
 
     private static String checkBedrock(String providerSettings, RequestProfile profile) {
+        RequestProfile.ChatProtocolFacts facts = profile.chatProtocolFacts();
         JSONObject settings = parseSettings(providerSettings);
         if (settings == null || isBlank(settings.getString("region"))) {
             return "BEDROCK_REGION_MISSING";
@@ -132,11 +168,22 @@ public final class ProtocolFeatureCompatibility {
         if (profile.hasMultimodalContent()) {
             return "BEDROCK_MULTIMODAL_UNSUPPORTED";
         }
-        if (!NATIVE_ROLES.containsAll(profile.messageRoles())
-                || !NATIVE_MSG_KEYS.containsAll(profile.messageKeys())) {
+        if (facts.messagesMissingOrNull()
+                || facts.messagesEmpty()
+                || facts.hasNonObjectMessage()
+                || facts.hasMissingMessageRole()
+                || !NATIVE_ROLES.containsAll(profile.messageRoles())
+                || !NATIVE_MSG_KEYS.containsAll(profile.messageKeys())
+                || facts.hasRoleDisallowedMessageKeys()
+                || facts.hasMissingOrNullRequiredContent()
+                || facts.hasEmptyAssistantBlocks()) {
             return "BEDROCK_MESSAGE_SHAPE_UNSUPPORTED";
         }
-        if (profile.hasInvalidToolCallArguments() || profile.hasMissingToolParameters()) {
+        if (facts.hasMalformedToolDefinition()
+                || facts.hasMalformedToolCall()
+                || profile.hasInvalidToolCallArguments()
+                || profile.hasMissingToolParameters()
+                || facts.hasNonObjectOrMissingToolParameters()) {
             return "BEDROCK_TOOL_SCHEMA_UNSUPPORTED";
         }
         if (profile.hasNonStringOrArrayStop()) {
@@ -146,17 +193,24 @@ public final class ProtocolFeatureCompatibility {
                 && profile.toolChoiceKind() != RequestProfile.ToolChoiceKind.AUTO) {
             return "BEDROCK_TOOL_CHOICE_UNSUPPORTED";
         }
+        if (facts.hasUnsupportedNumericParams()) {
+            return "BEDROCK_NUMERIC_PARAM_UNSUPPORTED";
+        }
         return null;
     }
 
     private static String checkOllama(RequestProfile profile) {
+        RequestProfile.ChatProtocolFacts facts = profile.chatProtocolFacts();
         if (!OLLAMA_TOP_KEYS.containsAll(profile.topLevelKeys())) {
             return "OLLAMA_UNSUPPORTED_FIELDS";
         }
         if (profile.hasMultimodalContent() || profile.toolCount() > 0 || profile.hasToolRoleHistory()) {
             return "OLLAMA_TOOLS_OR_MULTIMODAL_UNSUPPORTED";
         }
-        if (!OLLAMA_MSG_KEYS.containsAll(profile.messageKeys())) {
+        if (facts.messagesMissingOrNull()
+                || facts.hasNonObjectMessage()
+                || !OLLAMA_MSG_KEYS.containsAll(profile.messageKeys())
+                || facts.hasMissingOrNullRequiredContent()) {
             return "OLLAMA_MESSAGE_SHAPE_UNSUPPORTED";
         }
         return null;

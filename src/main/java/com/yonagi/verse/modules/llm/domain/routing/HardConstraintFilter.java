@@ -103,8 +103,9 @@ public class HardConstraintFilter {
             long effectiveOutputReserve = profile.requestedMaxOutputTokens() != null
                     ? profile.requestedMaxOutputTokens()
                     : Math.min(outputReserve, candidate.contextWindow() / 2L);
-            long requiredTokens = profile.estimatedInputTokens() + effectiveOutputReserve;
-            if (requiredTokens > effectiveWindow) {
+            // 无符号/防溢出比较：避免客户端传入接近 Long.MAX_VALUE 的 max_tokens 触发有符号加法溢出绕过约束。
+            if (effectiveOutputReserve > effectiveWindow
+                    || profile.estimatedInputTokens() > effectiveWindow - effectiveOutputReserve) {
                 return "CONTEXT_WINDOW_INSUFFICIENT";
             }
         }

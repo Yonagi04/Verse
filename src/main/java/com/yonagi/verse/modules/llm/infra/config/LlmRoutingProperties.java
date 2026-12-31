@@ -48,6 +48,8 @@ public class LlmRoutingProperties {
         private long syncDelayMs = 3000L;
         /** 单次同步最多刷新的活跃服务数上限。 */
         private int syncBatchLimit = 500;
+        /** 本地遥测与远端快照缓存最大跟踪服务数上限。 */
+        private int maxTrackedServices = 10_000;
         /** 上游 429 被动冷却时长（秒）。 */
         private int rateLimitCooldownSeconds = 20;
         /** 上游 401/403 凭证异常冷却时长（秒）。 */

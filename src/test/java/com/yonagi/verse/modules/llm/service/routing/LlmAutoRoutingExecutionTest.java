@@ -87,6 +87,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -272,6 +273,104 @@ class LlmAutoRoutingExecutionTest {
     }
 
     @Test
+    void streamAutoAbandonsOrNeverBeginsWhenForwardContextBuildFails() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        when(tenantAccess.requireActiveTenant(10L)).thenReturn(tenant);
+
+        AesUtil failingAes = mock(AesUtil.class);
+        when(failingAes.decrypt("bad-cipher")).thenThrow(new IllegalStateException("corrupted key"));
+        when(failingAes.decrypt("ok-cipher")).thenReturn("sk-ok");
+        LlmForwardGuard customGuard = new LlmForwardGuard(tenantAccess, failingAes, rateLimiter);
+
+        LlmServiceDO badM1 = service(211L, "stream-bad-m1", 512L);
+        badM1.setApiKey("bad-cipher");
+        LlmServiceDO okM1 = service(212L, "stream-ok-m1", 512L);
+        okM1.setApiKey("ok-cipher");
+        LlmServiceDO badM2 = service(213L, "stream-bad-m2", 512L);
+        badM2.setApiKey("bad-cipher");
+
+        SmartModelRouter mockRouter = mock(SmartModelRouter.class);
+        LlmStreamForwardOrchestrator streamOrch = new LlmStreamForwardOrchestrator(
+                modelResolver, providerAdapter, mock(LlmServiceMapper.class),
+                rateLimiter, circuitBreaker, new UsageNormalizerRegistry(List.of()),
+                budgets, new LlmUpstreamProperties(), customGuard, publisher);
+        streamOrch.setSmartModelRouter(mockRouter);
+
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+
+        // 1. 候选 1 密钥解密失败 -> 在 begin 之前失败，零预算占位泄露
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.CHAT_COMPLETIONS), anyString(),
+                eq("auto"), eq(RouteRequestOptions.EMPTY), any(), eq(false)))
+                .thenReturn(buildPlan(List.of(badM1), 2));
+        assertThrows(IllegalStateException.class, () -> streamOrch.chatCompletionStreamWithHeaders(
+                ctx, "{\"model\":\"auto\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                RouteRequestOptions.EMPTY, "req-stream-bad1", Instant.now()));
+        verify(budgets, never()).begin(any(), anyLong(), eq("req-stream-bad1"), any(), any());
+
+        // 2. 候选 1 begin 成功且 prepareStream 命中单模型 LLM 预算 -> 切候选 2 后密钥解密失败，必须执行 noteFailure + abandon
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.CHAT_COMPLETIONS), anyString(),
+                eq("auto"), eq(RouteRequestOptions.EMPTY), any(), eq(false)))
+                .thenReturn(buildPlan(List.of(okM1, badM2), 2));
+        doThrow(budgetException("LLM")).when(budgets).prepareStream(ctx, 212L, "req-stream-bad2");
+        assertThrows(IllegalStateException.class, () -> streamOrch.chatCompletionStreamWithHeaders(
+                ctx, "{\"model\":\"auto\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                RouteRequestOptions.EMPTY, "req-stream-bad2", Instant.now()));
+        verify(budgets).noteFailure(eq("req-stream-bad2"), anyString(), anyString());
+        verify(budgets).abandon(ctx, "req-stream-bad2");
+    }
+
+    @Test
+    void syncAutoSettlesOrAbandonsWhenFailoverCandidatePreparationThrowsOutsideInnerTry() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+
+        AesUtil failingAes = mock(AesUtil.class);
+        when(failingAes.decrypt("ok-cipher")).thenReturn("sk-ok");
+        when(failingAes.decrypt("bad-cipher")).thenThrow(new IllegalStateException("corrupted key"));
+        LlmForwardGuard customGuard = new LlmForwardGuard(tenantAccess, failingAes, rateLimiter);
+        LlmBlockingExecutionPipeline customPipeline = new LlmBlockingExecutionPipeline(
+                modelResolver, providerAdapter, rateLimiter, circuitBreaker,
+                mock(FallbackExecutor.class), timeLimiter,
+                new UsageNormalizerRegistry(List.of()), budgets, new LlmUpstreamProperties(), customGuard, publisher);
+
+        LlmServiceDO m1 = service(301L, "sync-m1", 512L);
+        m1.setApiKey("ok-cipher");
+        LlmServiceDO m2Bad = service(302L, "sync-m2-bad", 512L);
+        m2Bad.setApiKey("bad-cipher");
+
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+
+        // 1. 候选 1 已有上游可重试失败(hasUpstream=true) -> 切候选 2 密文解密失败时，必须归因 m1 执行 settleRejectedAttempt
+        UpstreamAttemptControl ctrl1 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-sync-esc-up")).thenReturn(ctrl1);
+        when(budgets.hasUpstream("req-sync-esc-up")).thenReturn(true);
+        doThrow(new UpstreamFailureException("conn refused", LlmForwardErrorCodeEnum.UPSTREAM_ERROR,
+                true, UpstreamExecutionOutcome.NOT_SENT, true, 503, null))
+                .when(providerAdapter).forward(any());
+        assertThrows(IllegalStateException.class, () -> customPipeline.executeAutoCandidates(
+                ctx, tenant, buildPlan(List.of(m1, m2Bad), 2),
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-sync-esc-up", Instant.EPOCH));
+        verify(budgets).noteFailure(eq("req-sync-esc-up"), eq("UPSTREAM"), anyString());
+        verify(publisher).settleRejectedAttempt(eq(ctx), eq(tenant), eq(m1), eq("req-sync-esc-up"),
+                anyLong(), eq(ModelOperation.CHAT_COMPLETIONS), eq(UpstreamExecutionOutcome.NOT_SENT), any());
+
+        // 2. 候选 1 仅 begin 成功、permit 命中单模型 LLM 预算(hasUpstream=false) -> 切候选 2 密文解密失败，必须 abandon
+        UpstreamAttemptControl ctrl2 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-sync-esc-no-up")).thenReturn(ctrl2);
+        when(budgets.hasUpstream("req-sync-esc-no-up")).thenReturn(false);
+        doThrow(budgetException("LLM")).when(budgets).permit(ctx, 301L, "req-sync-esc-no-up", ctrl2);
+        assertThrows(IllegalStateException.class, () -> customPipeline.executeAutoCandidates(
+                ctx, tenant, buildPlan(List.of(m1, m2Bad), 2),
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-sync-esc-no-up", Instant.EPOCH));
+        verify(budgets).abandon(ctx, "req-sync-esc-no-up");
+    }
+
+    @Test
     void mediaOrchestratorRejectsAutoAliasWithA000807() {
         UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
         when(tenantAccess.requireActiveTenant(10L)).thenReturn(standardTenant());
@@ -380,23 +479,46 @@ class LlmAutoRoutingExecutionTest {
         tracker.recordFailure(5L, err500);
         assertTrue(tracker.snapshot(5L).cooldownRemainingMs() > 0L);
 
-        // Redis 批量刷新与读取容错降级
+        // Redis Lua 原子合并刷新 + Pipeline 批量拉取 + 远端纯失败/冷却不被忽略 + 本地缓存有界
         org.springframework.data.redis.core.StringRedisTemplate redis =
                 mock(org.springframework.data.redis.core.StringRedisTemplate.class);
-        @SuppressWarnings("unchecked")
-        org.springframework.data.redis.core.HashOperations<String, Object, Object> hashOps =
-                mock(org.springframework.data.redis.core.HashOperations.class);
-        when(redis.opsForHash()).thenReturn(hashOps);
-        when(hashOps.entries(anyString())).thenReturn(Map.of(
-                "ttft", "300", "e2e", "900", "samples", "20", "sr", "0.95",
-                "cdUntil", "0", "lastCdEnd", "0",
-                "updatedAt", String.valueOf(System.currentTimeMillis())));
+        long now = System.currentTimeMillis();
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), anyList(), any(Object[].class)))
+                .thenReturn(List.of("100", "400", "1", "0", "1.0", "0", "0", String.valueOf(now)));
+        when(redis.executePipelined(any(org.springframework.data.redis.core.SessionCallback.class)))
+                .thenReturn(List.of(
+                        Map.of("ttft", "300", "e2e", "900", "succ", "20", "fail", "0", "samples", "20",
+                                "sr", "1.0", "cdUntil", "0", "lastCdEnd", "0", "updatedAt", String.valueOf(now)),
+                        Map.of("ttft", "0", "e2e", "0", "succ", "0", "fail", "10", "samples", "0",
+                                "sr", "0.0", "cdUntil", String.valueOf(now + 15_000L),
+                                "lastCdEnd", String.valueOf(now + 15_000L), "updatedAt", String.valueOf(now))
+                ));
         ModelRuntimeMetricsTracker clusterTracker = new ModelRuntimeMetricsTracker(new LlmRoutingProperties(), redis);
         clusterTracker.recordSuccess(6L, 100L, 400L);
         clusterTracker.flushDirtyMetricsToRedis();
-        verify(hashOps).putAll(anyString(), any());
-        assertEquals(20L, clusterTracker.snapshot(7L).samples());
-        assertEquals(300D, clusterTracker.snapshot(7L).ewmaTtftMs());
+        verify(redis, times(1)).execute(any(org.springframework.data.redis.core.script.RedisScript.class), anyList(), any(Object[].class));
+
+        // 单次 snapshotBatch 触发 1 次 Pipeline，且同时正确吸收纯失败远端实例的 0% 成功率与冷却时间
+        clusterTracker.recordSuccess(8L, 100L, 300L); // 本地有 1 次成功，但远端有 10 次失败 + 15s 冷却
+        Map<Long, ModelRuntimeMetricsTracker.TelemetryView> batch = clusterTracker.snapshotBatch(List.of(7L, 8L));
+        verify(redis, times(1)).executePipelined(any(org.springframework.data.redis.core.SessionCallback.class));
+        assertEquals(20L, batch.get(7L).samples());
+        assertEquals(300D, batch.get(7L).ewmaTtftMs());
+        assertTrue(batch.get(8L).cooldownRemainingMs() > 0L, "远端冷却状态必须合并生效");
+        assertTrue(batch.get(8L).successRate() < 0.2D, "远端纯失败实例必须拉低聚合成功率而非被忽略");
+        // 2s 内二次批量读取命中本地远端缓存，零额外 Redis 往返
+        clusterTracker.snapshotBatch(List.of(7L, 8L));
+        verify(redis, times(1)).executePipelined(any(org.springframework.data.redis.core.SessionCallback.class));
+
+        // 验证本地状态缓存严格有界（不超过配置的 maxTrackedServices）
+        LlmRoutingProperties boundedProps = new LlmRoutingProperties();
+        boundedProps.getTelemetry().setMaxTrackedServices(100);
+        ModelRuntimeMetricsTracker boundedTracker = new ModelRuntimeMetricsTracker(boundedProps, null);
+        for (long sid = 1L; sid <= 200L; sid++) {
+            boundedTracker.recordSuccess(sid, 10L, 50L);
+        }
+        boundedTracker.flushDirtyMetricsToRedis();
+        assertTrue(boundedTracker.localTrackedCount() <= 100L);
     }
 
     @Test

@@ -202,6 +202,103 @@ class ProtocolAndHardConstraintFilterTest {
                 ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.OPENROUTER_RERANK, null, requiredToolChoice));
     }
 
+    @Test
+    void contextWindowConstraintDoesNotOverflowOnMaxLongTokens() {
+        TenantPlanEntitlement standard = TenantPlanPolicy.resolve("TEAM", TenantPlanTier.STANDARD);
+        RequestProfile hugeMaxTokens = extractor.extract(
+                "{\"model\":\"auto\",\"max_tokens\":9223372036854775807,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        ComplexityAssessment assessment = new ComplexityAssessment(
+                ComplexityTier.L1_SIMPLE, TaskDomain.GENERAL, 10, 0.90D, false);
+
+        // 候选未配置 maxOutputTokens 但配置了 contextWindow -> 绝不能因有符号 long 溢出绕过检查
+        RouteCandidateDescriptor unconfiguredMaxOut = candidate(11L, "no-max-out",
+                UpstreamProtocol.OPENAI_COMPAT, 128_000L, null, Set.of(), true);
+        HardConstraintFilter.FilterOutcome outcome = filter.filter(
+                List.of(unconfiguredMaxOut), Map.of(), hugeMaxTokens, assessment, standard, 0.92D);
+        assertTrue(outcome.qualified().isEmpty());
+        assertTrue(outcome.rejected().stream()
+                .anyMatch(r -> r.serviceId().equals(11L) && "CONTEXT_WINDOW_INSUFFICIENT".equals(r.reason())));
+    }
+
+    @Test
+    void protocolCompatibilityMatchesNativeAdapterEdgePreconditionsOneToOne() {
+        // 1. assistant 同时带 content="" 与 tool_calls（OpenAI SDK 常见形态）-> Anthropic 与 Gemini 均拒绝，OpenAI 放行
+        RequestProfile emptyContentWithToolCalls = extractor.extract(
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"assistant\",\"content\":\"\","
+                        + "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.OPENAI_COMPAT, null, emptyContentWithToolCalls));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.ANTHROPIC_MESSAGES, null, emptyContentWithToolCalls));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.GEMINI_GENERATE_CONTENT, null, emptyContentWithToolCalls));
+
+        // 2. assistant 带 content=null + 非空 tool_calls -> Anthropic/Gemini/Bedrock 放行
+        RequestProfile nullContentWithToolCalls = extractor.extract(
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"assistant\",\"content\":null,"
+                        + "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.ANTHROPIC_MESSAGES, null, nullContentWithToolCalls));
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.GEMINI_GENERATE_CONTENT, null, nullContentWithToolCalls));
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", nullContentWithToolCalls));
+
+        // 3. 非工具消息 content 为 null 或缺省 -> 四大原生适配器全拒
+        RequestProfile missingContentUser = extractor.extract(
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.ANTHROPIC_MESSAGES, null, missingContentUser));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.GEMINI_GENERATE_CONTENT, null, missingContentUser));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", missingContentUser));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.OLLAMA_NATIVE, null, missingContentUser));
+
+        // 4. tool_choice 大小写/空格与显式 null -> Anthropic 与 Bedrock 均严格拒绝
+        RequestProfile upperToolChoice = extractor.extract(
+                "{\"model\":\"auto\",\"tool_choice\":\"AUTO\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.ANTHROPIC_MESSAGES, null, upperToolChoice));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", upperToolChoice));
+
+        RequestProfile nullToolChoice = extractor.extract(
+                "{\"model\":\"auto\",\"tool_choice\":null,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.ANTHROPIC_MESSAGES, null, nullToolChoice));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", nullToolChoice));
+
+        // 5. 按角色字段校验：user 带 tool_calls、assistant 带 tool_call_id、system 带 tool_calls
+        RequestProfile userWithToolCalls = extractor.extract(
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\",\"tool_calls\":[]}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.ANTHROPIC_MESSAGES, null, userWithToolCalls));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.GEMINI_GENERATE_CONTENT, null, userWithToolCalls));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", userWithToolCalls));
+
+        RequestProfile assistantWithToolCallId = extractor.extract(
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"assistant\",\"content\":\"hi\",\"tool_call_id\":\"c1\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.ANTHROPIC_MESSAGES, null, assistantWithToolCallId));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.GEMINI_GENERATE_CONTENT, null, assistantWithToolCallId));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", assistantWithToolCallId));
+
+        // 6. tools 非 function 类型 & Bedrock 空 messages[] & parameters 非对象
+        RequestProfile nonFunctionTool = extractor.extract(
+                "{\"model\":\"auto\",\"tools\":[{\"type\":\"web_search\"}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.OPENAI_COMPAT, null, nonFunctionTool));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.ANTHROPIC_MESSAGES, null, nonFunctionTool));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.GEMINI_GENERATE_CONTENT, null, nonFunctionTool));
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", nonFunctionTool));
+
+        RequestProfile emptyMessages = extractor.extract(
+                "{\"model\":\"auto\",\"messages\":[]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", emptyMessages));
+
+        RequestProfile nonObjectToolParams = extractor.extract(
+                "{\"model\":\"auto\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":\"bad\"}}],"
+                        + "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", nonObjectToolParams));
+    }
+
     private RouteCandidateDescriptor candidate(Long id, String name, UpstreamProtocol protocol,
                                                Long ctxWin, Long maxOut, Set<String> tags, boolean participate) {
         String settings = protocol == UpstreamProtocol.BEDROCK_CONVERSE ? "{\"region\":\"us-east-1\"}" : null;

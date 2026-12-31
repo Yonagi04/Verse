@@ -388,20 +388,23 @@ public class SmartModelRouter {
                     new HardConstraintFilter.FilterOutcome(List.of(), List.of(), List.of()));
         }
 
-        // 批量加载实时分时定价（1 次租户级缓存读）、限流水位（1 次 MGET）、无锁预算提示与本地遥测
+        // 批量加载实时分时定价（1 次租户级缓存读）、限流水位（1 次 MGET）、遥测快照（1 次 Pipeline）与无锁预算提示
         Map<Long, PricingSnapshot> pricingByService = pricingResolver.resolveBatch(
                 tenant.tenantId(), candidateIds, requestStartedAt);
         Map<Long, RateLimiter.ModelRateUsage> rateUsageByService = shadowReadOnly
                 ? Map.of() : peekRateSafely(candidateIds);
         Set<Long> unavailableBudgetIds = shadowReadOnly
                 ? Set.of() : budgetPort.findKnownUnavailableOrExhaustedModelIds(tenant.tenantId(), candidateIds);
+        Map<Long, ModelRuntimeMetricsTracker.TelemetryView> telemetryByService =
+                metricsTracker.snapshotBatch(candidateIds);
 
         TenantPlanEntitlement entitlement = tenant.entitlement();
         Map<Long, CandidateRuntimeSnapshot> runtimeByService = new HashMap<>(descriptors.size());
         for (RouteCandidateDescriptor desc : descriptors) {
             Long sid = desc.serviceId();
             boolean cbOpen = circuitBreaker.isOpen(String.valueOf(sid));
-            ModelRuntimeMetricsTracker.TelemetryView telemetry = metricsTracker.snapshot(sid);
+            ModelRuntimeMetricsTracker.TelemetryView telemetry = telemetryByService.getOrDefault(
+                    sid, ModelRuntimeMetricsTracker.TelemetryView.HEALTHY_EMPTY);
             RateHeadroom headroom = computeRateHeadroom(desc, entitlement, rateUsageByService.get(sid));
             runtimeByService.put(sid, new CandidateRuntimeSnapshot(
                     sid,
