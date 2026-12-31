@@ -56,15 +56,20 @@ public class RoutingUsageAnalyticsAdapter implements RoutingUsageAnalyticsPort {
                     UsageReportingErrorCodeEnum.RANGE_INVALID);
         }
 
-        RoutingUsageProjection.OverviewRow rawOverview = tokenUsageMapper.selectRoutingAnalyticsOverview(
-                filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(), filter.from(), filter.to());
-        List<RoutingUsageProjection.StrategyRow> rawStrategies = tokenUsageMapper.selectRoutingAnalyticsStrategies(
-                filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(), filter.from(), filter.to());
-        List<RoutingUsageProjection.ModelRow> rawModels = tokenUsageMapper.selectRoutingAnalyticsModels(
-                filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(), filter.from(), filter.to(),
-                MODEL_RANK_LIMIT);
+        // 按日聚合最多 90 行且包含全部可加总览列，单次扫描即可在内存上卷 Overview；无路由流量时短路后续 2 条重查询。
         List<RoutingUsageProjection.DailyRow> rawDaily = tokenUsageMapper.selectRoutingAnalyticsDaily(
                 filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(), filter.from(), filter.to());
+        Overview overview = rollupOverview(rawDaily);
+
+        List<RoutingUsageProjection.StrategyRow> rawStrategies = List.of();
+        List<RoutingUsageProjection.ModelRow> rawModels = List.of();
+        if (overview.routedRequests() > 0L) {
+            rawStrategies = tokenUsageMapper.selectRoutingAnalyticsStrategies(
+                    filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(), filter.from(), filter.to());
+            rawModels = tokenUsageMapper.selectRoutingAnalyticsModels(
+                    filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(), filter.from(), filter.to(),
+                    MODEL_RANK_LIMIT);
+        }
 
         int windowDays = Math.max(1, (int) ChronoUnit.DAYS.between(
                 filter.from().toLocalDate(), filter.to().minusNanos(1).toLocalDate()) + 1);
@@ -79,7 +84,7 @@ public class RoutingUsageAnalyticsAdapter implements RoutingUsageAnalyticsPort {
                 filter.to(),
                 windowDays,
                 maxSupportedDays,
-                toOverview(rawOverview),
+                overview,
                 rawStrategies == null ? List.of() : rawStrategies.stream().map(this::toStrategy).toList(),
                 rawModels == null ? List.of() : rawModels.stream().map(this::toModel).toList(),
                 rawDaily == null ? List.of() : rawDaily.stream().map(this::toDaily).toList());
@@ -93,26 +98,62 @@ public class RoutingUsageAnalyticsAdapter implements RoutingUsageAnalyticsPort {
         return Math.max(1, snapshot.entitlement().usageMaxRangeDays());
     }
 
-    private Overview toOverview(RoutingUsageProjection.OverviewRow row) {
-        if (row == null) {
+    private Overview rollupOverview(List<RoutingUsageProjection.DailyRow> rows) {
+        if (rows == null || rows.isEmpty()) {
             return Overview.EMPTY;
         }
+        long totalApiRequests = 0L;
+        long routedRequests = 0L;
+        long routedSuccessRequests = 0L;
+        long routedFailedRequests = 0L;
+        long routedInputTokens = 0L;
+        long routedOutputTokens = 0L;
+        long routedTotalTokens = 0L;
+        BigDecimal routedActualCostFen = BigDecimal.ZERO;
+        long pricedRoutedRequests = 0L;
+        long unpricedRoutedRequests = 0L;
+        long pricedTokenRoutedRequests = 0L;
+        long pricedTokenInputTokens = 0L;
+        long pricedTokenCachedInputTokens = 0L;
+        long pricedTokenOutputTokens = 0L;
+        BigDecimal pricedTokenActualCostFen = BigDecimal.ZERO;
+
+        for (RoutingUsageProjection.DailyRow row : rows) {
+            if (row == null) {
+                continue;
+            }
+            totalApiRequests += n(row.getTotalApiRequests());
+            routedRequests += n(row.getRoutedRequests());
+            routedSuccessRequests += n(row.getRoutedSuccessRequests());
+            routedFailedRequests += n(row.getRoutedFailedRequests());
+            routedInputTokens += n(row.getRoutedInputTokens());
+            routedOutputTokens += n(row.getRoutedOutputTokens());
+            routedTotalTokens += n(row.getRoutedTotalTokens());
+            routedActualCostFen = routedActualCostFen.add(d(row.getRoutedActualCostFen()));
+            pricedRoutedRequests += n(row.getPricedRoutedRequests());
+            unpricedRoutedRequests += n(row.getUnpricedRoutedRequests());
+            pricedTokenRoutedRequests += n(row.getPricedTokenRoutedRequests());
+            pricedTokenInputTokens += n(row.getPricedTokenInputTokens());
+            pricedTokenCachedInputTokens += n(row.getPricedTokenCachedInputTokens());
+            pricedTokenOutputTokens += n(row.getPricedTokenOutputTokens());
+            pricedTokenActualCostFen = pricedTokenActualCostFen.add(d(row.getPricedTokenActualCostFen()));
+        }
         return new Overview(
-                n(row.getTotalApiRequests()),
-                n(row.getRoutedRequests()),
-                n(row.getRoutedSuccessRequests()),
-                n(row.getRoutedFailedRequests()),
-                n(row.getRoutedInputTokens()),
-                n(row.getRoutedOutputTokens()),
-                n(row.getRoutedTotalTokens()),
-                d(row.getRoutedActualCostFen()),
-                n(row.getPricedRoutedRequests()),
-                n(row.getUnpricedRoutedRequests()),
-                n(row.getPricedTokenRoutedRequests()),
-                n(row.getPricedTokenInputTokens()),
-                n(row.getPricedTokenCachedInputTokens()),
-                n(row.getPricedTokenOutputTokens()),
-                d(row.getPricedTokenActualCostFen()));
+                totalApiRequests,
+                routedRequests,
+                routedSuccessRequests,
+                routedFailedRequests,
+                routedInputTokens,
+                routedOutputTokens,
+                routedTotalTokens,
+                routedActualCostFen,
+                pricedRoutedRequests,
+                unpricedRoutedRequests,
+                pricedTokenRoutedRequests,
+                pricedTokenInputTokens,
+                pricedTokenCachedInputTokens,
+                pricedTokenOutputTokens,
+                pricedTokenActualCostFen);
     }
 
     private StrategyRow toStrategy(RoutingUsageProjection.StrategyRow row) {

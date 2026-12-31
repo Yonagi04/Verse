@@ -22,36 +22,14 @@ public interface LlmAuditLogMapper extends BaseMapper<LlmAuditLogDO> {
     @Select("SELECT COUNT(*) FROM t_llm_audit_log WHERE request_id = #{requestId}")
     long countByRequestId(@Param("requestId") String requestId);
 
-    /** 汇总指定窗口内已落库审计记录的智能路由样本数与决策耗时（严格走 idx_tenant_time）。 */
-    @Select("""
-            <script>
-            SELECT COUNT(*) AS sampleCount,
-                   ROUND(AVG(route_latency_ms), 2) AS avgLatencyMs,
-                   MAX(route_latency_ms) AS maxLatencyMs
-            FROM t_llm_audit_log
-            WHERE tenant_id = #{tenantId}
-              AND source = 'API_KEY'
-              AND requested_model IS NOT NULL
-              AND requested_model &lt;&gt; ''
-              AND create_time &gt;= #{from}
-              AND create_time &lt; #{to}
-            <if test="userId != null">AND user_id = #{userId}</if>
-            <if test="apiKeyId != null">AND api_key_id = #{apiKeyId}</if>
-            <if test="serviceId != null">AND service_id = #{serviceId}</if>
-            </script>
-            """)
-    RoutingAuditSummaryRow selectRoutingAuditSummary(@Param("tenantId") Long tenantId,
-                                                     @Param("userId") Long userId,
-                                                     @Param("apiKeyId") Long apiKeyId,
-                                                     @Param("serviceId") Long serviceId,
-                                                     @Param("from") LocalDateTime from,
-                                                     @Param("to") LocalDateTime to);
-
-    /** 按智能路由复杂度档位统计已落库审计分布（最多 5 行）。 */
+    /** 按智能路由复杂度档位单次扫描聚合已落库审计分布及路由决策耗时统计（最多 5 行，严格走 idx_tenant_time）。 */
     @Select("""
             <script>
             SELECT COALESCE(NULLIF(route_complexity, ''), 'UNKNOWN') AS complexityTier,
-                   COUNT(*) AS requestCount
+                   COUNT(*) AS requestCount,
+                   COALESCE(SUM(route_latency_ms), 0) AS latencySumMs,
+                   COUNT(route_latency_ms) AS latencySampleCount,
+                   MAX(route_latency_ms) AS maxLatencyMs
             FROM t_llm_audit_log
             WHERE tenant_id = #{tenantId}
               AND source = 'API_KEY'
@@ -73,23 +51,18 @@ public interface LlmAuditLogMapper extends BaseMapper<LlmAuditLogDO> {
                                                                         @Param("from") LocalDateTime from,
                                                                         @Param("to") LocalDateTime to);
 
-    /** 路由审计汇总投影。 */
-    @Data
-    class RoutingAuditSummaryRow {
-        /** 审计样本总数。 */
-        private Long sampleCount;
-        /** 平均路由决策耗时（毫秒）。 */
-        private Double avgLatencyMs;
-        /** 最大路由决策耗时（毫秒）。 */
-        private Integer maxLatencyMs;
-    }
-
-    /** 路由复杂度档位计数投影。 */
+    /** 路由复杂度档位与决策耗时聚合投影。 */
     @Data
     class RoutingComplexityRow {
         /** 复杂度档位名称。 */
         private String complexityTier;
         /** 命中次数。 */
         private Long requestCount;
+        /** 该档位非空路由决策耗时合计（毫秒）。 */
+        private Long latencySumMs;
+        /** 该档位非空路由决策耗时样本数。 */
+        private Long latencySampleCount;
+        /** 该档位最大路由决策耗时（毫秒，全空时为 null）。 */
+        private Integer maxLatencyMs;
     }
 }

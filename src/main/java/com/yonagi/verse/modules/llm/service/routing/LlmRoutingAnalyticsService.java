@@ -187,21 +187,47 @@ public class LlmRoutingAnalyticsService {
             return new AuditBundle(metrics);
         }
 
-        LlmAuditLogMapper.RoutingAuditSummaryRow summary = auditLogMapper.selectRoutingAuditSummary(
-                usage.tenantId(), usage.effectiveUserId(), usage.apiKeyId(), usage.serviceId(),
-                auditFrom, usage.to());
+        // 单次扫描按复杂度档位聚合（最多 5 行），同步带回非空耗时总和/计数/最大值以消除二次扫描。
         List<LlmAuditLogMapper.RoutingComplexityRow> rows = auditLogMapper.selectRoutingAuditComplexityDistribution(
                 usage.tenantId(), usage.effectiveUserId(), usage.apiKeyId(), usage.serviceId(),
                 auditFrom, usage.to());
 
-        long sampleCount = summary == null || summary.getSampleCount() == null ? 0L : summary.getSampleCount();
+        long sampleCount = 0L;
+        long latencySumMs = 0L;
+        long latencySampleCount = 0L;
+        Integer maxLatencyMs = null;
+        if (rows != null) {
+            for (LlmAuditLogMapper.RoutingComplexityRow row : rows) {
+                if (row == null) {
+                    continue;
+                }
+                long count = row.getRequestCount() == null ? 0L : row.getRequestCount();
+                sampleCount += count;
+                long latCount = row.getLatencySampleCount() == null ? 0L : row.getLatencySampleCount();
+                if (latCount > 0L) {
+                    latencySampleCount += latCount;
+                    latencySumMs += row.getLatencySumMs() == null ? 0L : row.getLatencySumMs();
+                }
+                if (row.getMaxLatencyMs() != null
+                        && (maxLatencyMs == null || row.getMaxLatencyMs() > maxLatencyMs)) {
+                    maxLatencyMs = row.getMaxLatencyMs();
+                }
+            }
+        }
         metrics.setAuditSampleCount(sampleCount);
-        metrics.setAvgRouteLatencyMs(sampleCount > 0L && summary != null ? summary.getAvgLatencyMs() : null);
-        metrics.setMaxRouteLatencyMs(sampleCount > 0L && summary != null ? summary.getMaxLatencyMs() : null);
+        metrics.setAvgRouteLatencyMs(latencySampleCount > 0L
+                ? BigDecimal.valueOf(latencySumMs)
+                .divide(BigDecimal.valueOf(latencySampleCount), 2, RoundingMode.HALF_UP)
+                .doubleValue()
+                : null);
+        metrics.setMaxRouteLatencyMs(sampleCount > 0L ? maxLatencyMs : null);
 
         List<LlmRouteAnalyticsRespDTO.ComplexityStatItem> dist = new ArrayList<>();
         if (rows != null) {
             for (LlmAuditLogMapper.RoutingComplexityRow row : rows) {
+                if (row == null) {
+                    continue;
+                }
                 LlmRouteAnalyticsRespDTO.ComplexityStatItem item = new LlmRouteAnalyticsRespDTO.ComplexityStatItem();
                 item.setComplexityTier(row.getComplexityTier());
                 long count = row.getRequestCount() == null ? 0L : row.getRequestCount();
@@ -316,21 +342,23 @@ public class LlmRoutingAnalyticsService {
         if (chatOrResponsesIds.isEmpty()) {
             return null;
         }
+        // 仅对支持对话的模型拉取定价、标签、画像覆写与价格分位，防止低价 Embedding/Rerank 偏移对话模型分档。
+        List<Long> eligibleServiceIds = List.copyOf(chatOrResponsesIds);
 
-        Map<Long, PricingSnapshot> basePrices = pricingResolver.resolveBaseBatch(tenantId, serviceIds);
-        Map<Long, List<String>> tagsByService = metadataService.tagsByServiceIds(serviceIds);
+        Map<Long, PricingSnapshot> basePrices = pricingResolver.resolveBaseBatch(tenantId, eligibleServiceIds);
+        Map<Long, List<String>> tagsByService = metadataService.tagsByServiceIds(eligibleServiceIds);
         Map<Long, LlmServiceRouteProfileDO> profilesByService = new HashMap<>();
         List<LlmServiceRouteProfileDO> profileRows = routeProfileMapper.selectList(
                 Wrappers.lambdaQuery(LlmServiceRouteProfileDO.class)
                         .eq(LlmServiceRouteProfileDO::getTenantId, tenantId)
-                        .in(LlmServiceRouteProfileDO::getServiceId, serviceIds));
+                        .in(LlmServiceRouteProfileDO::getServiceId, eligibleServiceIds));
         if (profileRows != null) {
             for (LlmServiceRouteProfileDO row : profileRows) {
                 profilesByService.put(row.getServiceId(), row);
             }
         }
 
-        Map<Long, Double> pricePercentiles = computeBasePricePercentiles(serviceIds, basePrices);
+        Map<Long, Double> pricePercentiles = computeBasePricePercentiles(eligibleServiceIds, basePrices);
         List<BaselineCandidate> autoPool = new ArrayList<>();
         List<BaselineCandidate> allPool = new ArrayList<>();
 

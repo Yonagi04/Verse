@@ -26,6 +26,7 @@ import com.yonagi.verse.modules.usage.api.RoutingUsageAnalyticsPort;
 import com.yonagi.verse.modules.usage.api.UsageGranularity;
 import com.yonagi.verse.modules.usage.api.UsageReportingErrorCodeEnum;
 import com.yonagi.verse.modules.usage.infra.mapper.TokenUsageMapper;
+import com.yonagi.verse.modules.usage.infra.projection.RoutingUsageProjection;
 import com.yonagi.verse.modules.usage.service.RoutingUsageAnalyticsAdapter;
 import com.yonagi.verse.modules.usage.service.UsageReportAccessPolicy;
 import com.yonagi.verse.modules.usage.service.UsageReportFilter;
@@ -37,6 +38,8 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -47,9 +50,11 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -94,7 +99,7 @@ class LlmRoutingAnalyticsServiceTest {
         assertFalse(resp.getEntitled());
         assertNull(resp.getSummary());
         verify(usageAnalyticsPort, never()).summarize(any(), any(), any(), any(), any(), any(), any());
-        verify(auditLogMapper, never()).selectRoutingAuditSummary(any(), any(), any(), any(), any(), any());
+        verify(auditLogMapper, never()).selectRoutingAuditComplexityDistribution(any(), any(), any(), any(), any(), any());
     }
 
     @Test
@@ -141,17 +146,20 @@ class LlmRoutingAnalyticsServiceTest {
                     : new ModelCapabilityProfile(2, 85, 80, 86, 88, 0, "CATALOG");
         });
 
-        LlmAuditLogMapper.RoutingAuditSummaryRow auditRow = new LlmAuditLogMapper.RoutingAuditSummaryRow();
-        auditRow.setSampleCount(80L);
-        auditRow.setAvgLatencyMs(2.45D);
-        auditRow.setMaxLatencyMs(7);
-        when(auditLogMapper.selectRoutingAuditSummary(eq(200L), eq(11L), eq(null), eq(null), any(), eq(to)))
-                .thenReturn(auditRow);
-        LlmAuditLogMapper.RoutingComplexityRow compRow = new LlmAuditLogMapper.RoutingComplexityRow();
-        compRow.setComplexityTier("L1_SIMPLE");
-        compRow.setRequestCount(60L);
+        LlmAuditLogMapper.RoutingComplexityRow compRow1 = new LlmAuditLogMapper.RoutingComplexityRow();
+        compRow1.setComplexityTier("L1_SIMPLE");
+        compRow1.setRequestCount(60L);
+        compRow1.setLatencySumMs(120L);
+        compRow1.setLatencySampleCount(60L);
+        compRow1.setMaxLatencyMs(5);
+        LlmAuditLogMapper.RoutingComplexityRow compRow2 = new LlmAuditLogMapper.RoutingComplexityRow();
+        compRow2.setComplexityTier("L3_COMPLEX");
+        compRow2.setRequestCount(20L);
+        compRow2.setLatencySumMs(76L);
+        compRow2.setLatencySampleCount(20L);
+        compRow2.setMaxLatencyMs(7);
         when(auditLogMapper.selectRoutingAuditComplexityDistribution(eq(200L), eq(11L), eq(null), eq(null), any(), eq(to)))
-                .thenReturn(List.of(compRow));
+                .thenReturn(List.of(compRow1, compRow2));
 
         LlmRouteAnalyticsRespDTO resp = service.getAnalytics(ctx, 200L, from, to, null, null, null);
 
@@ -170,10 +178,14 @@ class LlmRoutingAnalyticsServiceTest {
         assertTrue(resp.getAuditMetrics().getAuditWindowClipped());
         assertEquals(30, resp.getAuditMetrics().getAuditRetentionDays());
         assertEquals(80L, resp.getAuditMetrics().getAuditSampleCount());
+        // (120 + 76) / 80 = 2.45；max(5, 7) = 7
+        assertEquals(2.45D, resp.getAuditMetrics().getAvgRouteLatencyMs());
+        assertEquals(7, resp.getAuditMetrics().getMaxRouteLatencyMs());
 
-        // 验证审计查询起点确实被裁剪到近 30 天内，且携带普通成员 effectiveUserId=11L
+        // 验证审计仅单次查询，起点确实被裁剪到近 30 天内，且携带普通成员 effectiveUserId=11L
         ArgumentCaptor<LocalDateTime> auditFromCap = ArgumentCaptor.forClass(LocalDateTime.class);
-        verify(auditLogMapper).selectRoutingAuditSummary(eq(200L), eq(11L), eq(null), eq(null), auditFromCap.capture(), eq(to));
+        verify(auditLogMapper, times(1))
+                .selectRoutingAuditComplexityDistribution(eq(200L), eq(11L), eq(null), eq(null), auditFromCap.capture(), eq(to));
         LocalDateTime expectedFloor = now.toLocalDate().minusDays(30).atStartOfDay();
         assertFalse(auditFromCap.getValue().isBefore(expectedFloor));
     }
@@ -191,7 +203,6 @@ class LlmRoutingAnalyticsServiceTest {
                 RoutingUsageAnalyticsPort.Overview.EMPTY, List.of(), List.of(), List.of());
         when(usageAnalyticsPort.summarize(ctx, 201L, from, to, null, null, null)).thenReturn(summary);
         when(serviceMapper.selectList(any())).thenReturn(List.of());
-        when(auditLogMapper.selectRoutingAuditSummary(any(), any(), any(), any(), any(), any())).thenReturn(null);
         when(auditLogMapper.selectRoutingAuditComplexityDistribution(any(), any(), any(), any(), any(), any()))
                 .thenReturn(List.of());
 
@@ -201,6 +212,65 @@ class LlmRoutingAnalyticsServiceTest {
         assertEquals("NO_PRICED_BASELINE", resp.getSavings().getUnavailableReason());
         assertFalse(resp.getAuditMetrics().getAuditEnabled());
         assertNotNull(resp.getDailyTrend());
+    }
+
+    @Test
+    void baselineFlagshipExcludesNonChatServicesFromPricePercentilesAndMetadataLookups() {
+        UserContext ctx = new UserContext().setUserId(13L).setCurrentTenantId(202L);
+        when(tenantAccess.requireMember(13L, 202L)).thenReturn(snapshot(202L, TenantPlanTier.STANDARD, 0));
+
+        LocalDateTime now = LocalDateTime.now(SHANGHAI);
+        LocalDateTime from = now.toLocalDate().minusDays(3).atStartOfDay();
+        LocalDateTime to = now.toLocalDate().plusDays(1).atStartOfDay();
+        RoutingUsageAnalyticsPort.RoutingUsageSummary summary = new RoutingUsageAnalyticsPort.RoutingUsageSummary(
+                202L, true, null, null, null, from, to, 4, 90,
+                RoutingUsageAnalyticsPort.Overview.EMPTY, List.of(), List.of(), List.of());
+        when(usageAnalyticsPort.summarize(ctx, 202L, from, to, null, null, null)).thenReturn(summary);
+
+        // 2001 为极低价 Embedding（非对话），2002 / 2003 为对话模型
+        LlmServiceDO embedding = serviceEntity(2001L, "text-embedding-3-small", "openai");
+        LlmServiceDO chatLow = serviceEntity(2002L, "custom-chat-low", "openai");
+        LlmServiceDO chatHigh = serviceEntity(2003L, "custom-chat-high", "openai");
+        when(serviceMapper.selectList(any())).thenReturn(List.of(embedding, chatLow, chatHigh));
+        when(capabilityMapper.selectList(any())).thenReturn(List.of(
+                capEntity(2001L, ModelOperation.EMBEDDINGS.name()),
+                capEntity(2002L, ModelOperation.CHAT_COMPLETIONS.name()),
+                capEntity(2003L, ModelOperation.RESPONSES.name())));
+        when(routeProfileMapper.selectList(any())).thenReturn(List.of());
+        when(metadataService.tagsByServiceIds(any())).thenReturn(Map.of());
+        when(pricingResolver.resolveBaseBatch(eq(202L), any())).thenReturn(Map.of(
+                2001L, tokenPricing(1L, "1", "1", "1"),
+                2002L, tokenPricing(2L, "100", "100", "200"),
+                2003L, tokenPricing(3L, "300", "300", "600")));
+        when(auditLogMapper.selectRoutingAuditComplexityDistribution(any(), any(), any(), any(), any(), any()))
+                .thenReturn(List.of());
+
+        Map<Long, Double> observedPercentiles = new HashMap<>();
+        when(profileResolver.resolve(any(), any())).thenAnswer(inv -> {
+            var desc = inv.getArgument(0, com.yonagi.verse.modules.llm.domain.routing.RouteCandidateDescriptor.class);
+            Double pct = inv.getArgument(1, Double.class);
+            observedPercentiles.put(desc.serviceId(), pct);
+            return new ModelCapabilityProfile(desc.serviceId().equals(2003L) ? 3 : 2, 85, 80, 85, 85, 0, "PRICE");
+        });
+
+        LlmRouteAnalyticsRespDTO resp = service.getAnalytics(ctx, 202L, from, to, null, null, null);
+
+        assertEquals(2003L, resp.getSavings().getBaselineServiceId());
+        // 价格分位仅在对话模型 [2002, 2003] 之间计算：2002 -> 0.0，2003 -> 1.0，未被低价 Embedding(2001) 拉偏
+        assertEquals(0.0D, observedPercentiles.get(2002L));
+        assertEquals(1.0D, observedPercentiles.get(2003L));
+        assertFalse(observedPercentiles.containsKey(2001L));
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Collection<Long>> priceIdsCap = ArgumentCaptor.forClass(Collection.class);
+        verify(pricingResolver).resolveBaseBatch(eq(202L), priceIdsCap.capture());
+        assertFalse(priceIdsCap.getValue().contains(2001L));
+        assertTrue(priceIdsCap.getValue().containsAll(List.of(2002L, 2003L)));
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<Long>> tagIdsCap = ArgumentCaptor.forClass(List.class);
+        verify(metadataService).tagsByServiceIds(tagIdsCap.capture());
+        assertFalse(tagIdsCap.getValue().contains(2001L));
     }
 
     @Test
@@ -219,7 +289,95 @@ class LlmRoutingAnalyticsServiceTest {
         ClientException ex = assertThrows(ClientException.class,
                 () -> adapter.summarize(ctx, 300L, from, to, null, null, null));
         assertEquals(UsageReportingErrorCodeEnum.RANGE_INVALID.code(), ex.getErrorCode());
-        verify(tokenUsageMapper, never()).selectRoutingAnalyticsOverview(any(), any(), any(), any(), any(), any());
+        verify(tokenUsageMapper, never()).selectRoutingAnalyticsDaily(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void adapterRollsUpOverviewFromDailyRowsAndShortCircuitsWhenNoRoutedTraffic() {
+        UsageReportAccessPolicy accessPolicy = mock(UsageReportAccessPolicy.class);
+        TokenUsageMapper tokenUsageMapper = mock(TokenUsageMapper.class);
+        RoutingUsageAnalyticsAdapter adapter = new RoutingUsageAnalyticsAdapter(accessPolicy, tokenUsageMapper, tenantAccess);
+
+        UserContext ctx = new UserContext().setUserId(21L).setCurrentTenantId(301L);
+        LocalDateTime to = LocalDateTime.now(SHANGHAI).toLocalDate().plusDays(1).atStartOfDay();
+        LocalDateTime from = to.minusDays(7);
+        when(accessPolicy.resolveFilter(ctx, 301L, UsageGranularity.DAY, from, to, null, null, null))
+                .thenReturn(new UsageReportFilter(301L, null, null, null, from, to, UsageGranularity.DAY, true));
+        when(tenantAccess.requireActiveTenant(301L)).thenReturn(snapshot(301L, TenantPlanTier.STANDARD, 1));
+
+        // 1. 仅有固定模型流量（routedRequests == 0）-> 短路跳过 strategies 和 models 重查询
+        RoutingUsageProjection.DailyRow fixedOnly = new RoutingUsageProjection.DailyRow();
+        fixedOnly.setDay("2026-12-30");
+        fixedOnly.setTotalApiRequests(80L);
+        fixedOnly.setRoutedRequests(0L);
+        when(tokenUsageMapper.selectRoutingAnalyticsDaily(301L, null, null, null, from, to))
+                .thenReturn(List.of(fixedOnly));
+
+        RoutingUsageAnalyticsPort.RoutingUsageSummary zeroRouted =
+                adapter.summarize(ctx, 301L, from, to, null, null, null);
+        assertEquals(80L, zeroRouted.overview().totalApiRequests());
+        assertEquals(0L, zeroRouted.overview().routedRequests());
+        assertTrue(zeroRouted.strategies().isEmpty());
+        assertTrue(zeroRouted.models().isEmpty());
+        verify(tokenUsageMapper, never()).selectRoutingAnalyticsStrategies(any(), any(), any(), any(), any(), any());
+        verify(tokenUsageMapper, never()).selectRoutingAnalyticsModels(any(), any(), any(), any(), any(), any(), anyInt());
+
+        // 2. 存在多日路由流量 -> 精确上卷 Overview 并继续查询策略与模型分布
+        RoutingUsageProjection.DailyRow d1 = new RoutingUsageProjection.DailyRow();
+        d1.setDay("2026-12-30");
+        d1.setTotalApiRequests(50L);
+        d1.setRoutedRequests(20L);
+        d1.setRoutedSuccessRequests(18L);
+        d1.setRoutedFailedRequests(2L);
+        d1.setRoutedInputTokens(1000L);
+        d1.setRoutedOutputTokens(500L);
+        d1.setRoutedTotalTokens(1500L);
+        d1.setRoutedActualCostFen(new BigDecimal("12.5"));
+        d1.setPricedRoutedRequests(19L);
+        d1.setUnpricedRoutedRequests(1L);
+        d1.setPricedTokenRoutedRequests(19L);
+        d1.setPricedTokenInputTokens(950L);
+        d1.setPricedTokenCachedInputTokens(100L);
+        d1.setPricedTokenOutputTokens(450L);
+        d1.setPricedTokenActualCostFen(new BigDecimal("12.5"));
+
+        RoutingUsageProjection.DailyRow d2 = new RoutingUsageProjection.DailyRow();
+        d2.setDay("2026-12-31");
+        d2.setTotalApiRequests(30L);
+        d2.setRoutedRequests(10L);
+        d2.setRoutedSuccessRequests(10L);
+        d2.setRoutedFailedRequests(0L);
+        d2.setRoutedInputTokens(600L);
+        d2.setRoutedOutputTokens(400L);
+        d2.setRoutedTotalTokens(1000L);
+        d2.setRoutedActualCostFen(new BigDecimal("7.5"));
+        d2.setPricedRoutedRequests(10L);
+        d2.setUnpricedRoutedRequests(0L);
+        d2.setPricedTokenRoutedRequests(10L);
+        d2.setPricedTokenInputTokens(600L);
+        d2.setPricedTokenCachedInputTokens(50L);
+        d2.setPricedTokenOutputTokens(400L);
+        d2.setPricedTokenActualCostFen(new BigDecimal("7.5"));
+
+        when(tokenUsageMapper.selectRoutingAnalyticsDaily(301L, null, null, null, from, to))
+                .thenReturn(List.of(d1, d2));
+        when(tokenUsageMapper.selectRoutingAnalyticsStrategies(301L, null, null, null, from, to))
+                .thenReturn(List.of());
+        when(tokenUsageMapper.selectRoutingAnalyticsModels(eq(301L), eq(null), eq(null), eq(null), eq(from), eq(to), anyInt()))
+                .thenReturn(List.of());
+
+        RoutingUsageAnalyticsPort.RoutingUsageSummary rollup =
+                adapter.summarize(ctx, 301L, from, to, null, null, null);
+        assertEquals(80L, rollup.overview().totalApiRequests());
+        assertEquals(30L, rollup.overview().routedRequests());
+        assertEquals(28L, rollup.overview().routedSuccessRequests());
+        assertEquals(2L, rollup.overview().routedFailedRequests());
+        assertEquals(2500L, rollup.overview().routedTotalTokens());
+        assertEquals(0, new BigDecimal("20.0").compareTo(rollup.overview().routedActualCostFen()));
+        assertEquals(29L, rollup.overview().pricedTokenRoutedRequests());
+        assertEquals(150L, rollup.overview().pricedTokenCachedInputTokens());
+        verify(tokenUsageMapper, times(1)).selectRoutingAnalyticsStrategies(301L, null, null, null, from, to);
+        verify(tokenUsageMapper, times(1)).selectRoutingAnalyticsModels(eq(301L), eq(null), eq(null), eq(null), eq(from), eq(to), anyInt());
     }
 
     private static TenantSnapshot snapshot(Long tenantId, TenantPlanTier tier, int auditEnabled) {

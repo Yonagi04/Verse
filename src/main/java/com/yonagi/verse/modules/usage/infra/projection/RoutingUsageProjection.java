@@ -10,41 +10,6 @@ public final class RoutingUsageProjection {
     private RoutingUsageProjection() {
     }
 
-    /** 总览聚合行。 */
-    @Data
-    public static class OverviewRow {
-        /** 窗口内全部 API_KEY 请求数。 */
-        private Long totalApiRequests;
-        /** 窗口内智能路由请求数。 */
-        private Long routedRequests;
-        /** 智能路由成功请求数。 */
-        private Long routedSuccessRequests;
-        /** 智能路由非成功请求数。 */
-        private Long routedFailedRequests;
-        /** 智能路由输入 Token 合计。 */
-        private Long routedInputTokens;
-        /** 智能路由输出 Token 合计。 */
-        private Long routedOutputTokens;
-        /** 智能路由总 Token 合计。 */
-        private Long routedTotalTokens;
-        /** 智能路由已计费实付费用合计（分）。 */
-        private BigDecimal routedActualCostFen;
-        /** 智能路由已计费请求数。 */
-        private Long pricedRoutedRequests;
-        /** 智能路由未定价请求数。 */
-        private Long unpricedRoutedRequests;
-        /** 参与 Token 省费对比的路由请求数。 */
-        private Long pricedTokenRoutedRequests;
-        /** 参与 Token 省费对比的输入 Token 合计。 */
-        private Long pricedTokenInputTokens;
-        /** 参与 Token 省费对比的缓存命中输入 Token 合计。 */
-        private Long pricedTokenCachedInputTokens;
-        /** 参与 Token 省费对比的输出 Token 合计。 */
-        private Long pricedTokenOutputTokens;
-        /** 参与 Token 省费对比的实付费用合计（分）。 */
-        private BigDecimal pricedTokenActualCostFen;
-    }
-
     /** 策略维度聚合行。 */
     @Data
     public static class StrategyRow {
@@ -73,7 +38,7 @@ public final class RoutingUsageProjection {
         private BigDecimal actualCostFen;
     }
 
-    /** 按日趋势聚合行。 */
+    /** 按日趋势聚合行（同时承载可加总览列，由服务层上卷得出 Overview 以避免重复全窗扫描）。 */
     @Data
     public static class DailyRow {
         /** 日期字符串（yyyy-MM-dd）。 */
@@ -82,8 +47,24 @@ public final class RoutingUsageProjection {
         private Long totalApiRequests;
         /** 当日智能路由请求数。 */
         private Long routedRequests;
+        /** 当日智能路由成功请求数。 */
+        private Long routedSuccessRequests;
+        /** 当日智能路由非成功请求数。 */
+        private Long routedFailedRequests;
+        /** 当日智能路由输入 Token 合计。 */
+        private Long routedInputTokens;
+        /** 当日智能路由输出 Token 合计。 */
+        private Long routedOutputTokens;
+        /** 当日智能路由总 Token 合计。 */
+        private Long routedTotalTokens;
         /** 当日智能路由实付费用（分）。 */
         private BigDecimal routedActualCostFen;
+        /** 当日智能路由已计费请求数。 */
+        private Long pricedRoutedRequests;
+        /** 当日智能路由未定价请求数。 */
+        private Long unpricedRoutedRequests;
+        /** 当日参与 Token 省费对比的路由请求数。 */
+        private Long pricedTokenRoutedRequests;
         /** 当日 Token 省费对比输入 Token。 */
         private Long pricedTokenInputTokens;
         /** 当日 Token 省费对比缓存命中输入 Token。 */
