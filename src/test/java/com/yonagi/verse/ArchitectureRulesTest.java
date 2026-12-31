@@ -87,6 +87,18 @@ class ArchitectureRulesTest {
                             "com.yonagi.verse.common.async.outbox..",
                             "com.yonagi.verse.common.messaging..");
 
+    @ArchTest
+    static final ArchRule LLM_ROUTING_DOMAIN_SHOULD_NOT_DEPEND_ON_ONNX_OR_INFRA =
+            noClasses().that().resideInAPackage("com.yonagi.verse.modules.llm.domain.routing..")
+                    .should().dependOnClassesThat().resideInAnyPackage(
+                            "ai.onnxruntime..",
+                            "com.yonagi.verse.modules.llm.infra..");
+
+    @ArchTest
+    static final ArchRule LLM_DOMAIN_SHOULD_NOT_DEPEND_ON_ONNX =
+            noClasses().that().resideInAPackage("com.yonagi.verse.modules.llm.domain..")
+                    .should().dependOnClassesThat().resideInAnyPackage("ai.onnxruntime..");
+
     private static ArchCondition<JavaClass> onlyAccessOtherModulesApi() {
         return new ArchCondition<>("only depend on another module's api package") {
             @Override

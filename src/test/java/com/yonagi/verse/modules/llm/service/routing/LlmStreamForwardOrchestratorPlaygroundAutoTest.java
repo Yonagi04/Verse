@@ -126,6 +126,10 @@ class LlmStreamForwardOrchestratorPlaygroundAutoTest {
         assertEquals(104L, result.decision().actualServiceId());
         assertEquals("m4", result.decision().actualModelAlias());
         assertEquals(3, result.decision().rejectedCount());
+        assertEquals("SEMANTIC_HYBRID", result.decision().classificationSource());
+        assertEquals(7L, result.decision().classifyLatencyMs());
+        assertEquals(0.83D, result.decision().semanticTopSimilarity());
+        assertEquals("日常寒暄", result.decision().semanticMatchedCategory());
         // topCandidates 仅来自通过工作台预滤的兼容候选，不含已被参数淘汰的 m1/m2/m3
         assertEquals(1, result.decision().topCandidates().size());
         assertEquals(104L, result.decision().topCandidates().getFirst().serviceId());
@@ -270,7 +274,13 @@ class LlmStreamForwardOrchestratorPlaygroundAutoTest {
                 false, false, false, false, false, false, false, Set.of(),
                 10L, null, 1, 0, 0, 0, 0, false, RequestProfile.ChatProtocolFacts.EMPTY);
         ComplexityAssessment assessment = new ComplexityAssessment(
-                ComplexityTier.L1_SIMPLE, TaskDomain.GENERAL, 10, 0.9D, false);
+                ComplexityTier.L1_SIMPLE, TaskDomain.GENERAL, 10, 0.9D, false,
+                com.yonagi.verse.modules.llm.domain.routing.ClassificationSource.SEMANTIC_HYBRID,
+                7L,
+                new ComplexityAssessment.SemanticDiagnostic(
+                        false, ComplexityTier.L1_SIMPLE, TaskDomain.GENERAL,
+                        ComplexityTier.L1_SIMPLE, TaskDomain.GENERAL, true,
+                        0.83D, 0.88D, 0.65D, "l1-gen-greet-01", "日常寒暄", false));
         return new RoutingPlan(
                 "auto", RouteStrategy.BALANCED, RouteStrategy.BALANCED.defaultWeights(),
                 assessment, reqProfile, policy, candidates, List.of(), 2L, null, false);

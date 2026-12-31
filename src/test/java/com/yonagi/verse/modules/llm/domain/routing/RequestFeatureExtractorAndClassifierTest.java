@@ -181,6 +181,8 @@ class RequestFeatureExtractorAndClassifierTest {
 
     @Test
     void handlesVeryLargeInputLinearlyWithoutReDoS() {
+        // 先预热 Fastjson2 静态类加载，确保计时衡量的是实际特征提取与清洗耗时而非首次类初始化。
+        extractor.extract("{\"model\":\"auto\",\"input\":\"warmup\"}", ModelOperation.RESPONSES);
         String repeated = "普通中文业务文本内容 ".repeat(12_000);
         String body = "{\"model\":\"auto\",\"input\":\"" + repeated + "\"}";
         long startNanos = System.nanoTime();
@@ -260,5 +262,39 @@ class RequestFeatureExtractorAndClassifierTest {
         RequestProfile fnCallProfile = extractor.extract(responsesWithFnCall, ModelOperation.RESPONSES);
         assertTrue(fnCallProfile.hasToolRoleHistory());
         assertTrue(fnCallProfile.estimatedInputTokens() >= 300L);
+    }
+
+    @Test
+    void extractsCleanedSemanticTextAndRedactsPromptFromToString() {
+        String secretPrompt = "MY_SUPER_SECRET_USER_QUERY_98765";
+        String body = "{\"model\":\"auto\",\"messages\":["
+                + "{\"role\":\"system\",\"content\":\"你是资深系统架构师，总是输出详尽的分布式证明\"},"
+                + "{\"role\":\"user\",\"content\":\"" + secretPrompt
+                + " ```java\\npublic class VeryLongCode { int x = 1; }\\n``` "
+                + "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ "
+                + "https://example.com/very/long/path/with/many/segments/that/exceeds/forty/chars?token=abc\"}"
+                + "]}";
+        RequestProfile profile = extractor.extract(body, ModelOperation.CHAT_COMPLETIONS);
+
+        assertTrue(profile.semanticText().contains(secretPrompt));
+        assertTrue(profile.semanticText().contains("[代码片段]"));
+        assertTrue(profile.semanticText().contains("[二进制附件]"));
+        assertTrue(profile.semanticText().contains("[链接]"));
+        assertFalse(profile.semanticText().contains("VeryLongCode"));
+        assertFalse(profile.semanticText().contains("iVBORw0KGgo"));
+        assertFalse(profile.semanticText().contains("资深系统架构师"), "存在用户提问时不应混入 System Prompt 污染语义");
+        // INV-06：RequestProfile.toString() 严禁泄露原始 Prompt 文本
+        assertFalse(profile.toString().contains(secretPrompt), "toString() 绝不可明文输出 semanticText");
+        assertTrue(profile.toString().contains("semanticTextLength="));
+
+        // 短追问（< 20 字符）自动前置拼接倒数第 2 轮用户提问
+        String followUp = "{\"model\":\"auto\",\"messages\":["
+                + "{\"role\":\"user\",\"content\":\"用 Java 写一个无锁环形队列并解决 ABA 问题\"},"
+                + "{\"role\":\"assistant\",\"content\":\"好的...\"},"
+                + "{\"role\":\"user\",\"content\":\"为什么？\"}"
+                + "]}";
+        RequestProfile followProfile = extractor.extract(followUp, ModelOperation.CHAT_COMPLETIONS);
+        assertTrue(followProfile.semanticText().contains("无锁环形队列"));
+        assertTrue(followProfile.semanticText().contains("为什么？"));
     }
 }

@@ -255,5 +255,36 @@ class LlmRoutingControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("0"))
                 .andExpect(jsonPath("$.data").value(true));
+
+        // 校验 /simulate 正确序列化分类来源、耗时与 semanticInsight 诊断字段
+        com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteSimulateRespDTO sim =
+                new com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteSimulateRespDTO();
+        sim.setOperation("CHAT_COMPLETIONS");
+        sim.setEffectiveStrategy("BALANCED");
+        sim.setComplexityTier("L3_COMPLEX");
+        sim.setTaskDomain("CODING");
+        sim.setClassifierMode("SHADOW_COMPARE");
+        sim.setClassificationSource("HEURISTIC");
+        sim.setClassifyLatencyMs(8L);
+        com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteSimulateRespDTO.SemanticInsightItem insight =
+                new com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteSimulateRespDTO.SemanticInsightItem();
+        insight.setObservedOnly(Boolean.TRUE);
+        insight.setSemanticTier("L4_REASONING");
+        insight.setMatchedAnchorCategory("数学证明与公式推导");
+        insight.setTopSimilarity(0.84D);
+        sim.setSemanticInsight(insight);
+        when(manageService.simulate(eq(1L), eq(10L), any())).thenReturn(sim);
+
+        fullMvc.perform(post("/api/v1/llm-routing/simulate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"prompt\":\"用拉格朗日乘数法证明柯西不等式\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("0"))
+                .andExpect(jsonPath("$.data.classifierMode").value("SHADOW_COMPARE"))
+                .andExpect(jsonPath("$.data.classificationSource").value("HEURISTIC"))
+                .andExpect(jsonPath("$.data.classifyLatencyMs").value(8))
+                .andExpect(jsonPath("$.data.semanticInsight.observedOnly").value(true))
+                .andExpect(jsonPath("$.data.semanticInsight.semanticTier").value("L4_REASONING"))
+                .andExpect(jsonPath("$.data.semanticInsight.matchedAnchorCategory").value("数学证明与公式推导"));
     }
 }

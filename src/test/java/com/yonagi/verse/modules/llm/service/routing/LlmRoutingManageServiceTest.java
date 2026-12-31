@@ -319,12 +319,20 @@ class LlmRoutingManageServiceTest {
                 new com.yonagi.verse.modules.llm.domain.routing.MultiObjectiveRouteScorer.ScoredCandidate(
                         desc, new com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfile(2, 80, 80, 80, 80, 0, "CATALOG"),
                         80D, 1.2D, false, 0.8D, 0.9D, 0.85D, 1.0D, 0D, 0.88D, false, false);
+        ComplexityAssessment semanticAssessment = new ComplexityAssessment(
+                ComplexityTier.L4_REASONING, TaskDomain.REASONING, 90, 0.9D, false,
+                com.yonagi.verse.modules.llm.domain.routing.ClassificationSource.SEMANTIC_HYBRID,
+                9L,
+                new ComplexityAssessment.SemanticDiagnostic(
+                        false, ComplexityTier.L1_SIMPLE, TaskDomain.GENERAL,
+                        ComplexityTier.L4_REASONING, TaskDomain.REASONING, false,
+                        0.86D, 0.91D, 0.78D, "l4-reason-math-01", "数学证明与公式推导", false));
         SmartModelRouter.SimulationOutcome richOutcome = new SmartModelRouter.SimulationOutcome(
                 RoutePolicyConfig.defaultConfig(true),
                 RouteStrategy.BALANCED,
                 RouteStrategy.BALANCED.defaultWeights(),
                 new RequestFeatureExtractor().extract("{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", ModelOperation.CHAT_COMPLETIONS),
-                new ComplexityAssessment(ComplexityTier.L4_REASONING, TaskDomain.REASONING, 90, 0.9D, false),
+                semanticAssessment,
                 List.of(new RoutingPlan.PlannedCandidate(m1, com.yonagi.verse.modules.llm.api.UpstreamProtocol.OPENAI_COMPAT, sc)),
                 List.of(new com.yonagi.verse.modules.llm.domain.routing.HardConstraintFilter.RejectedCandidate(102L, "custom-llm", "OPTED_OUT_OF_AUTO", false)),
                 3L);
@@ -336,6 +344,11 @@ class LlmRoutingManageServiceTest {
         assertEquals(1, simResp.getRankedCandidates().getFirst().getRank());
         assertEquals(1, simResp.getRejectedCandidates().size());
         assertEquals("OPTED_OUT_OF_AUTO", simResp.getRejectedCandidates().getFirst().getReason());
+        assertEquals("HEURISTIC", simResp.getClassifierMode());
+        assertEquals("SEMANTIC_HYBRID", simResp.getClassificationSource());
+        assertEquals(9L, simResp.getClassifyLatencyMs());
+        assertEquals("数学证明与公式推导", simResp.getSemanticInsight().getMatchedAnchorCategory());
+        assertEquals(0.86D, simResp.getSemanticInsight().getTopSimilarity());
 
         // 4. 非法模拟操作与非法 reasoningEffort -> A000719
         LlmRouteSimulateReqDTO badOp = new LlmRouteSimulateReqDTO();

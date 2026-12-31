@@ -240,6 +240,20 @@ class PlaygroundAutoRoutingTest {
     }
 
     @Test
+    void legacySnapshotWithoutSemanticFieldsDeserializesCleanly() {
+        String legacyJson = "{\"modelName\":\"deepseek-chat\",\"autoRouted\":true,\"requestedModel\":\"auto\","
+                + "\"routingDecision\":{\"requestedModel\":\"auto\",\"effectiveStrategy\":\"BALANCED\","
+                + "\"complexityTier\":\"L1_SIMPLE\",\"taskDomain\":\"GENERAL\",\"confidence\":0.85,"
+                + "\"actualModelAlias\":\"deepseek-chat\",\"topCandidates\":[]}}";
+        WorkbenchTypes.SnapshotDTO parsed = WorkbenchJson.read(legacyJson, WorkbenchTypes.SnapshotDTO.class);
+        assertNotNull(parsed.getRoutingDecision());
+        assertEquals("deepseek-chat", parsed.getRoutingDecision().getActualModelAlias());
+        assertNull(parsed.getRoutingDecision().getClassificationSource());
+        assertNull(parsed.getRoutingDecision().getClassifyLatencyMs());
+        assertNull(parsed.getRoutingDecision().getSemanticMatchedCategory());
+    }
+
+    @Test
     void roundAcceptsTopPZeroAndQueriesAutoOptionsOnlyOnceAcrossMultipleAutoLanes() {
         UserContext actor = new UserContext().setUserId(5L).setCurrentTenantId(200L);
         when(playgroundAccess.requireEnabled(actor, 200L)).thenReturn(snapshot(200L, TenantPlanTier.STANDARD));
