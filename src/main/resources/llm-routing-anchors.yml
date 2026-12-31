@@ -1,0 +1,731 @@
+# Verse 智能模型路由内置语义原型锚点目录（v2.0）
+# 4 档复杂度（L1_SIMPLE / L2_MODERATE / L3_COMPLEX / L4_REASONING）均衡覆盖，每档 30 条中英文典型意图，
+# 启动期由本地 ONNX Embedding 引擎（无指令对称编码）一次性预编码为 L2 归一化向量常驻内存。
+anchors:
+  # ==================== L1_SIMPLE（30 条：寒暄、简单问答、短翻译、基础改写、概念科普） ====================
+  - id: l1-gen-greet-01
+    category: 日常寒暄
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "你好，请问你是谁？能帮我做什么？"
+  - id: l1-gen-greet-02
+    category: 日常寒暄
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "早上好，今天心情不错，随便聊聊吧"
+  - id: l1-gen-greet-03
+    category: 日常寒暄
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "Hi there, how are you doing today?"
+  - id: l1-gen-fact-01
+    category: 基础常识问答
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "法国的首都是哪座城市？"
+  - id: l1-gen-fact-02
+    category: 基础常识问答
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "一年有多少个节气？春分通常在几月份？"
+  - id: l1-gen-fact-03
+    category: 基础常识问答
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "What is the boiling point of water at standard atmospheric pressure?"
+  - id: l1-gen-explain-01
+    category: 简短概念科普
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "用一句话通俗解释什么是 HTTP 协议"
+  - id: l1-gen-explain-02
+    category: 简短概念科普
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "一句话科普什么是勾股定理，不需要推导"
+  - id: l1-gen-explain-03
+    category: 简短概念科普
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "简单说明一下什么是单例设计模式，用大白话讲"
+  - id: l1-gen-explain-04
+    category: 简短概念科普
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "Briefly explain what DNS is in one simple sentence."
+  - id: l1-gen-explain-05
+    category: 简短概念科普
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "什么是通货膨胀？给小学生讲明白就行"
+  - id: l1-gen-translate-01
+    category: 短文本翻译
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "把这句话翻译成英文：明天下午三点在会议室开会"
+  - id: l1-gen-translate-02
+    category: 短文本翻译
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "请将以下英文翻译为中文：Thank you for your prompt reply and continued support."
+  - id: l1-gen-translate-03
+    category: 短文本翻译
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "Translate 'Happy New Year and best wishes' into Japanese and Chinese."
+  - id: l1-gen-translate-04
+    category: 短文本翻译
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "帮我把这句英文报错翻译成中文：Connection refused by remote host"
+  - id: l1-gen-rewrite-01
+    category: 简短润色改写
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "帮我把这句话改得更礼貌一些：你赶紧把资料发给我"
+  - id: l1-gen-rewrite-02
+    category: 简短润色改写
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "检查下面这句话有没有错别字和语病：今天天气真好，我们去公园散步把。"
+  - id: l1-gen-rewrite-03
+    category: 简短润色改写
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "Rewrite this email greeting to sound more polite and professional."
+  - id: l1-gen-template-01
+    category: 简单日常模板
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "帮我写一份简单的在职证明模板，用于办理签证"
+  - id: l1-gen-template-02
+    category: 简单日常模板
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "帮我拟一条两句话的请假微信发给直属领导"
+  - id: l1-gen-naming-01
+    category: 简单起名与列举
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "帮我给一只橘色小猫起五个可爱又好听的名字"
+  - id: l1-gen-naming-02
+    category: 简单起名与列举
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "Give me 5 catchy names for a small neighborhood coffee shop."
+  - id: l1-gen-extract-01
+    category: 简单信息提取
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "从下面这句话里提取人名、日期和地点：张三将于5月10日在上海参加展会"
+  - id: l1-gen-extract-02
+    category: 简单信息提取
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "判断这条商品评论的情感倾向是正面、负面还是中性：物流很快，包装完好"
+  - id: l1-gen-format-01
+    category: 基础格式转换
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "把这几个城市名转换成逗号分隔的一行：北京、上海、广州、深圳"
+  - id: l1-gen-life-01
+    category: 生活实用问答
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "西红柿炒鸡蛋最简单的家常做法需要哪几步？"
+  - id: l1-gen-life-02
+    category: 生活实用问答
+    tier: L1_SIMPLE
+    domain: GENERAL
+    weight: 1.0
+    text: "去日本旅游需要提前准备转换插头吗？"
+  - id: l1-code-cmd-01
+    category: 基础命令速查
+    tier: L1_SIMPLE
+    domain: CODING
+    weight: 1.0
+    text: "Linux 里查看当前目录磁盘占用的命令是什么？"
+  - id: l1-code-cmd-02
+    category: 基础命令速查
+    tier: L1_SIMPLE
+    domain: CODING
+    weight: 1.0
+    text: "Git 如何撤销最近一次还没 push 的 commit？给我一行命令就行"
+  - id: l1-code-cmd-03
+    category: 基础命令速查
+    tier: L1_SIMPLE
+    domain: CODING
+    weight: 1.0
+    text: "What is the git command to list all local branches?"
+
+  # ==================== L2_MODERATE（30 条：常规写作、总结对比、单函数代码/SQL、中等分析） ====================
+  - id: l2-gen-write-01
+    category: 常规职场文案
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "帮我写一封 300 字左右的周报总结，包含本周完成事项、遇到的问题和下周计划"
+  - id: l2-gen-write-02
+    category: 常规职场文案
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "起草一份面向企业客户的产品版本更新公告，突出新上线的权限管理与统计图表功能"
+  - id: l2-gen-write-03
+    category: 常规职场文案
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "Write a 400-word blog post introducing the benefits of automated testing for small engineering teams."
+  - id: l2-gen-summary-01
+    category: 会议与文档摘要
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "请帮我把这段会议纪要整理成结构化要点，列出结论、待办事项和对应负责人"
+  - id: l2-gen-summary-02
+    category: 会议与文档摘要
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "总结这篇文章的三个核心论点，并指出作者给出的主要数据支撑"
+  - id: l2-gen-summary-03
+    category: 会议与文档摘要
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "Summarize the key takeaways and action items from this product feedback document."
+  - id: l2-gen-compare-01
+    category: 常规方案对比
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "对比一下 MySQL 和 PostgreSQL 在中小项目中的优缺点和适用场景"
+  - id: l2-gen-compare-02
+    category: 常规方案对比
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "比较 Redis 和 Memcached 在缓存场景下的主要差异，列一个表格"
+  - id: l2-gen-compare-03
+    category: 常规方案对比
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "Compare REST API and GraphQL in terms of caching, flexibility, and learning curve."
+  - id: l2-gen-plan-01
+    category: 常规计划与提纲
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "帮我制定一份为期三天的成都自由行攻略，包含每日路线、交通和美食推荐"
+  - id: l2-gen-plan-02
+    category: 常规计划与提纲
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "为一场 15 分钟的新人入职技术培训设计一份 PPT 大纲与每页要点"
+  - id: l2-gen-plan-03
+    category: 常规计划与提纲
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "Create a 4-week study roadmap for learning TypeScript coming from plain JavaScript."
+  - id: l2-gen-translate-01
+    category: 专业文档翻译
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "将下面这段技术说明文档准确翻译为自然流畅的英文，保留专业术语一致性"
+  - id: l2-gen-extract-01
+    category: 结构化整理
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "从以下十条客户工单中归纳高频问题分类，并按出现频率排序输出 JSON"
+  - id: l2-gen-interview-01
+    category: 面试题与常规解析
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "准备 8 道中级 Java 后端面试题，涵盖 Spring 事务和常用集合，并附简明参考答案"
+  - id: l2-code-func-01
+    category: 单函数脚本编写
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "用 Python 写一个函数，批量读取文件夹里的 CSV 并合并去重后导出"
+  - id: l2-code-func-02
+    category: 单函数脚本编写
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "用 Java 写一个快速排序算法，并处理空数组和重复元素边界"
+  - id: l2-code-func-03
+    category: 单函数脚本编写
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "用 TypeScript 写一个防抖 debounce 和节流 throttle 工具函数"
+  - id: l2-code-func-04
+    category: 单函数脚本编写
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "Write a Python function to parse ISO-8601 timestamps and group log records by hour."
+  - id: l2-code-func-05
+    category: 单函数脚本编写
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "写一个正则表达式验证中国大陆手机号和常见邮箱格式，并给出 Java 使用示例"
+  - id: l2-code-sql-01
+    category: 常规 SQL 编写
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "写一条 MySQL 查询语句，按月统计每个用户的订单总金额并取前 10 名"
+  - id: l2-code-sql-02
+    category: 常规 SQL 编写
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "Write a SQL query using window functions to find the second highest salary per department."
+  - id: l2-code-ui-01
+    category: 常规前端组件
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "用 Vue 3 和 Composition API 写一个带搜索过滤和分页的表格组件示例"
+  - id: l2-code-api-01
+    category: 常规后端接口
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "在 Spring Boot 里写一个支持文件上传和大小校验的 REST Controller 接口"
+  - id: l2-code-test-01
+    category: 常规单元测试
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "给这个日期格式化工具类补写几条 JUnit 5 单元测试，覆盖空值和跨年场景"
+  - id: l2-code-explain-01
+    category: 代码解释与注释
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "逐行解释这段代码的作用，并指出有没有明显的空指针隐患 [代码片段]"
+  - id: l2-code-docker-01
+    category: 常规运维配置
+    tier: L2_MODERATE
+    domain: CODING
+    weight: 1.0
+    text: "帮我写一个多阶段构建的 Dockerfile 来打包和运行 Spring Boot 应用"
+  - id: l2-reason-calc-01
+    category: 常规逻辑与应用计算
+    tier: L2_MODERATE
+    domain: REASONING
+    weight: 1.0
+    text: "按每月定投 2000 元、年化收益率 6% 复利计算，坚持 10 年后的本息总额大约是多少？给出计算步骤"
+  - id: l2-reason-calc-02
+    category: 常规逻辑与应用计算
+    tier: L2_MODERATE
+    domain: REASONING
+    weight: 1.0
+    text: "Explain step by step how to compute the compound annual growth rate from quarterly revenue numbers."
+  - id: l2-reason-analyze-01
+    category: 常规业务归因分析
+    tier: L2_MODERATE
+    domain: GENERAL
+    weight: 1.0
+    text: "分析一个 SaaS 产品试用转化率从 12% 降到 8% 的常见原因，并给出排查清单"
+
+  # ==================== L3_COMPLEX（30 条：复杂架构设计、并发与性能排障、重构、深度多维分析） ====================
+  - id: l3-code-arch-01
+    category: 高并发系统架构设计
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "设计一个支持多租户配额隔离、熔断降级和流式透传的高并发 LLM API 网关架构，给出核心模块划分与失败恢复方案"
+  - id: l3-code-arch-02
+    category: 高并发系统架构设计
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "请设计一个基于本地消息表 Outbox 与幂等消费的分布式订单对账系统，处理乱序、重复投递与部分提交场景"
+  - id: l3-code-arch-03
+    category: 高并发系统架构设计
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "Design a multi-region rate limiter with token bucket semantics, Redis failover strategy, and eventual consistency trade-offs."
+  - id: l3-code-conc-01
+    category: 底层并发与锁机制
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "用 Java 实现一个高性能无锁环形队列，分析伪共享填充与 CAS 下的 ABA 问题并给出完整解决方案"
+  - id: l3-code-conc-02
+    category: 底层并发与锁机制
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "排查 MySQL InnoDB 在可重复读隔离级别下因间隙锁和唯一索引冲突导致的线上死锁，给出加锁分析与改写方案"
+  - id: l3-code-conc-03
+    category: 底层并发与锁机制
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "Implement a lock-free concurrent LRU cache in Rust or Java handling memory reclamation and contention."
+  - id: l3-code-debug-01
+    category: 复杂线上故障排障
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "线上 Spring WebFlux 服务在高并发流式 SSE 转发时出现 Netty 堆外内存缓慢泄漏和线程阻塞，如何系统定位根因并彻底修复？"
+  - id: l3-code-debug-02
+    category: 复杂线上故障排障
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "微服务升级后出现周期性 Full GC 和 RT 毛刺，结合线程转储和堆内存指标给出完整的排障思路与调优策略"
+  - id: l3-code-debug-03
+    category: 复杂线上故障排障
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "Diagnose an intermittent distributed race condition where concurrent webhook callbacks double-credit a customer balance."
+  - id: l3-code-refactor-01
+    category: 复杂代码重构与解耦
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "将这个耦合了权限校验、数据库事务、Redis 缓存与外部 HTTP 调用的千行 God Class 拆分为清晰的分层架构，确保事务边界和一致性不回退"
+  - id: l3-code-refactor-02
+    category: 复杂代码重构与解耦
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "重构多供应商异构协议适配器层，统一处理流式重试、错误归一化、超时取消与用量核算，给出接口契约和关键实现"
+  - id: l3-code-refactor-03
+    category: 复杂代码重构与解耦
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "Refactor a tightly coupled monolith payment workflow into an idempotent state machine with compensating transactions."
+  - id: l3-code-db-01
+    category: 复杂数据库与索引调优
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "亿级流水表在多维组合条件查询和深分页时出现慢查询，如何设计联合索引、冷热分区、预聚合方案及平滑在线迁移步骤？"
+  - id: l3-code-db-02
+    category: 复杂数据库与索引调优
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "设计数据库与 Redis 缓存的双写一致性方案，涵盖缓存击穿、延迟双删局限、写栅栏版本与异常回放修复"
+  - id: l3-code-sec-01
+    category: 安全审计与漏洞修复
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "对这个多租户 OAuth2 + Webhook 回调系统做全面安全威胁建模，指出 SSRF、重放攻击、越权与竞态漏洞并给出修复代码"
+  - id: l3-code-sec-02
+    category: 安全审计与漏洞修复
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "Audit this authentication token refresh and session revocation flow for race conditions, CSRF, and privilege escalation."
+  - id: l3-code-sched-01
+    category: 复杂并发组件实现
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "用 TypeScript 设计一个支持取消信号、单任务超时、并发上限、优先级队列和指数退避重试的异步任务调度器并处理全部边界"
+  - id: l3-code-k8s-01
+    category: 复杂云原生与网络排障
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "Kubernetes 集群滚动发布期间偶发上游 502 与长连接中断，分析 preStop、EndpointSlice 摘流、连接保活与优雅停机的全链路时序"
+  - id: l3-code-compiler-01
+    category: 底层解析器与引擎实现
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "实现一个支持操作符优先级、短路求值、类型检查和安全沙箱限制的表达式解析与求值引擎"
+  - id: l3-code-agent-01
+    category: 复杂 Agent 编排设计
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "设计支持多步工具调用、状态持久化、人工审批中断恢复与上下文压缩的 Agent 执行引擎"
+  - id: l3-gen-strategy-01
+    category: 复杂技术方案权衡
+    tier: L3_COMPLEX
+    domain: GENERAL
+    weight: 1.0
+    text: "在团队规模有限的前提下，评估模块化单体向微服务演进的成本、一致性代价、可观测改造与阶段性拆分边界"
+  - id: l3-gen-strategy-02
+    category: 复杂技术方案权衡
+    tier: L3_COMPLEX
+    domain: GENERAL
+    weight: 1.0
+    text: "针对高波动 AI API 成本设计多层级预算控制、实时计费对账与分时定价体系，权衡精度、延迟与锁竞争"
+  - id: l3-gen-strategy-03
+    category: 复杂技术方案权衡
+    tier: L3_COMPLEX
+    domain: GENERAL
+    weight: 1.0
+    text: "Evaluate build-vs-buy trade-offs for an enterprise multi-tenant observability pipeline under strict data residency and SLA constraints."
+  - id: l3-gen-review-01
+    category: 深度代码与方案评审
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "以对抗式视角审查这份 L3 架构方案，逐条找出并发竞态、失败恢复盲区、数据权威冲突与兼容性隐患"
+  - id: l3-gen-legal-01
+    category: 复杂条款与合规分析
+    tier: L3_COMPLEX
+    domain: GENERAL
+    weight: 1.0
+    text: "从跨境数据合规与 SaaS 服务协议角度，逐条分析多租户 AI 平台的数据留存、审计脱敏与责任限制条款风险"
+  - id: l3-gen-finance-01
+    category: 复杂财务与指标建模
+    tier: L3_COMPLEX
+    domain: GENERAL
+    weight: 1.0
+    text: "构建多套餐 SaaS 订阅业务的 LTV/CAC、留存队列、毛利敏感性与用量超额计费模型，并分析不同定价阶梯的影响"
+  - id: l3-reason-opt-01
+    category: 复杂工程权衡与建模
+    tier: L3_COMPLEX
+    domain: REASONING
+    weight: 1.0
+    text: "设计一个综合能力、价格、延迟和可用性的多目标路由打分模型，讨论归一化方法、冷启动偏置与帕累托前沿调参"
+  - id: l3-reason-opt-02
+    category: 复杂工程权衡与建模
+    tier: L3_COMPLEX
+    domain: REASONING
+    weight: 1.0
+    text: "Analyze the queueing theory dynamics of a bounded thread pool with head-of-line timeouts and derive optimal queue depth."
+  - id: l3-gen-research-01
+    category: 深度跨源综合分析
+    tier: L3_COMPLEX
+    domain: GENERAL
+    weight: 1.0
+    text: "系统对比现代向量检索索引 HNSW、IVF-PQ 与 DiskANN 在召回率、内存占用、动态增删与磁盘 IO 下的工程取舍"
+  - id: l3-code-perf-01
+    category: 极致性能优化分析
+    tier: L3_COMPLEX
+    domain: CODING
+    weight: 1.0
+    text: "将 Java 侧文本分词与矩阵向量余弦计算热点路径优化到亚毫秒级，分析对象分配、逃逸分析、SIMD 与缓存局部性"
+
+  # ==================== L4_REASONING（30 条：严格数学证明、竞赛算法、形式化推理、多约束逻辑博弈） ====================
+  - id: l4-reason-math-01
+    category: 数学证明与公式推导
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "请用拉格朗日乘数法严格证明柯西-施瓦茨不等式，并讨论等号成立的充要条件"
+  - id: l4-reason-math-02
+    category: 数学证明与公式推导
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "严格证明连续函数在闭区间上必一致连续，给出基于有限覆盖定理的完整推导过程"
+  - id: l4-reason-math-03
+    category: 数学证明与公式推导
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "证明任意大于 1 的正整数都能唯一分解为素数的乘积，并明确指出欧几里得引理在唯一性中的作用"
+  - id: l4-reason-math-04
+    category: 数学证明与公式推导
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "Prove rigorously that every compact subset of a Hausdorff topological space is closed, and give a counterexample when Hausdorff fails."
+  - id: l4-reason-math-05
+    category: 数学证明与公式推导
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "求解并推导带边界条件的二阶非齐次线性微分方程通解，验证解的唯一性与稳定性"
+  - id: l4-reason-math-06
+    category: 数学证明与公式推导
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "利用数学归纳法与母函数推导卡特兰数的闭式通项公式，并证明其渐近增长阶"
+  - id: l4-reason-prob-01
+    category: 概率论与随机过程推导
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "在马尔可夫链满足不可约和非周期条件下，推导平稳分布存在唯一性以及大数定律收敛速度边界"
+  - id: l4-reason-prob-02
+    category: 概率论与随机过程推导
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "计算带吸收壁的一维非对称随机游走在到达右边界前的期望步数与吸收概率，给出严格递推求解"
+  - id: l4-reason-prob-03
+    category: 概率论与随机过程推导
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "Derive the Bayes-optimal decision threshold under asymmetric misclassification costs and prove minimax optimality."
+  - id: l4-reason-algo-01
+    category: 竞赛级算法设计与证明
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "给定带负权边与动态边权修改的有向图，设计支持在线最短路与负环检测的高效算法，并严格证明时间与空间复杂度"
+  - id: l4-reason-algo-02
+    category: 竞赛级算法设计与证明
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "利用斜率优化与四边形不等式将 O(n^3) 区间动态规划降到 O(n log n)，给出状态转移方程与单调性证明"
+  - id: l4-reason-algo-03
+    category: 竞赛级算法设计与证明
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "设计基于最大流最小割定理的二分图带权闭合子图求解算法，证明建图等价性并分析最坏复杂度"
+  - id: l4-reason-algo-04
+    category: 竞赛级算法设计与证明
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "Prove that the greedy algorithm yields a (1 - 1/e)-approximation for monotone submodular maximization under a cardinality constraint."
+  - id: l4-reason-algo-05
+    category: 竞赛级算法设计与证明
+    tier: L4_REASONING
+    domain: CODING
+    weight: 1.0
+    text: "给出持久化线段树结合树链剖分求解动态树上第 k 小路径问题的完整算法证明与边界无错代码"
+  - id: l4-reason-logic-01
+    category: 多约束逻辑谜题推理
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "甲乙丙丁四人中只有一人说了真话，且各自陈述互相指认矛盾，请枚举并严格推导出究竟是谁做了这件事"
+  - id: l4-reason-logic-02
+    category: 多约束逻辑谜题推理
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "有 12 个外观相同的球其中 1 个重量不同但不知轻重，如何用无砝码天平仅称 3 次必然找出次品并判断轻重？给出完整决策树"
+  - id: l4-reason-logic-03
+    category: 多约束逻辑谜题推理
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "Five houses in a row satisfy twelve interdependent logical constraints about colors, pets, and drinks; deduce the unique assignment step by step."
+  - id: l4-reason-logic-04
+    category: 多约束逻辑谜题推理
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "三名逻辑学家依次看到对方帽子颜色并在公共知识下逐步推断，形式化分析第 k 轮为何有人突然得出结论"
+  - id: l4-reason-game-01
+    category: 博弈论与机制设计
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "在海盗分金博弈扩展至 n 人且允许联盟投票时，用逆向归纳法求子博弈精炼纳什均衡并讨论边界奇偶性"
+  - id: l4-reason-game-02
+    category: 博弈论与机制设计
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "证明维克里-克拉克-格罗夫斯（VCG）拍卖机制满足占优策略激励相容性，并分析其预算平衡局限"
+  - id: l4-reason-game-03
+    category: 博弈论与机制设计
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "Find all pure and mixed-strategy Nash equilibria for this asymmetric 3x3 normal-form game and prove uniqueness."
+  - id: l4-reason-formal-01
+    category: 分布式一致性与形式化证明
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "给出 Raft 共识协议选举安全性和日志匹配性质的形式化不变式证明，并构造网络分区下的反例说明为何不能直接提交前任期日志"
+  - id: l4-reason-formal-02
+    category: 分布式一致性与形式化证明
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "用反证法证明 FLP 不可能定理：在异步网络中只要存在一个节点可能崩溃，就不存在确定性共识协议"
+  - id: l4-reason-formal-03
+    category: 分布式一致性与形式化证明
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "Formally verify linearizability of this concurrent Dekker-style shutdown protocol under the Java Memory Model happens-before relation."
+  - id: l4-reason-formal-04
+    category: 形式化理论与可计算性
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "利用规约证明停机问题不可判定，并进一步证明任意非平凡语义性质的莱斯定理"
+  - id: l4-reason-optim-01
+    category: 凸优化与运筹规划
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "建立带非线性约束与整数决策变量的凸优化对偶问题，推导 KKT 条件并证明强对偶性成立的 Slater 条件"
+  - id: l4-reason-optim-02
+    category: 凸优化与运筹规划
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "Prove convergence rate O(1/T) for mirror descent on strongly convex objectives and derive the optimal step-size schedule."
+  - id: l4-reason-crypto-01
+    category: 密码学与数论证明
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "基于离散对数困难假设证明 Schnorr 零知识身份认证协议的完备性、特殊可靠性与诚实验证者零知识性"
+  - id: l4-reason-physics-01
+    category: 理论物理与复杂推导
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "从最小作用量原理出发通过欧拉-拉格朗日方程推导广义坐标下的双摆耦合非线性运动方程并分析小振动简正模"
+  - id: l4-reason-causal-01
+    category: 复杂因果推断与反事实证明
+    tier: L4_REASONING
+    domain: REASONING
+    weight: 1.0
+    text: "给定带未观测混杂因子的因果有向无环图，使用 do-calculus 三条规则严格判定干预分布 P(Y|do(X)) 是否可识别并给出识别公式"
