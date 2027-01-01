@@ -1830,9 +1830,13 @@ CREATE TABLE IF NOT EXISTS `t_llm_route_policy` (
     `id`                         BIGINT           NOT NULL AUTO_INCREMENT COMMENT '自增主键',
     `policy_id`                  BIGINT           NOT NULL COMMENT '策略唯一业务ID（Snowflake）',
     `tenant_id`                  BIGINT           NOT NULL COMMENT '租户业务ID',
-    `route_alias`                VARCHAR(32)      NOT NULL DEFAULT 'auto' COMMENT '路由别名，首期固定为 auto',
-    `enabled`                    TINYINT          NOT NULL DEFAULT 1 COMMENT '是否启用智能路由：0=关闭, 1=启用',
+    `route_alias`                VARCHAR(48)      NOT NULL DEFAULT 'auto' COMMENT '路由别名：默认 auto 或自定义 auto:<slug>',
+    `enabled`                    TINYINT          NOT NULL DEFAULT 1 COMMENT 'route_alias=auto 时为租户智能路由总开关；自定义组时为该组启停开关：0=关闭, 1=启用',
+    `default_group_enabled`      TINYINT          NOT NULL DEFAULT 1 COMMENT '默认 auto 组独立启停开关（仅 route_alias=auto 生效，关闭不影响自定义组）',
+    `display_name`               VARCHAR(64)      DEFAULT NULL COMMENT '自定义路由组展示名称（默认 auto 组为空）',
+    `description`                VARCHAR(255)     DEFAULT NULL COMMENT '自定义路由组描述说明',
     `default_strategy`           VARCHAR(24)      NOT NULL DEFAULT 'BALANCED' COMMENT '默认策略：BALANCED/COST_FIRST/QUALITY_FIRST/LATENCY_FIRST',
+    `min_quality_tier`           VARCHAR(24)      DEFAULT NULL COMMENT '最低能力档位保底：NULL=不限 / L2_MODERATE / L3_COMPLEX',
     `weight_capability`          TINYINT UNSIGNED DEFAULT NULL COMMENT '自定义能力权重百分比(0-100)，四项须全空或全非空且和为100',
     `weight_cost`                TINYINT UNSIGNED DEFAULT NULL COMMENT '自定义成本权重百分比(0-100)',
     `weight_latency`             TINYINT UNSIGNED DEFAULT NULL COMMENT '自定义延迟权重百分比(0-100)',
@@ -1841,7 +1845,7 @@ CREATE TABLE IF NOT EXISTS `t_llm_route_policy` (
     `stickiness_ttl_seconds`     INT              NOT NULL DEFAULT 1800 COMMENT '会话粘性TTL（秒，范围 60~86400）',
     `max_failover_attempts`      TINYINT UNSIGNED NOT NULL DEFAULT 3 COMMENT '单次请求最多尝试候选数（范围 1~5）',
     `unpriced_model_policy`      VARCHAR(24)      NOT NULL DEFAULT 'MEDIAN_FALLBACK' COMMENT '未定价模型处理：MEDIAN_FALLBACK/PENALIZE',
-    `shadow_mode_enabled`        TINYINT          NOT NULL DEFAULT 0 COMMENT '是否开启影子模式：0=否, 1=是',
+    `shadow_mode_enabled`        TINYINT          NOT NULL DEFAULT 0 COMMENT '是否开启影子模式：0=否, 1=是（仅 route_alias=auto 可开启）',
     `version`                    BIGINT           NOT NULL DEFAULT 0 COMMENT '乐观锁并发版本号',
     `updated_by`                 BIGINT           DEFAULT NULL COMMENT '最近修改人用户ID',
     `create_time`                DATETIME(3)      NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
@@ -1856,8 +1860,22 @@ CREATE TABLE IF NOT EXISTS `t_llm_route_policy` (
             AND (`weight_capability` + `weight_cost` + `weight_latency` + `weight_availability`) = 100)
     ),
     CONSTRAINT `ck_route_policy_stickiness_ttl` CHECK (`stickiness_ttl_seconds` BETWEEN 60 AND 86400),
-    CONSTRAINT `ck_route_policy_failover` CHECK (`max_failover_attempts` BETWEEN 1 AND 5)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='租户智能模型路由策略表';
+    CONSTRAINT `ck_route_policy_failover` CHECK (`max_failover_attempts` BETWEEN 1 AND 5),
+    CONSTRAINT `ck_route_policy_shadow_only_default` CHECK (`route_alias` = 'auto' OR `shadow_mode_enabled` = 0),
+    CONSTRAINT `ck_route_policy_min_quality_tier` CHECK (`min_quality_tier` IS NULL OR `min_quality_tier` IN ('L2_MODERATE', 'L3_COMPLEX'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='租户智能模型路由策略与命名路由组主表';
+
+CREATE TABLE IF NOT EXISTS `t_llm_route_group_model` (
+    `id`          BIGINT      NOT NULL AUTO_INCREMENT COMMENT '自增主键',
+    `tenant_id`   BIGINT      NOT NULL COMMENT '租户业务ID（与 t_llm_route_policy.tenant_id 一致）',
+    `policy_id`   BIGINT      NOT NULL COMMENT '路由组策略业务ID（关联 t_llm_route_policy.policy_id）',
+    `service_id`  BIGINT      NOT NULL COMMENT 'LLM服务业务ID（关联 t_llm_service.service_id）',
+    `create_time` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_rgm_policy_service` (`policy_id`, `service_id`),
+    KEY `idx_rgm_tenant_policy` (`tenant_id`, `policy_id`),
+    KEY `idx_rgm_tenant_service` (`tenant_id`, `service_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='自定义命名路由组显式候选模型关联表';
 
 CREATE TABLE IF NOT EXISTS `t_llm_service_route_profile` (
     `id`                  BIGINT           NOT NULL AUTO_INCREMENT COMMENT '自增主键',

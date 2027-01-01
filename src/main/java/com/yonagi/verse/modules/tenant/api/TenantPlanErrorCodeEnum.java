@@ -53,7 +53,10 @@ public enum TenantPlanErrorCodeEnum implements IErrorCode {
     PLAN_PLAYGROUND_LANE_LIMIT_EXCEEDED("A001814", "并行对比栏位数超出当前方案上限，请精简栏位或升级方案"),
 
     /** 当前环境未开放直连升级。 */
-    PLAN_DIRECT_UPGRADE_DISABLED("A001815", "当前环境暂未开放直接升级，请联系管理员或等待付费订阅上线");
+    PLAN_DIRECT_UPGRADE_DISABLED("A001815", "当前环境暂未开放直接升级，请联系管理员或等待付费订阅上线"),
+
+    /** 自定义命名路由组数量达当前方案上限。 */
+    PLAN_ROUTE_GROUP_LIMIT_EXCEEDED("A001816", "自定义路由组数量已达当前方案上限，请精简或升级方案");
 
     private final String code;
     private final String message;

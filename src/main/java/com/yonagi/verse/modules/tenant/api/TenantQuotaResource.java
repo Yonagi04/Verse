@@ -12,5 +12,8 @@ public enum TenantQuotaResource {
     LLM_SERVICE,
 
     /** PlayGround 预设总数（租户内当前成员维度）。 */
-    PLAYGROUND_PRESET
+    PLAYGROUND_PRESET,
+
+    /** 自定义命名路由组总数（租户维度，不含内置默认 auto）。 */
+    ROUTE_GROUP
 }

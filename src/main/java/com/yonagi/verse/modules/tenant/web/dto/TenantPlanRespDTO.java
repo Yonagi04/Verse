@@ -109,6 +109,8 @@ public class TenantPlanRespDTO {
         private Boolean peakPricingEnabled;
         /** 是否开放智能模型路由（model=auto）能力。 */
         private Boolean smartRoutingEnabled;
+        /** 自定义命名路由组数量上限。 */
+        private Integer maxCustomRouteGroups;
         /** 活跃 API Key 上限。 */
         private Integer maxApiKeys;
         /** 租户级 RPM 吞吐硬顶。 */
@@ -168,12 +170,14 @@ public class TenantPlanRespDTO {
         private Long activeApiKeyCount;
         /** 当前用户在当前租户下的 PlayGround 预设数。 */
         private Long playgroundPresetCount;
+        /** 当前租户自定义命名路由组总数（不含默认 auto）。 */
+        private Long customRouteGroupCount;
     }
 
     /** 软超限项 DTO。 */
     @Data
     public static class SoftLockedItemDTO {
-        /** 资源类型编码：MEMBERS / ADMINS / LLM_SERVICES / API_KEYS / PLAYGROUND_PRESETS。 */
+        /** 资源类型编码：MEMBERS / ADMINS / LLM_SERVICES / API_KEYS / PLAYGROUND_PRESETS / ROUTE_GROUPS。 */
         private String resource;
         /** 资源中文名称。 */
         private String label;

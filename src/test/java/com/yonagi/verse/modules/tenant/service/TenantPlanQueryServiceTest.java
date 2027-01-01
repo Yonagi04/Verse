@@ -39,7 +39,8 @@ class TenantPlanQueryServiceTest {
         List<TenantQuotaUsageContributor> contributors = List.of(
                 contributor(TenantQuotaResource.LLM_SERVICE, 9L),
                 contributor(TenantQuotaResource.API_KEY, 4L),
-                contributor(TenantQuotaResource.PLAYGROUND_PRESET, 5L)
+                contributor(TenantQuotaResource.PLAYGROUND_PRESET, 5L),
+                contributor(TenantQuotaResource.ROUTE_GROUP, 2L)
         );
         TenantPlanQueryService service = new TenantPlanQueryService(access, userTenantService, contributors, properties);
 
@@ -49,11 +50,16 @@ class TenantPlanQueryServiceTest {
         assertTrue(resp.getCanUpgrade());
         assertNull(resp.getUpgradeDisabledReason());
         assertEquals(3, resp.getCatalog().size());
-        assertEquals(4, resp.getSoftLockedItems().size());
+        assertEquals(0, resp.getCatalog().get(0).getEntitlement().getMaxCustomRouteGroups());
+        assertEquals(5, resp.getCatalog().get(1).getEntitlement().getMaxCustomRouteGroups());
+        assertEquals(20, resp.getCatalog().get(2).getEntitlement().getMaxCustomRouteGroups());
+        assertEquals(2L, resp.getUsage().getCustomRouteGroupCount());
+        assertEquals(5, resp.getSoftLockedItems().size());
         assertTrue(resp.getSoftLockedItems().stream().anyMatch(i -> "MEMBERS".equals(i.getResource()) && i.getUsed() == 8L));
         assertTrue(resp.getSoftLockedItems().stream().anyMatch(i -> "ADMINS".equals(i.getResource()) && i.getUsed() == 2L));
         assertTrue(resp.getSoftLockedItems().stream().anyMatch(i -> "LLM_SERVICES".equals(i.getResource()) && i.getUsed() == 9L));
         assertTrue(resp.getSoftLockedItems().stream().anyMatch(i -> "PLAYGROUND_PRESETS".equals(i.getResource()) && i.getUsed() == 5L));
+        assertTrue(resp.getSoftLockedItems().stream().anyMatch(i -> "ROUTE_GROUPS".equals(i.getResource()) && i.getUsed() == 2L && i.getLimit() == 0L));
     }
 
     @Test

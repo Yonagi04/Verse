@@ -36,7 +36,10 @@ public enum TenantActivityType {
     LLM_SERVICE_DISABLED(TenantActivityCategory.LLM_SERVICE, Set.of()),
     LLM_SERVICE_REMOVED(TenantActivityCategory.LLM_SERVICE, Set.of()),
     LLM_ROUTING_POLICY_UPDATED(TenantActivityCategory.LLM_SERVICE, Set.of("changedFields")),
-    LLM_SERVICE_ROUTE_PROFILE_UPDATED(TenantActivityCategory.LLM_SERVICE, Set.of("changedFields"));
+    LLM_SERVICE_ROUTE_PROFILE_UPDATED(TenantActivityCategory.LLM_SERVICE, Set.of("changedFields")),
+    LLM_ROUTING_GROUP_CREATED(TenantActivityCategory.LLM_SERVICE, Set.of("routeAlias", "displayName", "modelCount")),
+    LLM_ROUTING_GROUP_UPDATED(TenantActivityCategory.LLM_SERVICE, Set.of("routeAlias", "changedFields")),
+    LLM_ROUTING_GROUP_DELETED(TenantActivityCategory.LLM_SERVICE, Set.of("routeAlias", "displayName"));
 
     private final TenantActivityCategory category;
     private final Set<String> allowedDetailKeys;

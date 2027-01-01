@@ -27,6 +27,7 @@ import java.util.Set;
  * @param fallbackEnabled                是否允许配置并触发备用模型自动降级
  * @param peakPricingEnabled             是否允许配置高峰/低谷分时段定价
  * @param smartRoutingEnabled            是否开放智能模型路由（model=auto）能力
+ * @param maxCustomRouteGroups           租户可创建的自定义命名路由组（auto:&lt;slug&gt;）数量上限
  * @param maxApiKeys                     租户活跃 API Key 数量上限
  * @param maxRpm                         租户级 RPM 吞吐硬顶
  * @param maxTpm                         租户级 TPM 吞吐硬顶
@@ -70,6 +71,7 @@ public record TenantPlanEntitlement(
         boolean fallbackEnabled,
         boolean peakPricingEnabled,
         boolean smartRoutingEnabled,
+        int maxCustomRouteGroups,
         int maxApiKeys,
         int maxRpm,
         int maxTpm,

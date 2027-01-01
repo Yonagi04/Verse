@@ -167,6 +167,7 @@ public class TenantPlanQueryService {
         usage.setLlmServiceCount(contributed.getOrDefault(TenantQuotaResource.LLM_SERVICE, 0L));
         usage.setActiveApiKeyCount(contributed.getOrDefault(TenantQuotaResource.API_KEY, 0L));
         usage.setPlaygroundPresetCount(contributed.getOrDefault(TenantQuotaResource.PLAYGROUND_PRESET, 0L));
+        usage.setCustomRouteGroupCount(contributed.getOrDefault(TenantQuotaResource.ROUTE_GROUP, 0L));
         return usage;
     }
 
@@ -181,6 +182,8 @@ public class TenantPlanQueryService {
         addIfExceeded(items, "API_KEYS", "活跃 API Key", usage.getActiveApiKeyCount(), entitlement.maxApiKeys());
         addIfExceeded(items, "PLAYGROUND_PRESETS", "PlayGround 预设",
                 usage.getPlaygroundPresetCount(), entitlement.playgroundMaxPresetsPerMember());
+        addIfExceeded(items, "ROUTE_GROUPS", "自定义路由组",
+                usage.getCustomRouteGroupCount(), entitlement.maxCustomRouteGroups());
         return items;
     }
 
@@ -231,6 +234,7 @@ public class TenantPlanQueryService {
         dto.setFallbackEnabled(src.fallbackEnabled());
         dto.setPeakPricingEnabled(src.peakPricingEnabled());
         dto.setSmartRoutingEnabled(src.smartRoutingEnabled());
+        dto.setMaxCustomRouteGroups(src.maxCustomRouteGroups());
         dto.setMaxApiKeys(src.maxApiKeys());
         dto.setMaxRpm(src.maxRpm());
         dto.setMaxTpm(src.maxTpm());
