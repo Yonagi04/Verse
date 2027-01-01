@@ -15,6 +15,15 @@ public class LlmRouteSimulateRespDTO {
     /** 模拟协议操作类型：CHAT_COMPLETIONS 或 RESPONSES。 */
     private String operation;
 
+    /** 模拟目标路由别名（auto / auto:*）。 */
+    private String routeAlias;
+
+    /** 模拟目标自定义路由组展示名（默认组为空）。 */
+    private String routeGroupName;
+
+    /** 生效路由组的最低能力档位保底（未设置时为空）。 */
+    private String minQualityTier;
+
     /** 本次模拟生效策略。 */
     private String effectiveStrategy;
 

@@ -12,13 +12,19 @@ import lombok.Data;
 @Data
 public class LlmRoutePolicyUpdateReqDTO {
 
-    /** 是否启用智能路由。 */
+    /** 是否启用智能路由（租户总开关）。 */
     @NotNull(message = "是否启用智能路由不能为空")
     private Boolean enabled;
+
+    /** 默认 auto 组独立启停开关（可空；为空时保持原值或新建默认 true）。 */
+    private Boolean defaultGroupEnabled;
 
     /** 默认优化策略：BALANCED / COST_FIRST / QUALITY_FIRST / LATENCY_FIRST。 */
     @NotBlank(message = "默认优化策略不能为空")
     private String defaultStrategy;
+
+    /** 可选最低能力档位保底（可空；仅支持 L2_MODERATE / L3_COMPLEX）。 */
+    private String minQualityTier;
 
     /** 自定义能力权重百分比（0~100，须与其余三项同为空或总和为 100）。 */
     @Min(value = 0, message = "能力权重不能小于 0")

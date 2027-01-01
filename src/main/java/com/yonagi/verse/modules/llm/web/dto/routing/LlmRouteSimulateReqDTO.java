@@ -15,6 +15,10 @@ public class LlmRouteSimulateReqDTO {
     /** 模拟操作协议：CHAT_COMPLETIONS（默认）或 RESPONSES。 */
     private String operation;
 
+    /** 目标路由别名：默认 auto，可选 auto:{balanced,cost,quality,speed} 或自定义命名路由组 auto:&lt;slug&gt;。 */
+    @Size(max = 48, message = "目标路由别名长度不能超过 48 字符")
+    private String routeAlias;
+
     /** 模拟用户输入文本。 */
     @NotBlank(message = "模拟用户输入不能为空")
     @Size(max = 65536, message = "模拟用户输入不能超过 65536 字符")

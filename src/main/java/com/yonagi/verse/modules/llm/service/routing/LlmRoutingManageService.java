@@ -10,6 +10,7 @@ import com.yonagi.verse.modules.identity.api.UserErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.LlmManageErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityAssessment;
+import com.yonagi.verse.modules.llm.domain.routing.ComplexityTier;
 import com.yonagi.verse.modules.llm.domain.routing.HardConstraintFilter;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfile;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfileResolver;
@@ -53,6 +54,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -85,6 +90,7 @@ public class LlmRoutingManageService {
     private static final int MAX_PRIORITY_BOOST = 20;
     private static final Set<String> VALID_REASONING_EFFORTS = Set.of("low", "medium", "high");
     private static final double EPSILON = 1.0E-9D;
+    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     private final TenantAccessPort tenantAccess;
     private final UserDirectoryPort userDirectory;
@@ -117,6 +123,7 @@ public class LlmRoutingManageService {
             throw new ClientException(LlmManageErrorCodeEnum.LLM_ROUTING_PARAM_INVALID);
         }
         RouteStrategy strategy = validateAndParseStrategy(req.getDefaultStrategy());
+        ComplexityTier minQualityTier = validateAndParseOptionalMinQualityTier(req.getMinQualityTier());
         UnpricedModelPolicy unpricedPolicy = validateAndParseUnpricedPolicy(req.getUnpricedModelPolicy());
         RouteWeights customWeights = validateAndBuildCustomWeights(
                 req.getWeightCapability(), req.getWeightCost(),
@@ -132,35 +139,47 @@ public class LlmRoutingManageService {
 
         LlmRoutePolicyDO existing = loadPolicyRow(tenantId);
         long expectedVersion = req.getExpectedVersion();
+        LocalDateTime now = LocalDateTime.now(SHANGHAI).truncatedTo(ChronoUnit.MILLIS);
         LlmRoutePolicyDO savedRow;
         List<String> changedFields;
 
+        boolean nextDefaultGroupEnabled;
         if (existing == null) {
             if (expectedVersion != 0L) {
                 throw new ClientException(LlmManageErrorCodeEnum.LLM_ROUTING_POLICY_VERSION_CONFLICT);
             }
+            nextDefaultGroupEnabled = req.getDefaultGroupEnabled() == null || Boolean.TRUE.equals(req.getDefaultGroupEnabled());
             LlmRoutePolicyDO insertRow = new LlmRoutePolicyDO();
             insertRow.setPolicyId(SnowflakeIdUtil.nextId());
             insertRow.setTenantId(tenantId);
             insertRow.setRouteAlias(RouteAliasResolver.AUTO_ALIAS);
-            applyPolicyFields(insertRow, req, strategy, unpricedPolicy, customWeights, userId);
+            applyPolicyFields(insertRow, req, nextDefaultGroupEnabled, strategy, minQualityTier,
+                    unpricedPolicy, customWeights, userId);
             insertRow.setVersion(1L);
+            insertRow.setCreateTime(now);
+            insertRow.setUpdateTime(now);
             try {
                 policyMapper.insert(insertRow);
             } catch (DuplicateKeyException e) {
                 throw new ClientException(LlmManageErrorCodeEnum.LLM_ROUTING_POLICY_VERSION_CONFLICT);
             }
             savedRow = insertRow;
-            changedFields = List.of("enabled", "defaultStrategy", "weights",
+            changedFields = List.of("enabled", "defaultGroupEnabled", "defaultStrategy", "weights",
                     "sessionStickiness", "maxFailoverAttempts", "unpricedModelPolicy", "shadowModeEnabled");
         } else {
-            changedFields = diffPolicyFields(existing, req, strategy, unpricedPolicy, customWeights);
+            nextDefaultGroupEnabled = req.getDefaultGroupEnabled() != null
+                    ? Boolean.TRUE.equals(req.getDefaultGroupEnabled())
+                    : !Integer.valueOf(0).equals(existing.getDefaultGroupEnabled());
+            changedFields = diffPolicyFields(existing, req, nextDefaultGroupEnabled, strategy, minQualityTier,
+                    unpricedPolicy, customWeights);
             int updated = policyMapper.update(null, Wrappers.lambdaUpdate(LlmRoutePolicyDO.class)
                     .eq(LlmRoutePolicyDO::getId, existing.getId())
                     .eq(LlmRoutePolicyDO::getTenantId, tenantId)
                     .eq(LlmRoutePolicyDO::getVersion, expectedVersion)
                     .set(LlmRoutePolicyDO::getEnabled, Boolean.TRUE.equals(req.getEnabled()) ? 1 : 0)
+                    .set(LlmRoutePolicyDO::getDefaultGroupEnabled, nextDefaultGroupEnabled ? 1 : 0)
                     .set(LlmRoutePolicyDO::getDefaultStrategy, strategy.name())
+                    .set(LlmRoutePolicyDO::getMinQualityTier, minQualityTier == null ? null : minQualityTier.name())
                     .set(LlmRoutePolicyDO::getWeightCapability, customWeights == null ? null : customWeights.capability())
                     .set(LlmRoutePolicyDO::getWeightCost, customWeights == null ? null : customWeights.cost())
                     .set(LlmRoutePolicyDO::getWeightLatency, customWeights == null ? null : customWeights.latency())
@@ -171,12 +190,15 @@ public class LlmRoutingManageService {
                     .set(LlmRoutePolicyDO::getUnpricedModelPolicy, unpricedPolicy.name())
                     .set(LlmRoutePolicyDO::getShadowModeEnabled, Boolean.TRUE.equals(req.getShadowModeEnabled()) ? 1 : 0)
                     .set(LlmRoutePolicyDO::getVersion, expectedVersion + 1L)
-                    .set(LlmRoutePolicyDO::getUpdatedBy, userId));
+                    .set(LlmRoutePolicyDO::getUpdatedBy, userId)
+                    .set(LlmRoutePolicyDO::getUpdateTime, now));
             if (updated == 0) {
                 throw new ClientException(LlmManageErrorCodeEnum.LLM_ROUTING_POLICY_VERSION_CONFLICT);
             }
-            applyPolicyFields(existing, req, strategy, unpricedPolicy, customWeights, userId);
+            applyPolicyFields(existing, req, nextDefaultGroupEnabled, strategy, minQualityTier,
+                    unpricedPolicy, customWeights, userId);
             existing.setVersion(expectedVersion + 1L);
+            existing.setUpdateTime(now);
             savedRow = existing;
         }
 
@@ -187,7 +209,9 @@ public class LlmRoutingManageService {
                     .detail("changedFields", changedFields));
         }
 
-        boolean shadowActive = Boolean.TRUE.equals(req.getEnabled()) && Boolean.TRUE.equals(req.getShadowModeEnabled());
+        boolean shadowActive = Boolean.TRUE.equals(req.getEnabled())
+                && nextDefaultGroupEnabled
+                && Boolean.TRUE.equals(req.getShadowModeEnabled());
         notifyShadowStateAfterCommit(tenantId, shadowActive);
         return buildPolicyResp(tenant, savedRow);
     }
@@ -262,11 +286,14 @@ public class LlmRoutingManageService {
         ModelOperation operation = parseSimulateOperation(req.getOperation());
         RouteStrategy overrideStrategy = parseOptionalStrategy(req.getStrategy());
         String reasoningEffort = normalizeOptionalReasoningEffort(req.getReasoningEffort());
-        String syntheticBody = buildSyntheticRequestBody(operation, req, reasoningEffort);
+        String requestedAlias = (req.getRouteAlias() == null || req.getRouteAlias().isBlank())
+                ? RouteAliasResolver.AUTO_ALIAS : req.getRouteAlias().trim();
+        String syntheticBody = buildSyntheticRequestBody(operation, req, reasoningEffort, requestedAlias);
 
-        SmartModelRouter.SimulationOutcome outcome = smartModelRouter.simulate(
-                tenant, operation, syntheticBody, overrideStrategy, Instant.now());
-        return toSimulateResp(operation, outcome);
+        SmartModelRouter.SimulationOutcome outcome = RouteAliasResolver.AUTO_ALIAS.equalsIgnoreCase(requestedAlias)
+                ? smartModelRouter.simulate(tenant, operation, syntheticBody, overrideStrategy, Instant.now())
+                : smartModelRouter.simulate(tenant, operation, syntheticBody, requestedAlias, overrideStrategy, Instant.now());
+        return toSimulateResp(operation, requestedAlias, outcome);
     }
 
     private LlmRoutePolicyRespDTO buildPolicyResp(TenantSnapshot tenant, LlmRoutePolicyDO row) {
@@ -280,7 +307,9 @@ public class LlmRoutingManageService {
         dto.setPolicyId(row == null ? null : row.getPolicyId());
         dto.setRouteAlias(RouteAliasResolver.AUTO_ALIAS);
         dto.setEnabled(entitled && effectiveConfig.enabled());
+        dto.setDefaultGroupEnabled(entitled && effectiveConfig.defaultGroupEnabled());
         dto.setDefaultStrategy(effectiveConfig.defaultStrategy().name());
+        dto.setMinQualityTier(effectiveConfig.minQualityTier() == null ? null : effectiveConfig.minQualityTier().name());
         dto.setWeightCapability(effectiveConfig.customWeights() == null ? null : effectiveConfig.customWeights().capability());
         dto.setWeightCost(effectiveConfig.customWeights() == null ? null : effectiveConfig.customWeights().cost());
         dto.setWeightLatency(effectiveConfig.customWeights() == null ? null : effectiveConfig.customWeights().latency());
@@ -295,8 +324,17 @@ public class LlmRoutingManageService {
         dto.setUnpricedModelPolicy(effectiveConfig.unpricedModelPolicy().name());
         dto.setShadowModeEnabled(entitled && effectiveConfig.shadowModeEnabled());
         dto.setVersion(effectiveConfig.version());
+        dto.setUpdatedAt(formatPolicyTimestamp(row));
         dto.setModels(loadModelProfileViews(tenant.tenantId()));
         return dto;
+    }
+
+    private String formatPolicyTimestamp(LlmRoutePolicyDO row) {
+        if (row == null) {
+            return null;
+        }
+        LocalDateTime ts = row.getUpdateTime() != null ? row.getUpdateTime() : row.getCreateTime();
+        return ts == null ? null : ts.truncatedTo(ChronoUnit.SECONDS).format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
     }
 
     private List<LlmRoutePolicyRespDTO.ModelRouteProfileItem> loadModelProfileViews(Long tenantId) {
@@ -412,9 +450,17 @@ public class LlmRoutingManageService {
     }
 
     private LlmRouteSimulateRespDTO toSimulateResp(ModelOperation operation,
+                                                   String requestedAlias,
                                                    SmartModelRouter.SimulationOutcome outcome) {
         LlmRouteSimulateRespDTO dto = new LlmRouteSimulateRespDTO();
         dto.setOperation(operation.name());
+        String normalizedAlias = outcome.policy() != null && outcome.policy().isCustomGroup()
+                ? outcome.policy().routeAlias()
+                : requestedAlias.toLowerCase(Locale.ROOT);
+        dto.setRouteAlias(normalizedAlias);
+        dto.setRouteGroupName(outcome.policy() == null ? null : outcome.policy().displayName());
+        dto.setMinQualityTier(outcome.policy() == null || outcome.policy().minQualityTier() == null
+                ? null : outcome.policy().minQualityTier().name());
         dto.setEffectiveStrategy(outcome.effectiveStrategy().name());
         dto.setWeightCapability(outcome.effectiveWeights().capability());
         dto.setWeightCost(outcome.effectiveWeights().cost());
@@ -497,9 +543,10 @@ public class LlmRoutingManageService {
 
     private String buildSyntheticRequestBody(ModelOperation operation,
                                              LlmRouteSimulateReqDTO req,
-                                             String reasoningEffort) {
+                                             String reasoningEffort,
+                                             String requestedAlias) {
         JSONObject root = new JSONObject();
-        root.put("model", RouteAliasResolver.AUTO_ALIAS);
+        root.put("model", requestedAlias);
         if (Boolean.TRUE.equals(req.getStream())) {
             root.put("stream", true);
         }
@@ -569,12 +616,16 @@ public class LlmRoutingManageService {
 
     private void applyPolicyFields(LlmRoutePolicyDO target,
                                    LlmRoutePolicyUpdateReqDTO req,
+                                   boolean defaultGroupEnabled,
                                    RouteStrategy strategy,
+                                   ComplexityTier minQualityTier,
                                    UnpricedModelPolicy unpricedPolicy,
                                    RouteWeights customWeights,
                                    Long userId) {
         target.setEnabled(Boolean.TRUE.equals(req.getEnabled()) ? 1 : 0);
+        target.setDefaultGroupEnabled(defaultGroupEnabled ? 1 : 0);
         target.setDefaultStrategy(strategy.name());
+        target.setMinQualityTier(minQualityTier == null ? null : minQualityTier.name());
         target.setWeightCapability(customWeights == null ? null : customWeights.capability());
         target.setWeightCost(customWeights == null ? null : customWeights.cost());
         target.setWeightLatency(customWeights == null ? null : customWeights.latency());
@@ -589,15 +640,25 @@ public class LlmRoutingManageService {
 
     private List<String> diffPolicyFields(LlmRoutePolicyDO oldRow,
                                           LlmRoutePolicyUpdateReqDTO req,
+                                          boolean defaultGroupEnabled,
                                           RouteStrategy strategy,
+                                          ComplexityTier minQualityTier,
                                           UnpricedModelPolicy unpricedPolicy,
                                           RouteWeights customWeights) {
         List<String> fields = new ArrayList<>();
         if (!Objects.equals(oldRow.getEnabled(), Boolean.TRUE.equals(req.getEnabled()) ? 1 : 0)) {
             fields.add("enabled");
         }
+        int oldDefaultGroup = Integer.valueOf(0).equals(oldRow.getDefaultGroupEnabled()) ? 0 : 1;
+        if (oldDefaultGroup != (defaultGroupEnabled ? 1 : 0)) {
+            fields.add("defaultGroupEnabled");
+        }
         if (!Objects.equals(oldRow.getDefaultStrategy(), strategy.name())) {
             fields.add("defaultStrategy");
+        }
+        String nextMinTier = minQualityTier == null ? null : minQualityTier.name();
+        if (!Objects.equals(oldRow.getMinQualityTier(), nextMinTier)) {
+            fields.add("minQualityTier");
         }
         Integer wc = customWeights == null ? null : customWeights.capability();
         Integer wo = customWeights == null ? null : customWeights.cost();
@@ -680,6 +741,18 @@ public class LlmRoutingManageService {
             return null;
         }
         return validateAndParseStrategy(raw);
+    }
+
+    private ComplexityTier validateAndParseOptionalMinQualityTier(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        ComplexityTier tier = SmartModelRouter.parseMinQualityTierOrNull(raw);
+        if (tier == null) {
+            throw new ClientException("最低能力档位保底仅支持留空、L2_MODERATE 或 L3_COMPLEX",
+                    LlmManageErrorCodeEnum.LLM_ROUTING_PARAM_INVALID);
+        }
+        return tier;
     }
 
     private UnpricedModelPolicy validateAndParseUnpricedPolicy(String raw) {

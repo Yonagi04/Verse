@@ -47,6 +47,8 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -180,6 +182,7 @@ class LlmRoutingManageServiceTest {
         LlmRoutePolicyRespDTO resp = service.updatePolicy(1L, 10L, okReq);
         assertEquals(3L, resp.getVersion());
         assertTrue(resp.isShadowModeEnabled());
+        assertNotNull(resp.getUpdatedAt());
         verify(shadowCoordinator).updateLocalTenantState(10L, true);
         verify(activityRecorder).record(eq(10L), any());
     }
@@ -276,18 +279,19 @@ class LlmRoutingManageServiceTest {
                         null, null, null, new java.math.BigDecimal("500"), java.time.Instant.EPOCH, null)
         ));
 
-        // 1. getPolicy 完整合并模型画像、覆写、定价分位并按 serviceId 排序
+        // 1. getPolicy 完整合并模型画像、覆写、定价分位并按 serviceId 排序（未落库时 updatedAt 为空）
         when(policyMapper.selectOne(any())).thenReturn(null);
         LlmRoutePolicyRespDTO view = service.getPolicy(1L, 10L);
         assertTrue(view.isEntitled());
         assertTrue(view.isEnabled());
+        assertNull(view.getUpdatedAt());
         assertEquals(2, view.getModels().size());
         assertEquals(101L, view.getModels().get(0).getServiceId());
         assertEquals("CATALOG", view.getModels().get(0).getProfileSource());
         assertFalse(view.getModels().get(1).isParticipateInAuto());
         assertEquals("TENANT_OVERRIDE", view.getModels().get(1).getProfileSource());
 
-        // 2. 首次保存（expectedVersion=0 + 合法自定义四维权重和=100）
+        // 2. 首次保存（expectedVersion=0 + 合法自定义四维权重和=100）返回非空 updatedAt
         LlmRoutePolicyUpdateReqDTO firstInsert = validPolicyReq(0L);
         firstInsert.setWeightCapability(40);
         firstInsert.setWeightCost(30);
@@ -296,6 +300,7 @@ class LlmRoutingManageServiceTest {
         LlmRoutePolicyRespDTO created = service.updatePolicy(1L, 10L, firstInsert);
         assertEquals(1L, created.getVersion());
         assertEquals(40, created.getWeightCapability());
+        assertNotNull(created.getUpdatedAt());
         verify(policyMapper).insert(any(LlmRoutePolicyDO.class));
 
         // 3. Chat Completions Dry-Run（携带 systemPrompt + tools + image + reasoningEffort + maxOutputTokens）

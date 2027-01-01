@@ -25,11 +25,17 @@ public class LlmRoutePolicyRespDTO {
     /** 路由别名（首期固定为 auto）。 */
     private String routeAlias;
 
-    /** 租户是否启用智能路由。 */
+    /** 租户是否启用智能路由（总开关；关闭后默认 auto 与全部自定义组均不可用）。 */
     private boolean enabled;
+
+    /** 默认 auto 组独立启停开关（关闭后仅停用默认 auto 与 4 个系统策略别名，不影响自定义路由组）。 */
+    private boolean defaultGroupEnabled;
 
     /** 默认优化策略：BALANCED / COST_FIRST / QUALITY_FIRST / LATENCY_FIRST。 */
     private String defaultStrategy;
+
+    /** 可选最低能力档位保底（为空表示按复杂度自适应，支持 L2_MODERATE / L3_COMPLEX）。 */
+    private String minQualityTier;
 
     /** 自定义能力权重百分比（0~100，为空表示使用策略默认权重）。 */
     private Integer weightCapability;
@@ -72,6 +78,9 @@ public class LlmRoutePolicyRespDTO {
 
     /** 乐观锁并发版本号（未落库时为 0）。 */
     private long version;
+
+    /** 策略最近更新时间（Asia/Shanghai ISO-8601 字符串，未落库修改时为空）。 */
+    private String updatedAt;
 
     /** 租户内全部启用模型的智能路由参与状态与合并能力画像列表。 */
     private List<ModelRouteProfileItem> models;
