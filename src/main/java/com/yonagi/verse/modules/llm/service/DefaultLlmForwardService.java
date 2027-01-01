@@ -167,10 +167,11 @@ public class DefaultLlmForwardService implements LlmForwardService {
         }
         try {
             TenantAccessPort.TenantSnapshot tenant = tenantAccess.requireActiveTenant(tenantId);
-            if (!smartModelRouter.hasEligibleAutoCandidate(tenantId, tenant)) {
+            List<String> autoAliases = smartModelRouter.listExposedOpenAiAliases(tenantId, tenant);
+            if (autoAliases == null || autoAliases.isEmpty()) {
                 return baseModels;
             }
-            LinkedHashSet<String> merged = new LinkedHashSet<>(RouteAliasResolver.EXPOSED_ALIASES);
+            LinkedHashSet<String> merged = new LinkedHashSet<>(autoAliases);
             merged.addAll(baseModels);
             return new ArrayList<>(merged);
         } catch (RuntimeException ignored) {

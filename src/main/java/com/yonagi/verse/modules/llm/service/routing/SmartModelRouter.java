@@ -6,6 +6,7 @@ import com.yonagi.verse.common.resilience.CircuitBreaker;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.llm.api.InvocationBudgetPort;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
+import com.yonagi.verse.modules.llm.api.LlmManageErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.PlaygroundModelParameterPolicy;
 import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
@@ -48,19 +49,26 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Verse 智能模型路由核心引擎（五阶段路由漏斗编排）。
+ * Verse 智能模型路由核心引擎（五阶段路由漏斗编排，支持默认 {@code auto} 组与自定义命名路由组 {@code auto:<slug>}）。
  *
- * <p>编排流程：入口门控与别名解析 → 租户策略与候选静态池缓存 + 批量实时可用性复核 → 双协议特征提取与复杂度分级
- * → 硬约束过滤 → 批量活跃分时定价/实时遥测/软限流/无锁预算提示汇总 → 质量门槛与多目标排序输出不可变 {@link RoutingPlan}。</p>
+ * <p>三级开关门控不变量：</p>
+ * <ol>
+ *     <li>平台总开关（{@code verse.llm.routing.enabled}）与租户套餐权益（{@code smartRoutingEnabled}）；</li>
+ *     <li>租户级智能路由功能总开关（{@code auto} 策略行的 {@code enabled}）：关闭后全量 {@code auto} 与所有自定义路由组均不可用；</li>
+ *     <li>路由组级开关：默认 {@code auto} 组由 {@code defaultGroupEnabled} 独立控制（关闭不影响已启用的自定义组），各自定义组由自身 {@code enabled} 独立控制。</li>
+ * </ol>
  */
 @Slf4j
 @Service
@@ -142,7 +150,7 @@ public class SmartModelRouter {
      * @param tenant           已核验的活跃租户快照
      * @param operation        客户端操作（仅支持 CHAT_COMPLETIONS / RESPONSES）
      * @param body             原始请求 JSON
-     * @param rawModel         原始请求模型别名
+     * @param rawModel         原始请求模型别名（{@code auto} / {@code auto:*}）
      * @param options          可选路由请求头
      * @param requestStartedAt 请求发起时间
      * @param shadowReadOnly   是否为影子只读模式（true 时跳过实时 DB 可用性与预算查询，且严禁写粘性）
@@ -161,11 +169,8 @@ public class SmartModelRouter {
         requireGlobalEnabled();
         requirePlanEntitled(tenant);
         RouteAliasResolver.ResolvedRouteRequest resolved = RouteAliasResolver.resolve(rawModel, options);
-        RoutePolicyConfig policy = resolvePolicy(tenant.tenantId());
-        if (!policy.enabled()) {
-            recordDecision("disabled", policy.defaultStrategy().name(), "NONE", shadowReadOnly, startNanos);
-            throw new ClientException(LlmForwardErrorCodeEnum.SMART_ROUTING_DISABLED);
-        }
+        TargetGroupResolution target = resolveActiveTargetGroup(tenant.tenantId(), resolved, shadowReadOnly, startNanos);
+        RoutePolicyConfig policy = target.policy();
 
         RequestProfile requestProfile = featureExtractor.extract(body, operation);
         ComplexityAssessment assessment = classifySafely(
@@ -174,24 +179,27 @@ public class SmartModelRouter {
         RouteStrategy effectiveStrategy = strategyOverridden ? resolved.explicitStrategy() : policy.defaultStrategy();
         RouteWeights effectiveWeights = policy.resolveWeights(effectiveStrategy, strategyOverridden);
 
+        String stickyGroup = resolved.stickyGroupKey();
         StickyChoice sticky = (!shadowReadOnly && policy.sessionStickinessEnabled()
                 && resolved.sessionId() != null && ctx != null && ctx.getApiKeyId() != null)
-                ? lookupStickiness(tenant.tenantId(), ctx.getApiKeyId(), resolved.sessionId(), assessment.tier())
+                ? lookupStickiness(tenant.tenantId(), ctx.getApiKeyId(), stickyGroup, resolved.sessionId(), assessment.tier())
                 : StickyChoice.NONE;
 
         EvaluationContext eval = evaluatePool(
                 tenant, requestProfile, assessment, policy, effectiveWeights,
-                sticky.serviceId(), requestStartedAt, shadowReadOnly, false);
+                target.explicitMemberIds(), sticky.serviceId(), requestStartedAt, shadowReadOnly, false);
 
         long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         if (eval.candidates().isEmpty()) {
             recordDecision("no_candidate", effectiveStrategy.name(), assessment.tier().name(), shadowReadOnly, startNanos);
             if (!eval.filterOutcome().runtimeDegraded().isEmpty()) {
-                throw new ClientException("当前租户符合条件的模型均暂不可用（熔断、冷却、限流或预算已达上限），请稍后重试",
+                throw new ClientException("当前路由组符合条件的模型均暂不可用（熔断、冷却、限流或预算已达上限），请稍后重试",
                         LlmForwardErrorCodeEnum.ROUTER_FAILED);
             }
-            throw new ClientException("当前租户没有满足请求能力、协议或上下文要求的可用模型",
-                    LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED);
+            String emptyMsg = resolved.isCustomGroup()
+                    ? "自定义路由组 " + resolved.normalizedAlias() + " 中没有满足请求能力、协议或上下文要求的可用模型"
+                    : "当前租户没有满足请求能力、协议或上下文要求的可用模型";
+            throw new ClientException(emptyMsg, LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED);
         }
 
         boolean stickyHit = sticky.serviceId() != null
@@ -219,26 +227,56 @@ public class SmartModelRouter {
     }
 
     /**
-     * 只读 Dry-Run 模拟评估（绝不调用上游、不扣限流/预算、不写粘性，候选为空也不抛错而返回完整诊断视图）。
+     * 只读 Dry-Run 模拟评估（默认评估全局 {@code auto} 组，兼容既有 5 参签名）。
      */
     public SimulationOutcome simulate(TenantSnapshot tenant,
                                       ModelOperation operation,
                                       String body,
                                       RouteStrategy overrideStrategy,
                                       Instant requestStartedAt) {
+        return simulate(tenant, operation, body, RouteAliasResolver.AUTO_ALIAS, overrideStrategy, requestStartedAt);
+    }
+
+    /**
+     * 只读 Dry-Run 模拟评估（支持指定默认 {@code auto}、内置策略别名或任意自定义命名路由组，允许模拟停用组以便上线前调试）。
+     */
+    public SimulationOutcome simulate(TenantSnapshot tenant,
+                                      ModelOperation operation,
+                                      String body,
+                                      String rawRouteAlias,
+                                      RouteStrategy overrideStrategy,
+                                      Instant requestStartedAt) {
         long startNanos = System.nanoTime();
         requireSupportedOperation(operation);
         requirePlanEntitled(tenant);
-        RoutePolicyConfig policy = resolvePolicy(tenant.tenantId());
+        String aliasInput = (rawRouteAlias == null || rawRouteAlias.isBlank())
+                ? RouteAliasResolver.AUTO_ALIAS : rawRouteAlias.trim();
+        RouteAliasResolver.ResolvedRouteRequest resolved = RouteAliasResolver.resolve(aliasInput, RouteRequestOptions.EMPTY);
+        TenantPoliciesSnapshot snapshot = loadTenantPolicies(tenant.tenantId());
+
+        RoutePolicyConfig policy;
+        Set<Long> explicitMemberIds = null;
+        if (resolved.isCustomGroup()) {
+            ResolvedCustomGroup group = snapshot.customGroupsByAlias().get(resolved.targetPolicyAlias());
+            if (group == null) {
+                throw new ClientException(LlmManageErrorCodeEnum.LLM_ROUTING_GROUP_NOT_EXIST);
+            }
+            policy = group.policy();
+            explicitMemberIds = group.memberServiceIds();
+        } else {
+            policy = snapshot.defaultPolicy();
+        }
+
         RequestProfile requestProfile = featureExtractor.extract(body, operation);
         ComplexityAssessment assessment = classifySafely(requestProfile, ClassificationInvocationMode.DRY_RUN);
-        boolean overridden = overrideStrategy != null;
-        RouteStrategy effectiveStrategy = overridden ? overrideStrategy : policy.defaultStrategy();
+        RouteStrategy effectiveExplicit = overrideStrategy != null ? overrideStrategy : resolved.explicitStrategy();
+        boolean overridden = effectiveExplicit != null;
+        RouteStrategy effectiveStrategy = overridden ? effectiveExplicit : policy.defaultStrategy();
         RouteWeights effectiveWeights = policy.resolveWeights(effectiveStrategy, overridden);
 
         EvaluationContext eval = evaluatePool(
                 tenant, requestProfile, assessment, policy, effectiveWeights,
-                null, requestStartedAt, false, false);
+                explicitMemberIds, null, requestStartedAt, false, false);
         long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         return new SimulationOutcome(
                 policy, effectiveStrategy, effectiveWeights, requestProfile, assessment,
@@ -246,8 +284,7 @@ public class SmartModelRouter {
     }
 
     /**
-     * 执行 PlayGround 工作台专用路由规划（跳过普通 API {@code max_output_tokens} 硬过滤，由工作台独立参数策略校验；
-     * 默认不绑定多轮会话粘性，确保每轮直观展现动态选路）。
+     * 执行 PlayGround 工作台专用路由规划（支持默认 {@code auto} 别名与自定义命名路由组，跳过普通 API {@code max_output_tokens} 硬过滤）。
      */
     public RoutingPlan planForPlayground(UserContext ctx,
                                          TenantSnapshot tenant,
@@ -258,11 +295,8 @@ public class SmartModelRouter {
         requireGlobalEnabled();
         requirePlanEntitled(tenant);
         RouteAliasResolver.ResolvedRouteRequest resolved = RouteAliasResolver.resolve(rawModel, RouteRequestOptions.EMPTY);
-        RoutePolicyConfig policy = resolvePolicy(tenant.tenantId());
-        if (!policy.enabled()) {
-            recordDecision("disabled", policy.defaultStrategy().name(), "NONE", false, startNanos);
-            throw new ClientException(LlmForwardErrorCodeEnum.SMART_ROUTING_DISABLED);
-        }
+        TargetGroupResolution target = resolveActiveTargetGroup(tenant.tenantId(), resolved, false, startNanos);
+        RoutePolicyConfig policy = target.policy();
 
         RequestProfile requestProfile = featureExtractor.extract(body, ModelOperation.CHAT_COMPLETIONS);
         ComplexityAssessment assessment = classifySafely(requestProfile, ClassificationInvocationMode.LIVE);
@@ -272,13 +306,13 @@ public class SmartModelRouter {
 
         EvaluationContext eval = evaluatePool(
                 tenant, requestProfile, assessment, policy, effectiveWeights,
-                null, requestStartedAt, false, true);
+                target.explicitMemberIds(), null, requestStartedAt, false, true);
 
         long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         if (eval.candidates().isEmpty()) {
             recordDecision("no_candidate", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
             if (!eval.filterOutcome().runtimeDegraded().isEmpty()) {
-                throw new ClientException("当前租户符合条件的模型均暂不可用（熔断、冷却、限流或预算已达上限），请稍后重试",
+                throw new ClientException("当前路由组符合条件的模型均暂不可用（熔断、冷却、限流或预算已达上限），请稍后重试",
                         LlmForwardErrorCodeEnum.ROUTER_FAILED);
             }
             boolean rejectedByContext = eval.filterOutcome().rejected().stream()
@@ -286,7 +320,7 @@ public class SmartModelRouter {
             if (rejectedByContext) {
                 throw PlaygroundModelParameterPolicy.contextLimitException();
             }
-            throw new ClientException("当前租户没有满足请求能力、协议或上下文要求的可用模型",
+            throw new ClientException("当前路由组没有满足请求能力、协议或上下文要求的可用模型",
                     LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED);
         }
         recordDecision("success", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
@@ -305,8 +339,7 @@ public class SmartModelRouter {
     }
 
     /**
-     * 影子模式同口径只读对比评估：将固定模型 {@code actualServiceId} 并入同一次批量缓存定价读取，
-     * 使用同一套 {@link MultiObjectiveRouteScorer#estimateCostFen} 计算原模型与影子推荐模型费用（零 DB 写与零粘性写）。
+     * 影子模式同口径只读对比评估（固定针对租户默认 {@code auto} 策略运行，零 DB 写与零粘性写）。
      */
     public ShadowComparisonOutcome evaluateShadowComparison(UserContext ctx,
                                                             TenantSnapshot tenant,
@@ -334,7 +367,7 @@ public class SmartModelRouter {
     }
 
     /**
-     * 刷新多轮会话粘性映射（仅在实盘调用成功且开启粘性时调用）。
+     * 刷新多轮会话粘性映射（按路由组严格隔离 Key，仅在实盘调用成功且开启粘性时调用）。
      */
     public void recordSessionStickiness(Long tenantId,
                                         Long apiKeyId,
@@ -347,7 +380,7 @@ public class SmartModelRouter {
             return;
         }
         try {
-            String key = stickyKey(tenantId, apiKeyId, sessionId);
+            String key = stickyKey(tenantId, apiKeyId, stickyGroupSegment(policy.routeAlias()), sessionId);
             String value = serviceId + ":" + tier.level();
             stringRedisTemplate.opsForValue().set(key, value, policy.stickinessTtlSeconds(), TimeUnit.SECONDS);
         } catch (RuntimeException e) {
@@ -357,60 +390,128 @@ public class SmartModelRouter {
     }
 
     /**
-     * 判断租户当前是否满足在 {@code GET /api/v1/openai/models} 中透出 {@code auto} 系列别名的全部实时条件。
+     * 判断租户当前是否存在任一可在 {@code GET /api/v1/openai/models} 透出的智能路由别名（兼容既有契约）。
      */
     public boolean hasEligibleAutoCandidate(Long tenantId, TenantSnapshot tenant) {
+        return !listExposedOpenAiAliases(tenantId, tenant).isEmpty();
+    }
+
+    /**
+     * 实时计算当前租户应在 {@code GET /api/v1/openai/models} 透出的智能路由别名列表：
+     * 租户总开关关闭时返回空；否则按默认组与各自定义组各自的启用开关及实时可调用候选动态拼接。
+     */
+    public List<String> listExposedOpenAiAliases(Long tenantId, TenantSnapshot tenant) {
         if (tenantId == null || tenant == null || !properties.isEnabled()) {
-            return false;
+            return List.of();
         }
         TenantPlanEntitlement entitlement = tenant.entitlement();
         if (!entitlement.smartRoutingEnabled()) {
-            return false;
+            return List.of();
         }
-        RoutePolicyConfig policy = resolvePolicy(tenantId);
-        if (!policy.enabled()) {
-            return false;
+        TenantPoliciesSnapshot snapshot = loadTenantPolicies(tenantId);
+        RoutePolicyConfig defaultPolicy = snapshot.defaultPolicy();
+        // 租户智能路由总开关关闭后，全部 auto 与自定义路由组均不可用。
+        if (!defaultPolicy.enabled()) {
+            return List.of();
         }
         RouteCandidateCacheReader.CachedCandidatePool pool = cacheReader.loadCandidatePool(tenantId);
         if (pool == null || pool.entries() == null || pool.entries().isEmpty()) {
-            return false;
+            return List.of();
         }
         Set<Long> callableIds = new HashSet<>(safeCallableIds(tenantId));
         if (callableIds.isEmpty()) {
-            return false;
+            return List.of();
         }
+
+        // 先筛选出所有实时可调用且至少具备 Chat 或 Responses 合法协议的服务，再按默认池/自定义显式池分别判定。
+        Set<Long> routableServiceIds = new HashSet<>();
+        boolean defaultPoolHasRoutable = false;
         for (RouteCandidateCacheReader.CachedCandidateEntry entry : pool.entries()) {
-            if (entry.service() == null || !callableIds.contains(entry.service().getServiceId())
-                    || !entry.participateInAuto()) {
+            if (entry.service() == null || !callableIds.contains(entry.service().getServiceId())) {
                 continue;
             }
             RouteCandidateDescriptor desc = entry.toDescriptor();
-            UpstreamProtocol chatProto = desc.protocolFor(ModelOperation.CHAT_COMPLETIONS);
-            if (chatProto != null && LlmPlanPolicy.isProtocolAllowed(entitlement, chatProto)) {
-                return true;
-            }
-            UpstreamProtocol respProto = desc.protocolFor(ModelOperation.RESPONSES);
-            if (respProto != null && LlmPlanPolicy.isProtocolAllowed(entitlement, respProto)) {
-                return true;
+            if (hasAllowedTextProtocol(desc, entitlement)) {
+                routableServiceIds.add(desc.serviceId());
+                if (entry.participateInAuto()) {
+                    defaultPoolHasRoutable = true;
+                }
             }
         }
-        return false;
+        if (routableServiceIds.isEmpty()) {
+            return List.of();
+        }
+
+        List<String> exposed = new ArrayList<>();
+        if (defaultPolicy.defaultGroupEnabled() && defaultPoolHasRoutable) {
+            exposed.addAll(RouteAliasResolver.EXPOSED_ALIASES);
+        }
+        for (ResolvedCustomGroup group : snapshot.customGroupsByAlias().values()) {
+            if (!group.policy().enabled()) {
+                continue;
+            }
+            boolean hasCandidate = group.memberServiceIds().stream().anyMatch(routableServiceIds::contains);
+            if (hasCandidate) {
+                exposed.add(group.policy().routeAlias());
+            }
+        }
+        return List.copyOf(exposed);
     }
 
-    /** 将持久化策略实体（可空）解析为生效策略值对象。 */
+    /** 加载租户全量策略快照（默认策略行 + 按别名排序的自定义命名路由组），兼容仅桩了 {@code loadPolicy} 的旧单测。 */
+    public TenantPoliciesSnapshot loadTenantPolicies(Long tenantId) {
+        RouteCandidateCacheReader.CachedRoutePolicies cached = cacheReader.loadRoutePolicies(tenantId);
+        if (cached == null) {
+            // 仅当遗留单测未 stub loadRoutePolicies 时兜底走单行 loadPolicy，生产环境始终返回非空 CachedRoutePolicies。
+            LlmRoutePolicyDO fallbackDefault = cacheReader.loadPolicy(tenantId);
+            return new TenantPoliciesSnapshot(toPolicyConfig(fallbackDefault), Map.of());
+        }
+        LlmRoutePolicyDO defaultRow = null;
+        List<RouteCandidateCacheReader.CachedRouteGroupEntry> customEntries = new ArrayList<>();
+        if (cached.entries() != null) {
+            for (RouteCandidateCacheReader.CachedRouteGroupEntry entry : cached.entries()) {
+                if (entry == null || entry.policy() == null) {
+                    continue;
+                }
+                String alias = normalizeStoredAlias(entry.policy().getRouteAlias());
+                if (RouteAliasResolver.AUTO_ALIAS.equals(alias)) {
+                    defaultRow = entry.policy();
+                } else if (alias != null) {
+                    customEntries.add(entry);
+                }
+            }
+        }
+        customEntries.sort(Comparator.comparing(e -> normalizeStoredAlias(e.policy().getRouteAlias())));
+        Map<String, ResolvedCustomGroup> customByAlias = new LinkedHashMap<>();
+        for (RouteCandidateCacheReader.CachedRouteGroupEntry entry : customEntries) {
+            RoutePolicyConfig cfg = toPolicyConfig(entry.policy());
+            Set<Long> memberIds = entry.memberServiceIds() == null
+                    ? Set.of() : Set.copyOf(entry.memberServiceIds());
+            customByAlias.put(cfg.routeAlias(), new ResolvedCustomGroup(cfg, memberIds));
+        }
+        return new TenantPoliciesSnapshot(toPolicyConfig(defaultRow), java.util.Collections.unmodifiableMap(customByAlias));
+    }
+
+    /** 将持久化默认 {@code auto} 策略解析为生效策略值对象（兼容既有调用方）。 */
     public RoutePolicyConfig resolvePolicy(Long tenantId) {
-        return toPolicyConfig(cacheReader.loadPolicy(tenantId));
+        return loadTenantPolicies(tenantId).defaultPolicy();
     }
 
-    /** 将策略 DO 转换为生效不可变策略快照（无行时付费租户默认启用 BALANCED）。 */
+    /** 将策略 DO 转换为生效不可变策略快照（无行时付费租户默认启用总开关与默认 auto 组）。 */
     public RoutePolicyConfig toPolicyConfig(LlmRoutePolicyDO row) {
         if (row == null) {
             return RoutePolicyConfig.defaultConfig(properties.isDefaultEnabledForPaidTenants());
         }
+        String alias = normalizeStoredAlias(row.getRouteAlias());
+        if (alias == null) {
+            alias = RouteAliasResolver.AUTO_ALIAS;
+        }
+        boolean isDefaultRow = RouteAliasResolver.AUTO_ALIAS.equals(alias);
         RouteStrategy strategy = RouteStrategy.parseOrNull(row.getDefaultStrategy());
         if (strategy == null) {
             strategy = RouteStrategy.BALANCED;
         }
+        ComplexityTier minQualityTier = parseMinQualityTierOrNull(row.getMinQualityTier());
         RouteWeights customWeights = null;
         if (row.getWeightCapability() != null && row.getWeightCost() != null
                 && row.getWeightLatency() != null && row.getWeightAvailability() != null
@@ -430,17 +531,74 @@ public class SmartModelRouter {
         int attempts = row.getMaxFailoverAttempts() == null
                 ? RoutePolicyConfig.DEFAULT_MAX_FAILOVER_ATTEMPTS
                 : Math.max(1, Math.min(5, row.getMaxFailoverAttempts()));
+        boolean defaultGroupEnabled = !isDefaultRow || !Integer.valueOf(0).equals(row.getDefaultGroupEnabled());
+        boolean shadowModeEnabled = isDefaultRow && Integer.valueOf(1).equals(row.getShadowModeEnabled());
         return new RoutePolicyConfig(
+                row.getPolicyId(),
+                alias,
+                isDefaultRow ? null : row.getDisplayName(),
+                isDefaultRow ? null : row.getDescription(),
                 Integer.valueOf(1).equals(row.getEnabled()),
+                defaultGroupEnabled,
                 strategy,
+                minQualityTier,
                 customWeights,
                 !Integer.valueOf(0).equals(row.getSessionStickinessEnabled()),
                 ttl,
                 attempts,
                 unpriced,
-                Integer.valueOf(1).equals(row.getShadowModeEnabled()),
+                shadowModeEnabled,
                 row.getVersion() == null ? 0L : row.getVersion(),
                 true);
+    }
+
+    /** 解析可选最低能力档位保底（仅接受 {@code L2_MODERATE} / {@code L3_COMPLEX}，其余安全回退为空）。 */
+    public static ComplexityTier parseMinQualityTierOrNull(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String normalized = raw.trim().toUpperCase(Locale.ROOT);
+        if (ComplexityTier.L2_MODERATE.name().equals(normalized)) {
+            return ComplexityTier.L2_MODERATE;
+        }
+        if (ComplexityTier.L3_COMPLEX.name().equals(normalized)) {
+            return ComplexityTier.L3_COMPLEX;
+        }
+        return null;
+    }
+
+    private TargetGroupResolution resolveActiveTargetGroup(Long tenantId,
+                                                           RouteAliasResolver.ResolvedRouteRequest resolved,
+                                                           boolean shadowReadOnly,
+                                                           long startNanos) {
+        TenantPoliciesSnapshot snapshot = loadTenantPolicies(tenantId);
+        RoutePolicyConfig defaultPolicy = snapshot.defaultPolicy();
+        // 二级门控：租户智能路由总开关关闭时，默认 auto 与全部自定义命名路由组均不可用。
+        if (!defaultPolicy.enabled()) {
+            recordDecision("disabled", defaultPolicy.defaultStrategy().name(), "NONE", shadowReadOnly, startNanos);
+            throw new ClientException(LlmForwardErrorCodeEnum.SMART_ROUTING_DISABLED);
+        }
+        // 三级门控：按请求命中的具体路由组校验独立启停开关。
+        if (!resolved.isCustomGroup()) {
+            if (!defaultPolicy.defaultGroupEnabled()) {
+                recordDecision("group_disabled", defaultPolicy.defaultStrategy().name(), "NONE", shadowReadOnly, startNanos);
+                throw new ClientException("默认 auto 路由组已停用，请启用默认组或改用已启用的自定义路由组",
+                        LlmForwardErrorCodeEnum.ROUTE_GROUP_DISABLED);
+            }
+            return new TargetGroupResolution(defaultPolicy, null);
+        }
+        ResolvedCustomGroup custom = snapshot.customGroupsByAlias().get(resolved.targetPolicyAlias());
+        if (custom == null) {
+            recordDecision("group_not_found", "NONE", "NONE", shadowReadOnly, startNanos);
+            throw new ClientException("自定义路由组不存在：" + resolved.targetPolicyAlias(),
+                    LlmForwardErrorCodeEnum.ROUTE_GROUP_NOT_FOUND);
+        }
+        if (!custom.policy().enabled()) {
+            recordDecision("group_disabled", custom.policy().defaultStrategy().name(), "NONE", shadowReadOnly, startNanos);
+            throw new ClientException("自定义路由组已停用：" + resolved.targetPolicyAlias(),
+                    LlmForwardErrorCodeEnum.ROUTE_GROUP_DISABLED);
+        }
+        return new TargetGroupResolution(custom.policy(), custom.memberServiceIds());
     }
 
     private EvaluationContext evaluatePool(TenantSnapshot tenant,
@@ -448,12 +606,18 @@ public class SmartModelRouter {
                                            ComplexityAssessment assessment,
                                            RoutePolicyConfig policy,
                                            RouteWeights effectiveWeights,
+                                           Set<Long> explicitMemberIds,
                                            Long stickyServiceId,
                                            Instant requestStartedAt,
                                            boolean shadowReadOnly,
                                            boolean ignoreApiMaxOutputLimit) {
         RouteCandidateCacheReader.CachedCandidatePool pool = cacheReader.loadCandidatePool(tenant.tenantId());
         if (pool == null || pool.entries() == null || pool.entries().isEmpty()) {
+            return new EvaluationContext(List.of(),
+                    new HardConstraintFilter.FilterOutcome(List.of(), List.of(), List.of()));
+        }
+        boolean isCustomPool = explicitMemberIds != null;
+        if (isCustomPool && explicitMemberIds.isEmpty()) {
             return new EvaluationContext(List.of(),
                     new HardConstraintFilter.FilterOutcome(List.of(), List.of(), List.of()));
         }
@@ -468,6 +632,9 @@ public class SmartModelRouter {
                 continue;
             }
             Long sid = entry.service().getServiceId();
+            if (isCustomPool && !explicitMemberIds.contains(sid)) {
+                continue;
+            }
             if (callableIds != null && !callableIds.contains(sid)) {
                 continue;
             }
@@ -513,9 +680,11 @@ public class SmartModelRouter {
                     pricingByService.getOrDefault(sid, PricingSnapshot.unpriced())));
         }
 
+        // 自定义组显式池跳过全局 participate_in_auto 检查（允许旗舰模型退出默认池但加入专属编码组）。
         HardConstraintFilter.FilterOutcome filterOutcome = hardConstraintFilter.filter(
                 descriptors, runtimeByService, requestProfile, assessment,
-                entitlement, properties.getContextWindowSafetyRatio(), ignoreApiMaxOutputLimit);
+                entitlement, properties.getContextWindowSafetyRatio(),
+                ignoreApiMaxOutputLimit, !isCustomPool);
         if (filterOutcome.qualified().isEmpty()) {
             return new EvaluationContext(List.of(), filterOutcome);
         }
@@ -530,7 +699,8 @@ public class SmartModelRouter {
                 policy.unpricedModelPolicy(),
                 stickyServiceId,
                 properties.getStickinessBonus(),
-                properties.getTelemetry().getMinLatencySamples());
+                properties.getTelemetry().getMinLatencySamples(),
+                policy.minQualityTier());
 
         List<MultiObjectiveRouteScorer.ScoredCandidate> ranked = scoringOutcome.ranked();
         List<RoutingPlan.PlannedCandidate> planned = new ArrayList<>(ranked.size());
@@ -555,6 +725,15 @@ public class SmartModelRouter {
                         filterOutcome.qualified(), filterOutcome.runtimeDegraded(), allRejected));
     }
 
+    private boolean hasAllowedTextProtocol(RouteCandidateDescriptor desc, TenantPlanEntitlement entitlement) {
+        UpstreamProtocol chatProto = desc.protocolFor(ModelOperation.CHAT_COMPLETIONS);
+        if (chatProto != null && LlmPlanPolicy.isProtocolAllowed(entitlement, chatProto)) {
+            return true;
+        }
+        UpstreamProtocol respProto = desc.protocolFor(ModelOperation.RESPONSES);
+        return respProto != null && LlmPlanPolicy.isProtocolAllowed(entitlement, respProto);
+    }
+
     private ComplexityAssessment classifySafely(RequestProfile profile, ClassificationInvocationMode invocationMode) {
         try {
             return complexityClassifier.classify(
@@ -566,12 +745,13 @@ public class SmartModelRouter {
         }
     }
 
-    private StickyChoice lookupStickiness(Long tenantId, Long apiKeyId, String sessionId, ComplexityTier currentTier) {
+    private StickyChoice lookupStickiness(Long tenantId, Long apiKeyId, String groupSegment,
+                                          String sessionId, ComplexityTier currentTier) {
         if (stringRedisTemplate == null) {
             return StickyChoice.NONE;
         }
         try {
-            String raw = stringRedisTemplate.opsForValue().get(stickyKey(tenantId, apiKeyId, sessionId));
+            String raw = stringRedisTemplate.opsForValue().get(stickyKey(tenantId, apiKeyId, groupSegment, sessionId));
             if (raw == null || raw.isBlank()) {
                 return StickyChoice.NONE;
             }
@@ -653,8 +833,26 @@ public class SmartModelRouter {
         }
     }
 
-    private String stickyKey(Long tenantId, Long apiKeyId, String sessionId) {
-        return RedisKeyConstant.LLM_ROUTING_STICKY_KEY + tenantId + ":" + apiKeyId + ":" + sha256(sessionId);
+    private static String normalizeStoredAlias(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        return raw.trim().toLowerCase(Locale.ROOT);
+    }
+
+    static String stickyGroupSegment(String routeAlias) {
+        String normalized = normalizeStoredAlias(routeAlias);
+        if (normalized == null || RouteAliasResolver.AUTO_ALIAS.equals(normalized)) {
+            return "default";
+        }
+        return normalized.startsWith(RouteAliasResolver.AUTO_PREFIX)
+                ? normalized.substring(RouteAliasResolver.AUTO_PREFIX.length())
+                : normalized;
+    }
+
+    private String stickyKey(Long tenantId, Long apiKeyId, String groupSegment, String sessionId) {
+        return RedisKeyConstant.LLM_ROUTING_STICKY_KEY
+                + tenantId + ":" + apiKeyId + ":" + groupSegment + ":" + sha256(sessionId);
     }
 
     private String sha256(String value) {
@@ -708,6 +906,29 @@ public class SmartModelRouter {
             HardConstraintFilter.FilterOutcome filterOutcome) {
     }
 
+    private record TargetGroupResolution(
+            RoutePolicyConfig policy,
+            Set<Long> explicitMemberIds) {
+    }
+
+    /** 租户全量策略快照（默认 auto 策略行 + 按别名有序映射的自定义命名路由组）。 */
+    public record TenantPoliciesSnapshot(
+            /** 默认 auto 策略行快照（承载租户总开关 enabled 与默认组开关 defaultGroupEnabled）。 */
+            RoutePolicyConfig defaultPolicy,
+            /** 租户已创建的自定义命名路由组（key 为规范化别名 {@code auto:<slug>}）。 */
+            Map<String, ResolvedCustomGroup> customGroupsByAlias
+    ) {
+    }
+
+    /** 解析后的单个自定义命名路由组配置及显式成员服务 ID 集合。 */
+    public record ResolvedCustomGroup(
+            /** 该自定义路由组策略快照。 */
+            RoutePolicyConfig policy,
+            /** 显式勾选的模型服务 ID 集合。 */
+            Set<Long> memberServiceIds
+    ) {
+    }
+
     /** 影子模式同口径对比评估输出。 */
     public record ShadowComparisonOutcome(
             /** 影子路由计划（已通过全部过滤与排序）。 */
@@ -721,7 +942,7 @@ public class SmartModelRouter {
 
     /** 只读 Dry-Run 模拟结果快照。 */
     public record SimulationOutcome(
-            /** 租户生效路由策略。 */
+            /** 生效目标路由组策略（默认组或指定自定义组）。 */
             RoutePolicyConfig policy,
             /** 本次模拟生效策略。 */
             RouteStrategy effectiveStrategy,

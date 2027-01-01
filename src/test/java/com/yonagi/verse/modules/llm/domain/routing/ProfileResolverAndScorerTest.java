@@ -289,6 +289,37 @@ class ProfileResolverAndScorerTest {
                 Set.of(), null, null, null, null, 0), null).capabilityTier());
     }
 
+    @Test
+    void scorerEnforcesMinQualityTierFloorEvenOnL1SimpleRequests() {
+        RequestProfile simpleReq = new RequestFeatureExtractor().extract(
+                "{\"model\":\"auto:coding\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        ComplexityAssessment l1 = new ComplexityAssessment(ComplexityTier.L1_SIMPLE, TaskDomain.GENERAL, 10, 0.95D, false);
+
+        RouteCandidateDescriptor t1Mini = descriptor(10L, "mini", "openai", "gpt-4o-mini",
+                Set.of(), 1, 70, 70, 70, 0);
+        RouteCandidateDescriptor t3Flagship = descriptor(20L, "flagship", "anthropic", "claude-sonnet-4",
+                Set.of(), 3, 92, 92, 95, 0);
+
+        // 无保底时 COST_FIRST 在 L1 简单题上会保留 T1 便宜模型
+        MultiObjectiveRouteScorer.ScoringOutcome noFloor = scorer.scoreAndRankWithDetails(
+                List.of(t1Mini, t3Flagship), Map.of(), profileResolver,
+                simpleReq, l1, RouteStrategy.COST_FIRST.defaultWeights(),
+                UnpricedModelPolicy.MEDIAN_FALLBACK, null, 0.08D, 5, null);
+        assertEquals(2, noFloor.ranked().size());
+
+        // 设置 minQualityTier = L3_COMPLEX 保底后，即使是 L1 简单题，T1 模型也会被质量门槛拦截，仅 T3 入围
+        MultiObjectiveRouteScorer.ScoringOutcome l3Floor = scorer.scoreAndRankWithDetails(
+                List.of(t1Mini, t3Flagship), Map.of(), profileResolver,
+                simpleReq, l1, RouteStrategy.COST_FIRST.defaultWeights(),
+                UnpricedModelPolicy.MEDIAN_FALLBACK, null, 0.08D, 5, ComplexityTier.L3_COMPLEX);
+        assertEquals(1, l3Floor.ranked().size());
+        assertEquals(20L, l3Floor.ranked().getFirst().candidate().serviceId());
+        assertTrue(l3Floor.gateRejected().stream()
+                .anyMatch(r -> r.serviceId().equals(10L)
+                        && MultiObjectiveRouteScorer.REASON_BELOW_QUALITY_GATE.equals(r.reason())));
+    }
+
     private RouteCandidateDescriptor descriptor(Long id, String name, String provider, String modelName,
                                                 Set<String> tags, Integer tier, Integer gen, Integer reas,
                                                 Integer code, int boost) {

@@ -399,6 +399,9 @@ public class LlmForwardController {
                 .header(RouteResponseHeaders.HEADER_ROUTE_COMPLEXITY, headers.complexity())
                 .header(RouteResponseHeaders.HEADER_ROUTE_LATENCY_MS, String.valueOf(headers.routeLatencyMs()))
                 .header(RouteResponseHeaders.HEADER_ROUTE_ATTEMPTS, String.valueOf(headers.attempts()));
+        if (headers.requestedModel() != null && !headers.requestedModel().isBlank()) {
+            builder.header(RouteResponseHeaders.HEADER_ROUTE_ALIAS, headers.requestedModel());
+        }
     }
 
     private String routeHeaderFingerprint(RouteRequestOptions options) {
@@ -493,7 +496,7 @@ public class LlmForwardController {
             return HttpStatus.INTERNAL_SERVER_ERROR;
         }
         return switch (code) {
-            case "A000800", "A000804" -> HttpStatus.NOT_FOUND;
+            case "A000800", "A000804", "A000812" -> HttpStatus.NOT_FOUND;
             case "A000801" -> HttpStatus.UNAUTHORIZED;
             case "A000802" -> HttpStatus.TOO_MANY_REQUESTS;
             case "A000803" -> HttpStatus.SERVICE_UNAVAILABLE;

@@ -540,6 +540,116 @@ class SmartModelRouterTest {
         }
     }
 
+    @Test
+    void namedRouteGroupsEnforceThreeLevelSwitchesExplicitPoolAndStickyIsolation() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot standard = tenant(10L, "TEAM", TenantPlanTier.STANDARD);
+        Instant now = Instant.now();
+
+        LlmServiceDO cheapMini = service(401L, 10L, "cheap-mini", "openai", "gpt-4o-mini");
+        LlmServiceDO flagshipCoder = service(402L, 10L, "claude-sonnet-4", "anthropic", "claude-sonnet-4");
+        // flagshipCoder 关闭全局 participateInAuto=false，但显式加入 auto:coding
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(cheapMini, List.of(), true),
+                entry(flagshipCoder, List.of(), false)
+        )));
+        when(serviceMapper.selectCallableServiceIds(10L)).thenReturn(List.of(401L, 402L));
+        when(pricingResolver.resolveBatch(eq(10L), anyCollection(), any())).thenReturn(Map.of(
+                401L, tokenPrice("10", "30"),
+                402L, tokenPrice("300", "1500")
+        ));
+
+        LlmRoutePolicyDO defaultRow = new LlmRoutePolicyDO();
+        defaultRow.setPolicyId(1L);
+        defaultRow.setTenantId(10L);
+        defaultRow.setRouteAlias("auto");
+        defaultRow.setEnabled(1);
+        defaultRow.setDefaultGroupEnabled(0); // 关闭默认 auto 组
+        defaultRow.setDefaultStrategy("BALANCED");
+        defaultRow.setSessionStickinessEnabled(1);
+        defaultRow.setStickinessTtlSeconds(1800);
+        defaultRow.setMaxFailoverAttempts(3);
+        defaultRow.setUnpricedModelPolicy("MEDIAN_FALLBACK");
+
+        LlmRoutePolicyDO codingRow = new LlmRoutePolicyDO();
+        codingRow.setPolicyId(2L);
+        codingRow.setTenantId(10L);
+        codingRow.setRouteAlias("auto:coding");
+        codingRow.setDisplayName("代码旗舰池");
+        codingRow.setEnabled(1);
+        codingRow.setDefaultStrategy("QUALITY_FIRST");
+        codingRow.setMinQualityTier("L3_COMPLEX");
+        codingRow.setSessionStickinessEnabled(1);
+        codingRow.setStickinessTtlSeconds(1800);
+        codingRow.setMaxFailoverAttempts(3);
+        codingRow.setUnpricedModelPolicy("MEDIAN_FALLBACK");
+
+        LlmRoutePolicyDO disabledGroupRow = new LlmRoutePolicyDO();
+        disabledGroupRow.setPolicyId(3L);
+        disabledGroupRow.setTenantId(10L);
+        disabledGroupRow.setRouteAlias("auto:support");
+        disabledGroupRow.setDisplayName("客服池");
+        disabledGroupRow.setEnabled(0);
+        disabledGroupRow.setDefaultStrategy("COST_FIRST");
+        disabledGroupRow.setSessionStickinessEnabled(1);
+        disabledGroupRow.setStickinessTtlSeconds(1800);
+        disabledGroupRow.setMaxFailoverAttempts(3);
+        disabledGroupRow.setUnpricedModelPolicy("MEDIAN_FALLBACK");
+
+        when(cacheReader.loadRoutePolicies(10L)).thenReturn(new RouteCandidateCacheReader.CachedRoutePolicies(List.of(
+                new RouteCandidateCacheReader.CachedRouteGroupEntry(defaultRow, List.of()),
+                new RouteCandidateCacheReader.CachedRouteGroupEntry(codingRow, List.of(402L)),
+                new RouteCandidateCacheReader.CachedRouteGroupEntry(disabledGroupRow, List.of(401L))
+        )));
+
+        String simpleBody = "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}";
+
+        // 1. 默认 auto 组关闭 -> auto / auto:cost 被拒 A000813，但已启用的自定义组 auto:coding 正常工作！
+        ClientException defaultDisabled = assertThrows(ClientException.class, () -> router.plan(
+                ctx, standard, ModelOperation.CHAT_COMPLETIONS, simpleBody, "auto",
+                RouteRequestOptions.EMPTY, now, false));
+        assertEquals(LlmForwardErrorCodeEnum.ROUTE_GROUP_DISABLED.code(), defaultDisabled.getErrorCode());
+
+        // auto:coding 忽略 flagshipCoder 的 participateInAuto=false，且支持 X-Verse-Route-Strategy 覆盖（严格限定池内 402L）
+        RoutingPlan codingPlan = router.plan(
+                ctx, standard, ModelOperation.CHAT_COMPLETIONS, simpleBody, "auto:coding",
+                RouteRequestOptions.of("COST_FIRST", "sess-shared"), now, false);
+        assertEquals("auto:coding", codingPlan.requestedModel());
+        assertEquals(RouteStrategy.COST_FIRST, codingPlan.effectiveStrategy());
+        assertEquals(1, codingPlan.candidates().size());
+        assertEquals(402L, codingPlan.candidates().getFirst().service().getServiceId());
+        assertEquals("auto:coding", codingPlan.headersFor(codingPlan.candidates().getFirst(), 1).requestedModel());
+
+        // 会话粘性 key 必须包含 routeAlias slug 维度（:coding:）而非默认组 :default:，防止跨组串池
+        org.mockito.ArgumentCaptor<String> stickyKeyCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(valueOps).get(stickyKeyCaptor.capture());
+        assertTrue(stickyKeyCaptor.getValue().contains(":coding:"));
+        assertFalse(stickyKeyCaptor.getValue().contains(":default:"));
+
+        // OpenAI /models 仅透出已启用的 auto:coding（不透出已关闭的默认 auto 与已停用的 auto:support）
+        assertEquals(List.of("auto:coding"), router.listExposedOpenAiAliases(10L, standard));
+
+        // 2. 不存在的自定义组 -> A000812；已停用的自定义组 -> A000813
+        ClientException notFound = assertThrows(ClientException.class, () -> router.plan(
+                ctx, standard, ModelOperation.CHAT_COMPLETIONS, simpleBody, "auto:nonexistent",
+                RouteRequestOptions.EMPTY, now, false));
+        assertEquals(LlmForwardErrorCodeEnum.ROUTE_GROUP_NOT_FOUND.code(), notFound.getErrorCode());
+
+        ClientException supportDisabled = assertThrows(ClientException.class, () -> router.plan(
+                ctx, standard, ModelOperation.CHAT_COMPLETIONS, simpleBody, "auto:support",
+                RouteRequestOptions.EMPTY, now, false));
+        assertEquals(LlmForwardErrorCodeEnum.ROUTE_GROUP_DISABLED.code(), supportDisabled.getErrorCode());
+
+        // 3. 关闭租户级智能路由总开关（defaultRow.enabled = 0）-> 默认组与自定义组全部不可用（A000810），/models 返回空
+        defaultRow.setEnabled(0);
+        defaultRow.setDefaultGroupEnabled(1);
+        ClientException masterDisabled = assertThrows(ClientException.class, () -> router.plan(
+                ctx, standard, ModelOperation.CHAT_COMPLETIONS, simpleBody, "auto:coding",
+                RouteRequestOptions.EMPTY, now, false));
+        assertEquals(LlmForwardErrorCodeEnum.SMART_ROUTING_DISABLED.code(), masterDisabled.getErrorCode());
+        assertTrue(router.listExposedOpenAiAliases(10L, standard).isEmpty());
+    }
+
     private TenantSnapshot tenant(Long id, String type, TenantPlanTier tier) {
         return new TenantSnapshot(id, "t-" + id, type, tier, 1L, 1L, 1, 600, 100_000, 1, 1, 1);
     }

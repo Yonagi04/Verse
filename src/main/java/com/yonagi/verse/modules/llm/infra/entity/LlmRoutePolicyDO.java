@@ -21,14 +21,26 @@ public class LlmRoutePolicyDO {
     /** 归属租户业务 ID。 */
     private Long tenantId;
 
-    /** 路由别名（首期固定为 auto）。 */
+    /** 路由别名：默认 auto 或自定义 auto:&lt;slug&gt;。 */
     private String routeAlias;
 
-    /** 是否启用智能路由：0=关闭，1=启用。 */
+    /** route_alias=auto 时为租户智能路由总开关；自定义组时为该组启停开关：0=关闭，1=启用。 */
     private Integer enabled;
+
+    /** 默认 auto 组独立启停开关（仅 route_alias=auto 行生效，0=关闭默认组但不影响自定义组，1=启用）。 */
+    private Integer defaultGroupEnabled;
+
+    /** 自定义路由组展示名称（默认 auto 组为空）。 */
+    private String displayName;
+
+    /** 自定义路由组描述说明（默认 auto 组为空）。 */
+    private String description;
 
     /** 默认优化策略：BALANCED / COST_FIRST / QUALITY_FIRST / LATENCY_FIRST。 */
     private String defaultStrategy;
+
+    /** 最低能力档位保底：NULL=不限 / L2_MODERATE / L3_COMPLEX。 */
+    private String minQualityTier;
 
     /** 自定义能力权重百分比（0~100，为空按策略默认）。 */
     private Integer weightCapability;

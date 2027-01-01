@@ -31,6 +31,9 @@ public enum LlmManageErrorCodeEnum implements IErrorCode {
     LLM_NAME_RESERVED("A000717", "该模型别名属于系统保留路由名称，请更换后重试"),
     LLM_ROUTING_POLICY_VERSION_CONFLICT("A000718", "智能路由策略已被其他管理员修改，请刷新后重试"),
     LLM_ROUTING_PARAM_INVALID("A000719", "智能路由配置参数不合法"),
+    LLM_ROUTING_GROUP_ALIAS_DUPLICATED("A000720", "自定义路由组别名已存在，请更换后重试"),
+    LLM_ROUTING_GROUP_NOT_EXIST("A000721", "自定义路由组不存在"),
+    LLM_ROUTING_GROUP_MODELS_EMPTY("A000722", "自定义路由组至少需要选择 1 个启用中的模型"),
 
     LLM_ADD_FAILED("B000700", "添加模型失败"),
     LLM_UPDATE_FAILED("B000701", "更新模型失败"),

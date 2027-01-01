@@ -10,20 +10,23 @@ import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.routing.RouteAliasResolver;
 import com.yonagi.verse.modules.llm.domain.routing.RouteCandidateDescriptor;
+import com.yonagi.verse.modules.llm.infra.entity.LlmRouteGroupModelDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceCapabilityDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceRouteProfileDO;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmRouteGroupModelMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceRouteProfileMapper;
 import com.yonagi.verse.modules.llm.infra.provider.AdapterRegistry;
 import com.yonagi.verse.modules.llm.service.LlmMetadataService;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -33,25 +36,52 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * 智能路由策略与租户候选模型静态池缓存读取器。
+ * 智能路由策略（默认组 + 自定义命名路由组）与租户候选模型静态池缓存读取器。
  *
- * <p>完整声明全部 7 张关联表依赖以复用 {@code QueryWriteInterceptor} 自动失效；
+ * <p>完整声明全部关联表依赖以复用 {@code QueryWriteInterceptor} 自动失效；
  * 能力绑定逻辑与 {@code ModelRouteCacheReader.loadProtocol} 保持严格一致（包含空绑定历史行
  * {@code CHAT_COMPLETIONS + OPENAI_COMPAT} 兜底与 {@link AdapterRegistry#select} 校验）。</p>
  */
 @Component
-@RequiredArgsConstructor
 public class RouteCandidateCacheReader {
 
     private final LlmRoutePolicyMapper policyMapper;
+    private final LlmRouteGroupModelMapper groupModelMapper;
     private final LlmServiceRouteProfileMapper profileMapper;
     private final LlmServiceMapper serviceMapper;
     private final LlmServiceCapabilityMapper capabilityMapper;
     private final LlmMetadataService metadataService;
     private final AdapterRegistry adapterRegistry;
 
+    @Autowired
+    public RouteCandidateCacheReader(LlmRoutePolicyMapper policyMapper,
+                                     LlmRouteGroupModelMapper groupModelMapper,
+                                     LlmServiceRouteProfileMapper profileMapper,
+                                     LlmServiceMapper serviceMapper,
+                                     LlmServiceCapabilityMapper capabilityMapper,
+                                     LlmMetadataService metadataService,
+                                     AdapterRegistry adapterRegistry) {
+        this.policyMapper = policyMapper;
+        this.groupModelMapper = groupModelMapper;
+        this.profileMapper = profileMapper;
+        this.serviceMapper = serviceMapper;
+        this.capabilityMapper = capabilityMapper;
+        this.metadataService = metadataService;
+        this.adapterRegistry = adapterRegistry;
+    }
+
+    /** 兼容既有 6 参构造器（未注入自定义组成员表 Mapper 时仅加载策略行）。 */
+    public RouteCandidateCacheReader(LlmRoutePolicyMapper policyMapper,
+                                     LlmServiceRouteProfileMapper profileMapper,
+                                     LlmServiceMapper serviceMapper,
+                                     LlmServiceCapabilityMapper capabilityMapper,
+                                     LlmMetadataService metadataService,
+                                     AdapterRegistry adapterRegistry) {
+        this(policyMapper, null, profileMapper, serviceMapper, capabilityMapper, metadataService, adapterRegistry);
+    }
+
     /**
-     * 加载租户持久化路由策略行（无记录时返回 {@code null} 以利用统一负缓存）。
+     * 加载租户默认 {@code auto} 持久化路由策略行（无记录时返回 {@code null} 以利用统一负缓存）。
      */
     @QueryCached(name = "LlmRouting.loadPolicy",
             keyPrefix = RedisKeyConstant.LLM_ROUTING_POLICY_KEY,
@@ -65,6 +95,50 @@ public class RouteCandidateCacheReader {
         return policyMapper.selectOne(Wrappers.lambdaQuery(LlmRoutePolicyDO.class)
                 .eq(LlmRoutePolicyDO::getTenantId, tenantId)
                 .eq(LlmRoutePolicyDO::getRouteAlias, RouteAliasResolver.AUTO_ALIAS));
+    }
+
+    /**
+     * 批量加载租户全部智能路由策略行（默认 {@code auto} + 全部自定义命名路由组）及其显式候选模型 ID 列表。
+     */
+    @QueryCached(name = "LlmRouting.loadRoutePolicies",
+            keyPrefix = RedisKeyConstant.LLM_ROUTING_POLICIES_KEY,
+            seconds = QueryCacheTtl.HOURS_4,
+            access = NoQueryAccess.class,
+            tables = {"t_tenant", "t_llm_route_policy", "t_llm_route_group_model"})
+    public CachedRoutePolicies loadRoutePolicies(Long tenantId) {
+        if (tenantId == null) {
+            return new CachedRoutePolicies(List.of());
+        }
+        List<LlmRoutePolicyDO> rows = policyMapper.selectList(Wrappers.lambdaQuery(LlmRoutePolicyDO.class)
+                .eq(LlmRoutePolicyDO::getTenantId, tenantId));
+        if (rows == null || rows.isEmpty()) {
+            return new CachedRoutePolicies(List.of());
+        }
+        rows.sort(Comparator.comparing(LlmRoutePolicyDO::getRouteAlias, Comparator.nullsLast(String::compareTo)));
+
+        Map<Long, List<Long>> membersByPolicyId = new HashMap<>();
+        if (groupModelMapper != null) {
+            List<LlmRouteGroupModelDO> members = groupModelMapper.selectList(
+                    Wrappers.lambdaQuery(LlmRouteGroupModelDO.class)
+                            .eq(LlmRouteGroupModelDO::getTenantId, tenantId));
+            if (members != null) {
+                for (LlmRouteGroupModelDO member : members) {
+                    if (member.getPolicyId() != null && member.getServiceId() != null) {
+                        membersByPolicyId.computeIfAbsent(member.getPolicyId(), ignored -> new ArrayList<>())
+                                .add(member.getServiceId());
+                    }
+                }
+            }
+        }
+
+        List<CachedRouteGroupEntry> entries = new ArrayList<>(rows.size());
+        for (LlmRoutePolicyDO row : rows) {
+            List<Long> memberIds = row.getPolicyId() == null
+                    ? List.of()
+                    : List.copyOf(new LinkedHashSet<>(membersByPolicyId.getOrDefault(row.getPolicyId(), List.of())));
+            entries.add(new CachedRouteGroupEntry(row, memberIds));
+        }
+        return new CachedRoutePolicies(List.copyOf(entries));
     }
 
     /**
@@ -164,6 +238,22 @@ public class RouteCandidateCacheReader {
         }
     }
 
+    /** 租户全量智能路由策略与自定义命名路由组缓存容器。 */
+    public record CachedRoutePolicies(
+            /** 租户下所有路由策略行（默认 auto 行 + 自定义命名路由组行）及对应成员 ID 列表。 */
+            List<CachedRouteGroupEntry> entries
+    ) {
+    }
+
+    /** 单条路由组缓存条目（绑定策略实体与显式候选服务 ID 列表）。 */
+    public record CachedRouteGroupEntry(
+            /** 策略主表实体。 */
+            LlmRoutePolicyDO policy,
+            /** 显式候选模型服务 ID 列表（默认 auto 组为空列表）。 */
+            List<Long> memberServiceIds
+    ) {
+    }
+
     /** 租户静态候选池序列化容器（纯 String 绑定结构，保证 Fastjson2 缓存反序列化零歧义）。 */
     public record CachedCandidatePool(
             /** 租户内所有启用模型静态条目列表。 */
@@ -179,7 +269,7 @@ public class RouteCandidateCacheReader {
             List<OperationBinding> bindings,
             /** 能力标签编码列表。 */
             List<String> tags,
-            /** 是否参与智能路由候选池。 */
+            /** 是否参与默认智能路由候选池。 */
             boolean participateInAuto,
             /** 能力档位覆写（可空）。 */
             Integer overrideTier,

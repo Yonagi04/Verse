@@ -90,6 +90,28 @@ public class MultiObjectiveRouteScorer {
                                                   Long stickyServiceId,
                                                   double stickinessBonus,
                                                   int minLatencySamples) {
+        return scoreAndRankWithDetails(candidates, runtimeByServiceId, profileResolver, requestProfile,
+                assessment, weights, unpricedPolicy, stickyServiceId, stickinessBonus, minLatencySamples, null);
+    }
+
+    /**
+     * 对通过硬约束过滤的候选列表执行质量门槛与多目标评分排序，同时返回被质量门槛淘汰的诊断记录。
+     *
+     * @param minQualityTier 可选最低能力档位保底（如 {@code L2_MODERATE} / {@code L3_COMPLEX}）；
+     *                       非空时将质量门槛与能力饱和档位提升至 {@code max(assessment.tier, minQualityTier)}，
+     *                       不影响对外复杂度观测与输出 Token 费用估算
+     */
+    public ScoringOutcome scoreAndRankWithDetails(List<RouteCandidateDescriptor> candidates,
+                                                  Map<Long, CandidateRuntimeSnapshot> runtimeByServiceId,
+                                                  ModelCapabilityProfileResolver profileResolver,
+                                                  RequestProfile requestProfile,
+                                                  ComplexityAssessment assessment,
+                                                  RouteWeights weights,
+                                                  UnpricedModelPolicy unpricedPolicy,
+                                                  Long stickyServiceId,
+                                                  double stickinessBonus,
+                                                  int minLatencySamples,
+                                                  ComplexityTier minQualityTier) {
         if (candidates == null || candidates.isEmpty()) {
             return new ScoringOutcome(List.of(), List.of());
         }
@@ -132,8 +154,11 @@ public class MultiObjectiveRouteScorer {
                     scoringCosts.get(candidate.serviceId())));
         }
 
-        // 3. Step 1: 质量门槛过滤（达标子集非空时优先，否则平滑放宽至 Top 10 分带内保证永不空选；显式记录被淘汰模型）
-        double threshold = assessment.tier().qualityThreshold();
+        // 3. Step 1: 质量门槛过滤（支持路由组最低能力档位保底；达标子集非空时优先，否则平滑放宽至 Top 10 分带）
+        ComplexityTier effectiveQualityTier = (minQualityTier != null
+                && minQualityTier.level() > assessment.tier().level())
+                ? minQualityTier : assessment.tier();
+        double threshold = effectiveQualityTier.qualityThreshold();
         List<EvaluatedEntry> gatePassed = new ArrayList<>();
         List<HardConstraintFilter.RejectedCandidate> gateRejected = new ArrayList<>();
         for (EvaluatedEntry entry : evaluated) {
@@ -214,7 +239,7 @@ public class MultiObjectiveRouteScorer {
         for (EvaluatedEntry entry : gatePassed) {
             Long serviceId = entry.candidate().serviceId();
             double capScore = computeCapabilityScore(
-                    entry.effectiveCapability(), assessment.tier(), weights, minSubsetCap, maxSubsetCap);
+                    entry.effectiveCapability(), effectiveQualityTier, weights, minSubsetCap, maxSubsetCap);
 
             Double effectiveCost = effectiveCostByService.get(serviceId);
             double costScore;

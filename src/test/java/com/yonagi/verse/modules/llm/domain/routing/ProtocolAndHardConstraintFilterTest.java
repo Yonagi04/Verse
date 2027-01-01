@@ -299,6 +299,30 @@ class ProtocolAndHardConstraintFilterTest {
         assertNotNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", nonObjectToolParams));
     }
 
+    @Test
+    void customRouteGroupFilterBypassesParticipateInAutoFlagWhileDefaultAutoEnforcesIt() {
+        TenantPlanEntitlement standard = TenantPlanPolicy.resolve("TEAM", TenantPlanTier.STANDARD);
+        RequestProfile req = extractor.extract(
+                "{\"model\":\"auto:coding\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        ComplexityAssessment assessment = new ComplexityAssessment(ComplexityTier.L1_SIMPLE, TaskDomain.GENERAL, 10, 0.90D, false);
+        RouteCandidateDescriptor optedOutFlagship = candidate(99L, "claude-opus",
+                UpstreamProtocol.OPENAI_COMPAT, 200_000L, 8192L, Set.of(), false);
+
+        // 默认 auto 组（checkParticipateInAuto = true）淘汰 OPTED_OUT_OF_AUTO
+        HardConstraintFilter.FilterOutcome defaultOutcome = filter.filter(
+                List.of(optedOutFlagship), Map.of(), req, assessment, standard, 0.92D, true, true);
+        assertTrue(defaultOutcome.qualified().isEmpty());
+        assertTrue(defaultOutcome.rejected().stream()
+                .anyMatch(r -> r.serviceId().equals(99L) && "OPTED_OUT_OF_AUTO".equals(r.reason())));
+
+        // 自定义命名路由组（checkParticipateInAuto = false）放行显式成员，不受全局 participate_in_auto=0 限制
+        HardConstraintFilter.FilterOutcome customOutcome = filter.filter(
+                List.of(optedOutFlagship), Map.of(), req, assessment, standard, 0.92D, true, false);
+        assertEquals(1, customOutcome.qualified().size());
+        assertEquals(99L, customOutcome.qualified().getFirst().serviceId());
+    }
+
     private RouteCandidateDescriptor candidate(Long id, String name, UpstreamProtocol protocol,
                                                Long ctxWin, Long maxOut, Set<String> tags, boolean participate) {
         String settings = protocol == UpstreamProtocol.BEDROCK_CONVERSE ? "{\"region\":\"us-east-1\"}" : null;

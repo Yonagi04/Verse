@@ -21,6 +21,8 @@ public enum LlmForwardErrorCodeEnum implements IErrorCode {
     // 注：A000809 已由 BaseErrorCode.COST_LIMIT_EXCEEDED / CostBudgetErrorCodeEnum.LIMIT_EXCEEDED 占用
     SMART_ROUTING_DISABLED("A000810", "当前租户未开启智能模型路由"),
     ROUTE_PARAM_INVALID("A000811", "智能路由参数或策略无效"),
+    ROUTE_GROUP_NOT_FOUND("A000812", "指定的自定义路由组不存在"),
+    ROUTE_GROUP_DISABLED("A000813", "指定的路由组已停用"),
 
     FORWARD_FAILED("B000800", "转发失败"),
     ROUTER_FAILED("B000801", "路由判定失败"),

@@ -27,6 +27,8 @@ public record RouteResponseHeaders(
 
     /** 实际路由模型服务别名响应头名。 */
     public static final String HEADER_ROUTED_MODEL = "X-Verse-Routed-Model";
+    /** 请求/生效智能路由别名响应头名（如 auto / auto:cost / auto:coding）。 */
+    public static final String HEADER_ROUTE_ALIAS = "X-Verse-Route-Alias";
     /** 生效策略响应头名。 */
     public static final String HEADER_ROUTE_STRATEGY = "X-Verse-Route-Strategy";
     /** 复杂度档位响应头名。 */

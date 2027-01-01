@@ -52,6 +52,24 @@ public class HardConstraintFilter {
                                 TenantPlanEntitlement entitlement,
                                 double contextSafetyRatio,
                                 boolean ignoreApiMaxOutputLimit) {
+        return filter(candidates, runtimeByServiceId, profile, assessment,
+                entitlement, contextSafetyRatio, ignoreApiMaxOutputLimit, true);
+    }
+
+    /**
+     * 对候选模型集合执行硬约束与运行态过滤。
+     *
+     * @param checkParticipateInAuto {@code true} 时检查全局 {@code participate_in_auto}（默认 {@code auto} 组）；
+     *                               {@code false} 时跳过全局开关检查（自定义命名路由组显式候选池）
+     */
+    public FilterOutcome filter(List<RouteCandidateDescriptor> candidates,
+                                Map<Long, CandidateRuntimeSnapshot> runtimeByServiceId,
+                                RequestProfile profile,
+                                ComplexityAssessment assessment,
+                                TenantPlanEntitlement entitlement,
+                                double contextSafetyRatio,
+                                boolean ignoreApiMaxOutputLimit,
+                                boolean checkParticipateInAuto) {
         double safeRatio = contextSafetyRatio > 0.5D && contextSafetyRatio <= 1.0D
                 ? contextSafetyRatio : DEFAULT_CONTEXT_SAFETY_RATIO;
         List<RouteCandidateDescriptor> qualified = new ArrayList<>();
@@ -64,7 +82,8 @@ public class HardConstraintFilter {
 
         for (RouteCandidateDescriptor candidate : candidates) {
             String staticReason = checkStaticConstraints(
-                    candidate, profile, entitlement, outputReserve, safeRatio, ignoreApiMaxOutputLimit);
+                    candidate, profile, entitlement, outputReserve, safeRatio,
+                    ignoreApiMaxOutputLimit, checkParticipateInAuto);
             if (staticReason != null) {
                 rejected.add(new RejectedCandidate(candidate.serviceId(), candidate.name(), staticReason, false));
                 continue;
@@ -90,8 +109,9 @@ public class HardConstraintFilter {
                                           TenantPlanEntitlement entitlement,
                                           long outputReserve,
                                           double safeRatio,
-                                          boolean ignoreApiMaxOutputLimit) {
-        if (!candidate.participateInAuto()) {
+                                          boolean ignoreApiMaxOutputLimit,
+                                          boolean checkParticipateInAuto) {
+        if (checkParticipateInAuto && !candidate.participateInAuto()) {
             return "OPTED_OUT_OF_AUTO";
         }
         UpstreamProtocol protocol = candidate.protocolFor(profile.operation());
