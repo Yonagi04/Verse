@@ -97,12 +97,14 @@ public interface TokenUsageMapper extends BaseMapper<TokenUsageDO> {
     List<RoutingUsageProjection.StrategyRow> selectRoutingAnalyticsStrategies(
             @Param("tenantId") Long tenantId, @Param("userId") Long userId,
             @Param("apiKeyId") Long apiKeyId, @Param("serviceId") Long serviceId,
+            @Param("routeAlias") String routeAlias,
             @Param("from") LocalDateTime from, @Param("to") LocalDateTime to);
 
     /** 按实际命中模型服务聚合指定窗口内的智能路由排行（内层下推 requested_model 过滤，有界 LIMIT）。 */
     List<RoutingUsageProjection.ModelRow> selectRoutingAnalyticsModels(
             @Param("tenantId") Long tenantId, @Param("userId") Long userId,
             @Param("apiKeyId") Long apiKeyId, @Param("serviceId") Long serviceId,
+            @Param("routeAlias") String routeAlias,
             @Param("from") LocalDateTime from, @Param("to") LocalDateTime to,
             @Param("limit") int limit);
 
@@ -110,5 +112,13 @@ public interface TokenUsageMapper extends BaseMapper<TokenUsageDO> {
     List<RoutingUsageProjection.DailyRow> selectRoutingAnalyticsDaily(
             @Param("tenantId") Long tenantId, @Param("userId") Long userId,
             @Param("apiKeyId") Long apiKeyId, @Param("serviceId") Long serviceId,
+            @Param("routeAlias") String routeAlias,
             @Param("from") LocalDateTime from, @Param("to") LocalDateTime to);
+
+    /** 按请求路由别名聚合指定窗口内全部智能路由请求的分布与省费明细（有界 LIMIT）。 */
+    List<RoutingUsageProjection.RouteAliasRow> selectRoutingAnalyticsAliases(
+            @Param("tenantId") Long tenantId, @Param("userId") Long userId,
+            @Param("apiKeyId") Long apiKeyId, @Param("serviceId") Long serviceId,
+            @Param("from") LocalDateTime from, @Param("to") LocalDateTime to,
+            @Param("limit") int limit);
 }

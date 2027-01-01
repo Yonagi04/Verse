@@ -51,6 +51,35 @@ public interface LlmAuditLogMapper extends BaseMapper<LlmAuditLogDO> {
                                                                         @Param("from") LocalDateTime from,
                                                                         @Param("to") LocalDateTime to);
 
+    /** 按指定路由别名精确筛选并聚合审计复杂度档位与决策耗时分布。 */
+    @Select("""
+            <script>
+            SELECT COALESCE(NULLIF(route_complexity, ''), 'UNKNOWN') AS complexityTier,
+                   COUNT(*) AS requestCount,
+                   COALESCE(SUM(route_latency_ms), 0) AS latencySumMs,
+                   COUNT(route_latency_ms) AS latencySampleCount,
+                   MAX(route_latency_ms) AS maxLatencyMs
+            FROM t_llm_audit_log
+            WHERE tenant_id = #{tenantId}
+              AND source = 'API_KEY'
+              AND requested_model = #{routeAlias}
+              AND create_time &gt;= #{from}
+              AND create_time &lt; #{to}
+            <if test="userId != null">AND user_id = #{userId}</if>
+            <if test="apiKeyId != null">AND api_key_id = #{apiKeyId}</if>
+            <if test="serviceId != null">AND service_id = #{serviceId}</if>
+            GROUP BY COALESCE(NULLIF(route_complexity, ''), 'UNKNOWN')
+            ORDER BY requestCount DESC, complexityTier ASC
+            </script>
+            """)
+    List<RoutingComplexityRow> selectRoutingAuditComplexityDistributionByAlias(@Param("tenantId") Long tenantId,
+                                                                               @Param("userId") Long userId,
+                                                                               @Param("apiKeyId") Long apiKeyId,
+                                                                               @Param("serviceId") Long serviceId,
+                                                                               @Param("routeAlias") String routeAlias,
+                                                                               @Param("from") LocalDateTime from,
+                                                                               @Param("to") LocalDateTime to);
+
     /** 路由复杂度档位与决策耗时聚合投影。 */
     @Data
     class RoutingComplexityRow {

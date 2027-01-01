@@ -289,7 +289,7 @@ class LlmRoutingAnalyticsServiceTest {
         ClientException ex = assertThrows(ClientException.class,
                 () -> adapter.summarize(ctx, 300L, from, to, null, null, null));
         assertEquals(UsageReportingErrorCodeEnum.RANGE_INVALID.code(), ex.getErrorCode());
-        verify(tokenUsageMapper, never()).selectRoutingAnalyticsDaily(any(), any(), any(), any(), any(), any());
+        verify(tokenUsageMapper, never()).selectRoutingAnalyticsDaily(any(), any(), any(), any(), any(), any(), any());
     }
 
     @Test
@@ -305,12 +305,12 @@ class LlmRoutingAnalyticsServiceTest {
                 .thenReturn(new UsageReportFilter(301L, null, null, null, from, to, UsageGranularity.DAY, true));
         when(tenantAccess.requireActiveTenant(301L)).thenReturn(snapshot(301L, TenantPlanTier.STANDARD, 1));
 
-        // 1. 仅有固定模型流量（routedRequests == 0）-> 短路跳过 strategies 和 models 重查询
+        // 1. 仅有固定模型流量（routedRequests == 0）-> 短路跳过 strategies、models 与 aliases 重查询
         RoutingUsageProjection.DailyRow fixedOnly = new RoutingUsageProjection.DailyRow();
         fixedOnly.setDay("2026-12-30");
         fixedOnly.setTotalApiRequests(80L);
         fixedOnly.setRoutedRequests(0L);
-        when(tokenUsageMapper.selectRoutingAnalyticsDaily(301L, null, null, null, from, to))
+        when(tokenUsageMapper.selectRoutingAnalyticsDaily(301L, null, null, null, null, from, to))
                 .thenReturn(List.of(fixedOnly));
 
         RoutingUsageAnalyticsPort.RoutingUsageSummary zeroRouted =
@@ -319,10 +319,12 @@ class LlmRoutingAnalyticsServiceTest {
         assertEquals(0L, zeroRouted.overview().routedRequests());
         assertTrue(zeroRouted.strategies().isEmpty());
         assertTrue(zeroRouted.models().isEmpty());
-        verify(tokenUsageMapper, never()).selectRoutingAnalyticsStrategies(any(), any(), any(), any(), any(), any());
-        verify(tokenUsageMapper, never()).selectRoutingAnalyticsModels(any(), any(), any(), any(), any(), any(), anyInt());
+        assertTrue(zeroRouted.routeAliases().isEmpty());
+        verify(tokenUsageMapper, never()).selectRoutingAnalyticsStrategies(any(), any(), any(), any(), any(), any(), any());
+        verify(tokenUsageMapper, never()).selectRoutingAnalyticsModels(any(), any(), any(), any(), any(), any(), any(), anyInt());
+        verify(tokenUsageMapper, never()).selectRoutingAnalyticsAliases(any(), any(), any(), any(), any(), any(), anyInt());
 
-        // 2. 存在多日路由流量 -> 精确上卷 Overview 并继续查询策略与模型分布
+        // 2. 存在多日路由流量 -> 精确上卷 Overview 并继续查询策略、模型与路由别名分布
         RoutingUsageProjection.DailyRow d1 = new RoutingUsageProjection.DailyRow();
         d1.setDay("2026-12-30");
         d1.setTotalApiRequests(50L);
@@ -359,12 +361,25 @@ class LlmRoutingAnalyticsServiceTest {
         d2.setPricedTokenOutputTokens(400L);
         d2.setPricedTokenActualCostFen(new BigDecimal("7.5"));
 
-        when(tokenUsageMapper.selectRoutingAnalyticsDaily(301L, null, null, null, from, to))
+        RoutingUsageProjection.RouteAliasRow aliasRow = new RoutingUsageProjection.RouteAliasRow();
+        aliasRow.setRouteAlias("auto:coding");
+        aliasRow.setRequestCount(30L);
+        aliasRow.setTotalTokens(2500L);
+        aliasRow.setActualCostFen(new BigDecimal("20.0"));
+        aliasRow.setPricedTokenRoutedRequests(29L);
+        aliasRow.setPricedTokenInputTokens(1550L);
+        aliasRow.setPricedTokenCachedInputTokens(150L);
+        aliasRow.setPricedTokenOutputTokens(850L);
+        aliasRow.setPricedTokenActualCostFen(new BigDecimal("20.0"));
+
+        when(tokenUsageMapper.selectRoutingAnalyticsDaily(301L, null, null, null, null, from, to))
                 .thenReturn(List.of(d1, d2));
-        when(tokenUsageMapper.selectRoutingAnalyticsStrategies(301L, null, null, null, from, to))
+        when(tokenUsageMapper.selectRoutingAnalyticsStrategies(301L, null, null, null, null, from, to))
                 .thenReturn(List.of());
-        when(tokenUsageMapper.selectRoutingAnalyticsModels(eq(301L), eq(null), eq(null), eq(null), eq(from), eq(to), anyInt()))
+        when(tokenUsageMapper.selectRoutingAnalyticsModels(eq(301L), eq(null), eq(null), eq(null), eq(null), eq(from), eq(to), anyInt()))
                 .thenReturn(List.of());
+        when(tokenUsageMapper.selectRoutingAnalyticsAliases(eq(301L), eq(null), eq(null), eq(null), eq(from), eq(to), anyInt()))
+                .thenReturn(List.of(aliasRow));
 
         RoutingUsageAnalyticsPort.RoutingUsageSummary rollup =
                 adapter.summarize(ctx, 301L, from, to, null, null, null);
@@ -376,8 +391,72 @@ class LlmRoutingAnalyticsServiceTest {
         assertEquals(0, new BigDecimal("20.0").compareTo(rollup.overview().routedActualCostFen()));
         assertEquals(29L, rollup.overview().pricedTokenRoutedRequests());
         assertEquals(150L, rollup.overview().pricedTokenCachedInputTokens());
-        verify(tokenUsageMapper, times(1)).selectRoutingAnalyticsStrategies(301L, null, null, null, from, to);
-        verify(tokenUsageMapper, times(1)).selectRoutingAnalyticsModels(eq(301L), eq(null), eq(null), eq(null), eq(from), eq(to), anyInt());
+        assertEquals(1, rollup.routeAliases().size());
+        assertEquals("auto:coding", rollup.routeAliases().getFirst().routeAlias());
+        verify(tokenUsageMapper, times(1)).selectRoutingAnalyticsStrategies(301L, null, null, null, null, from, to);
+        verify(tokenUsageMapper, times(1)).selectRoutingAnalyticsModels(eq(301L), eq(null), eq(null), eq(null), eq(null), eq(from), eq(to), anyInt());
+        verify(tokenUsageMapper, times(1)).selectRoutingAnalyticsAliases(eq(301L), eq(null), eq(null), eq(null), eq(from), eq(to), anyInt());
+    }
+
+    @Test
+    void routeAliasDrillDownEnrichesGroupStatusesAndComputesPerAliasSavings() {
+        com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper policyMapper =
+                mock(com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper.class);
+        service.setRoutePolicyMapper(policyMapper);
+
+        UserContext ctx = new UserContext().setUserId(11L).setCurrentTenantId(200L);
+        when(tenantAccess.requireMember(11L, 200L)).thenReturn(snapshot(200L, TenantPlanTier.STANDARD, 1));
+
+        LocalDateTime now = LocalDateTime.now(SHANGHAI);
+        LocalDateTime from = now.toLocalDate().minusDays(7).atStartOfDay();
+        LocalDateTime to = now.toLocalDate().plusDays(1).atStartOfDay();
+
+        RoutingUsageAnalyticsPort.Overview overview = new RoutingUsageAnalyticsPort.Overview(
+                100L, 40L, 40L, 0L, 1_000_000L, 500_000L, 1_500_000L, new BigDecimal("500"),
+                40L, 0L, 40L, 1_000_000L, 0L, 500_000L, new BigDecimal("500"));
+        RoutingUsageAnalyticsPort.RouteAliasRow defaultRow = new RoutingUsageAnalyticsPort.RouteAliasRow(
+                "auto", 60L, 1_000_000L, new BigDecimal("400"), 60L, 600_000L, 0L, 400_000L, new BigDecimal("400"));
+        RoutingUsageAnalyticsPort.RouteAliasRow codingRow = new RoutingUsageAnalyticsPort.RouteAliasRow(
+                "auto:coding", 40L, 1_500_000L, new BigDecimal("500"), 40L, 1_000_000L, 0L, 500_000L, new BigDecimal("500"));
+        RoutingUsageAnalyticsPort.RouteAliasRow deletedRow = new RoutingUsageAnalyticsPort.RouteAliasRow(
+                "auto:legacy", 10L, 100_000L, new BigDecimal("80"), 0L, 0L, 0L, 0L, BigDecimal.ZERO);
+
+        RoutingUsageAnalyticsPort.RoutingUsageSummary summary = new RoutingUsageAnalyticsPort.RoutingUsageSummary(
+                200L, true, null, null, null, from, to, 7, 30,
+                overview, List.of(), List.of(), List.of(), List.of(defaultRow, codingRow, deletedRow));
+        when(usageAnalyticsPort.summarize(ctx, 200L, from, to, null, null, null, "auto:coding")).thenReturn(summary);
+        when(auditLogMapper.selectRoutingAuditComplexityDistributionByAlias(
+                eq(200L), eq(null), eq(null), eq(null), eq("auto:coding"), any(), eq(to)))
+                .thenReturn(List.of());
+
+        com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO codingPolicy =
+                new com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO();
+        codingPolicy.setRouteAlias("auto:coding");
+        codingPolicy.setDisplayName("研发代码旗舰池");
+        codingPolicy.setEnabled(1);
+        when(policyMapper.selectList(any())).thenReturn(List.of(codingPolicy));
+
+        LlmServiceDO flagship = serviceEntity(501L, "claude-opus", "anthropic");
+        when(serviceMapper.selectList(any())).thenReturn(List.of(flagship));
+        when(capabilityMapper.selectList(any())).thenReturn(List.of(capEntity(501L, "CHAT_COMPLETIONS")));
+        when(pricingResolver.resolveBaseBatch(eq(200L), any())).thenReturn(Map.of(501L, tokenPricing(1L, "1000", "500", "2000")));
+        when(metadataService.tagsByServiceIds(any())).thenReturn(Map.of());
+        when(routeProfileMapper.selectList(any())).thenReturn(List.of());
+        when(profileResolver.resolve(any(), any())).thenReturn(new ModelCapabilityProfile(3, 92, 92, 94, 80, 0, "CATALOG"));
+
+        LlmRouteAnalyticsRespDTO resp = service.getAnalytics(ctx, 200L, from, to, null, null, null, " AUTO:CODING ");
+
+        assertEquals("auto:coding", resp.getSelectedRouteAlias());
+        assertEquals(3, resp.getRouteAliasDistribution().size());
+        assertEquals("DEFAULT", resp.getRouteAliasDistribution().get(0).getGroupStatus());
+        assertEquals("默认路由组", resp.getRouteAliasDistribution().get(0).getDisplayName());
+        assertEquals("ACTIVE", resp.getRouteAliasDistribution().get(1).getGroupStatus());
+        assertEquals("研发代码旗舰池", resp.getRouteAliasDistribution().get(1).getDisplayName());
+        // baseline for coding = 1M*1000/1M + 0.5M*2000/1M = 2000; actual = 500 -> savings = 1500
+        assertEquals("1500", resp.getRouteAliasDistribution().get(1).getEstimatedSavingsFen());
+        assertEquals("DELETED", resp.getRouteAliasDistribution().get(2).getGroupStatus());
+        assertEquals("auto:legacy", resp.getRouteAliasDistribution().get(2).getDisplayName());
+        assertNull(resp.getRouteAliasDistribution().get(2).getEstimatedSavingsFen());
     }
 
     private static TenantSnapshot snapshot(Long tenantId, TenantPlanTier tier, int auditEnabled) {

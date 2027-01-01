@@ -33,6 +33,22 @@ public interface RoutingUsageAnalyticsPort {
                                   Long apiKeyId,
                                   Long serviceId);
 
+    /**
+     * 按租户权限、筛选条件及可选路由别名（{@code routeAlias}）汇总指定时间窗内的 API Key 生产流量路由用量。
+     *
+     * @param routeAlias 可选路由别名精确筛选（如 {@code auto} / {@code auto:coding}，可空表示全部路由流量）
+     */
+    default RoutingUsageSummary summarize(UserContext context,
+                                          Long tenantId,
+                                          LocalDateTime from,
+                                          LocalDateTime to,
+                                          Long requestedUserId,
+                                          Long apiKeyId,
+                                          Long serviceId,
+                                          String routeAlias) {
+        return summarize(context, tenantId, from, to, requestedUserId, apiKeyId, serviceId);
+    }
+
     /** 路由用量完整汇总快照。 */
     record RoutingUsageSummary(
             /** 租户业务 ID。 */ Long tenantId,
@@ -47,13 +63,32 @@ public interface RoutingUsageAnalyticsPort {
             /** 总览汇总指标。 */ Overview overview,
             /** 按生效路由策略拆分的分布（最多 4 项）。 */ List<StrategyRow> strategies,
             /** 按实际命中模型服务拆分的排行（最多 50 项）。 */ List<ModelRow> models,
-            /** 按自然日聚合的趋势行（不含空桶，最多 90 项）。 */ List<DailyRow> dailyRows) {
+            /** 按自然日聚合的趋势行（不含空桶，最多 90 项）。 */ List<DailyRow> dailyRows,
+            /** 按请求路由别名拆分的分布与 Token 计费明细（窗口全路由流量，最多 50 项）。 */ List<RouteAliasRow> routeAliases) {
+
+        /** 兼容既有 13 参构造器（无路由别名明细时默认空列表）。 */
+        public RoutingUsageSummary(Long tenantId,
+                                   boolean canReadAll,
+                                   Long effectiveUserId,
+                                   Long apiKeyId,
+                                   Long serviceId,
+                                   LocalDateTime from,
+                                   LocalDateTime to,
+                                   int windowDays,
+                                   int maxSupportedDays,
+                                   Overview overview,
+                                   List<StrategyRow> strategies,
+                                   List<ModelRow> models,
+                                   List<DailyRow> dailyRows) {
+            this(tenantId, canReadAll, effectiveUserId, apiKeyId, serviceId, from, to,
+                    windowDays, maxSupportedDays, overview, strategies, models, dailyRows, List.of());
+        }
     }
 
     /** 窗口内 API Key 流量与路由总览指标（已对齐对账调整并排除已注销用户）。 */
     record Overview(
             /** 窗口内全部 API_KEY 请求数。 */ long totalApiRequests,
-            /** 窗口内智能路由（requested_model 非空）请求数。 */ long routedRequests,
+            /** 窗口内智能路由（或目标路由别名）请求数。 */ long routedRequests,
             /** 智能路由成功请求数。 */ long routedSuccessRequests,
             /** 智能路由非成功请求数。 */ long routedFailedRequests,
             /** 智能路由输入 Token 合计。 */ long routedInputTokens,
@@ -87,6 +122,19 @@ public interface RoutingUsageAnalyticsPort {
             /** 请求数。 */ long requestCount,
             /** 总 Token 数。 */ long totalTokens,
             /** 已计费实付费用（分）。 */ BigDecimal actualCostFen) {
+    }
+
+    /** 按请求路由别名（requested_model）维度的聚合行（含省费反事实对比所需的 Token 明细）。 */
+    record RouteAliasRow(
+            /** 规范化路由别名（如 {@code auto} / {@code auto:coding}）。 */ String routeAlias,
+            /** 请求数。 */ long requestCount,
+            /** 总 Token 数。 */ long totalTokens,
+            /** 已计费实付费用（分）。 */ BigDecimal actualCostFen,
+            /** 参与 Token 省费对比的请求数。 */ long pricedTokenRoutedRequests,
+            /** 参与 Token 省费对比的输入 Token 合计。 */ long pricedTokenInputTokens,
+            /** 参与 Token 省费对比的缓存命中输入 Token 合计。 */ long pricedTokenCachedInputTokens,
+            /** 参与 Token 省费对比的输出 Token 合计。 */ long pricedTokenOutputTokens,
+            /** 参与 Token 省费对比的实付费用合计（分）。 */ BigDecimal pricedTokenActualCostFen) {
     }
 
     /** 按自然日聚合的路由趋势行。 */

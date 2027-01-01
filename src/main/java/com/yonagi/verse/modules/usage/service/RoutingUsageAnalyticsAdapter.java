@@ -17,6 +17,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -29,6 +30,7 @@ public class RoutingUsageAnalyticsAdapter implements RoutingUsageAnalyticsPort {
     /** 路由效果分析直查明细窗口硬上限（天）。 */
     public static final int MAX_ANALYTICS_RANGE_DAYS = 90;
     private static final int MODEL_RANK_LIMIT = 50;
+    private static final int ROUTE_ALIAS_LIMIT = 50;
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     private final UsageReportAccessPolicy reportAccess;
@@ -43,6 +45,18 @@ public class RoutingUsageAnalyticsAdapter implements RoutingUsageAnalyticsPort {
                                          Long requestedUserId,
                                          Long apiKeyId,
                                          Long serviceId) {
+        return summarize(context, tenantId, from, to, requestedUserId, apiKeyId, serviceId, null);
+    }
+
+    @Override
+    public RoutingUsageSummary summarize(UserContext context,
+                                         Long tenantId,
+                                         LocalDateTime from,
+                                         LocalDateTime to,
+                                         Long requestedUserId,
+                                         Long apiKeyId,
+                                         Long serviceId,
+                                         String routeAlias) {
         UsageReportFilter filter = reportAccess.resolveFilter(
                 context, tenantId, UsageGranularity.DAY, from, to, requestedUserId, apiKeyId, serviceId);
         int planMaxDays = resolvePlanMaxDays(tenantId);
@@ -56,19 +70,30 @@ public class RoutingUsageAnalyticsAdapter implements RoutingUsageAnalyticsPort {
                     UsageReportingErrorCodeEnum.RANGE_INVALID);
         }
 
-        // 按日聚合最多 90 行且包含全部可加总览列，单次扫描即可在内存上卷 Overview；无路由流量时短路后续 2 条重查询。
+        String normalizedAlias = normalizeAliasFilter(routeAlias);
+
+        // 按日聚合最多 90 行且包含全部可加总览列，单次扫描即可在内存上卷 Overview；无路由流量时短路后续重查询。
         List<RoutingUsageProjection.DailyRow> rawDaily = tokenUsageMapper.selectRoutingAnalyticsDaily(
-                filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(), filter.from(), filter.to());
+                filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(),
+                normalizedAlias, filter.from(), filter.to());
         Overview overview = rollupOverview(rawDaily);
 
         List<RoutingUsageProjection.StrategyRow> rawStrategies = List.of();
         List<RoutingUsageProjection.ModelRow> rawModels = List.of();
+        List<RoutingUsageProjection.RouteAliasRow> rawAliases = List.of();
         if (overview.routedRequests() > 0L) {
             rawStrategies = tokenUsageMapper.selectRoutingAnalyticsStrategies(
-                    filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(), filter.from(), filter.to());
+                    filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(),
+                    normalizedAlias, filter.from(), filter.to());
             rawModels = tokenUsageMapper.selectRoutingAnalyticsModels(
-                    filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(), filter.from(), filter.to(),
-                    MODEL_RANK_LIMIT);
+                    filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(),
+                    normalizedAlias, filter.from(), filter.to(), MODEL_RANK_LIMIT);
+        }
+        // 未指定别名且无任何路由流量时跳过别名分布查询；指定别名下钻时只要窗口内存在 API 流量即拉取全量别名列表供切换。
+        if (overview.routedRequests() > 0L || (normalizedAlias != null && overview.totalApiRequests() > 0L)) {
+            rawAliases = tokenUsageMapper.selectRoutingAnalyticsAliases(
+                    filter.tenantId(), filter.userId(), filter.apiKeyId(), filter.serviceId(),
+                    filter.from(), filter.to(), ROUTE_ALIAS_LIMIT);
         }
 
         int windowDays = Math.max(1, (int) ChronoUnit.DAYS.between(
@@ -87,7 +112,20 @@ public class RoutingUsageAnalyticsAdapter implements RoutingUsageAnalyticsPort {
                 overview,
                 rawStrategies == null ? List.of() : rawStrategies.stream().map(this::toStrategy).toList(),
                 rawModels == null ? List.of() : rawModels.stream().map(this::toModel).toList(),
-                rawDaily == null ? List.of() : rawDaily.stream().map(this::toDaily).toList());
+                rawDaily == null ? List.of() : rawDaily.stream().map(this::toDaily).toList(),
+                rawAliases == null ? List.of() : rawAliases.stream().map(this::toRouteAlias).toList());
+    }
+
+    private String normalizeAliasFilter(String routeAlias) {
+        if (routeAlias == null || routeAlias.isBlank()) {
+            return null;
+        }
+        String normalized = routeAlias.trim().toLowerCase(Locale.ROOT);
+        if (normalized.length() > 64) {
+            throw new ClientException("路由别名筛选参数长度不能超过 64 个字符",
+                    UsageReportingErrorCodeEnum.RANGE_INVALID);
+        }
+        return normalized;
     }
 
     private int resolvePlanMaxDays(Long tenantId) {
@@ -171,6 +209,19 @@ public class RoutingUsageAnalyticsAdapter implements RoutingUsageAnalyticsPort {
                 n(row.getRequestCount()),
                 n(row.getTotalTokens()),
                 d(row.getActualCostFen()));
+    }
+
+    private RouteAliasRow toRouteAlias(RoutingUsageProjection.RouteAliasRow row) {
+        return new RouteAliasRow(
+                Objects.requireNonNullElse(row.getRouteAlias(), ""),
+                n(row.getRequestCount()),
+                n(row.getTotalTokens()),
+                d(row.getActualCostFen()),
+                n(row.getPricedTokenRoutedRequests()),
+                n(row.getPricedTokenInputTokens()),
+                n(row.getPricedTokenCachedInputTokens()),
+                n(row.getPricedTokenOutputTokens()),
+                d(row.getPricedTokenActualCostFen()));
     }
 
     private DailyRow toDaily(RoutingUsageProjection.DailyRow row) {

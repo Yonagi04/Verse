@@ -103,7 +103,7 @@ public class LlmRoutingController {
     }
 
     /**
-     * 查询当前租户指定时间窗内的智能路由效果与参考旗舰省费分析（普通成员仅限本人，管理员可查全租户）。
+     * 查询当前租户指定时间窗内的智能路由效果与参考旗舰省费分析（普通成员仅限本人，管理员可查全租户，支持按路由别名下钻）。
      */
     @GetMapping("/analytics")
     public Result<LlmRouteAnalyticsRespDTO> getAnalytics(
@@ -111,10 +111,15 @@ public class LlmRoutingController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime to,
             @RequestParam(required = false) Long userId,
             @RequestParam(required = false) Long apiKeyId,
-            @RequestParam(required = false) Long serviceId) {
+            @RequestParam(required = false) Long serviceId,
+            @RequestParam(required = false) String routeAlias) {
         UserContext ctx = requireContext();
+        if (routeAlias == null || routeAlias.isBlank()) {
+            return Results.success(routingAnalyticsService.getAnalytics(
+                    ctx, ctx.getCurrentTenantId(), from, to, userId, apiKeyId, serviceId));
+        }
         return Results.success(routingAnalyticsService.getAnalytics(
-                ctx, ctx.getCurrentTenantId(), from, to, userId, apiKeyId, serviceId));
+                ctx, ctx.getCurrentTenantId(), from, to, userId, apiKeyId, serviceId, routeAlias));
     }
 
     /**

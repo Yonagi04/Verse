@@ -5,11 +5,14 @@ import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfile;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfileResolver;
+import com.yonagi.verse.modules.llm.domain.routing.RouteAliasResolver;
 import com.yonagi.verse.modules.llm.domain.routing.RouteCandidateDescriptor;
+import com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceCapabilityDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceRouteProfileDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmAuditLogMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceRouteProfileMapper;
@@ -22,6 +25,7 @@ import com.yonagi.verse.modules.usage.api.BillingMode;
 import com.yonagi.verse.modules.usage.api.PricingSnapshot;
 import com.yonagi.verse.modules.usage.api.RoutingUsageAnalyticsPort;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -34,6 +38,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -62,6 +67,13 @@ public class LlmRoutingAnalyticsService {
     private final LlmMetadataService metadataService;
     private final PricingResolver pricingResolver;
     private final ModelCapabilityProfileResolver profileResolver;
+    private LlmRoutePolicyMapper routePolicyMapper;
+
+    /** 可选注入路由策略 Mapper，用于按路由别名补全自定义路由组展示名与启停状态（兼容既有 9 参单测构造器）。 */
+    @Autowired(required = false)
+    public void setRoutePolicyMapper(LlmRoutePolicyMapper routePolicyMapper) {
+        this.routePolicyMapper = routePolicyMapper;
+    }
 
     /**
      * 查询当前租户指定时间窗内的智能路由效果与参考旗舰省费分析。
@@ -73,17 +85,35 @@ public class LlmRoutingAnalyticsService {
                                                  Long requestedUserId,
                                                  Long apiKeyId,
                                                  Long serviceId) {
+        return getAnalytics(context, tenantId, from, to, requestedUserId, apiKeyId, serviceId, null);
+    }
+
+    /**
+     * 查询当前租户指定时间窗内的智能路由效果与参考旗舰省费分析，支持按请求路由别名精确下钻。
+     */
+    public LlmRouteAnalyticsRespDTO getAnalytics(UserContext context,
+                                                 Long tenantId,
+                                                 LocalDateTime from,
+                                                 LocalDateTime to,
+                                                 Long requestedUserId,
+                                                 Long apiKeyId,
+                                                 Long serviceId,
+                                                 String routeAlias) {
         TenantSnapshot tenant = tenantAccess.requireMember(context.getUserId(), tenantId);
         if (!tenant.entitlement().smartRoutingEnabled()) {
             return unentitledResponse(tenant);
         }
 
-        RoutingUsageAnalyticsPort.RoutingUsageSummary usage = usageAnalyticsPort.summarize(
-                context, tenantId, from, to, requestedUserId, apiKeyId, serviceId);
+        String normalizedAlias = routeAlias == null || routeAlias.isBlank()
+                ? null : routeAlias.trim().toLowerCase(Locale.ROOT);
+        RoutingUsageAnalyticsPort.RoutingUsageSummary usage = normalizedAlias == null
+                ? usageAnalyticsPort.summarize(context, tenantId, from, to, requestedUserId, apiKeyId, serviceId)
+                : usageAnalyticsPort.summarize(context, tenantId, from, to, requestedUserId, apiKeyId, serviceId, normalizedAlias);
 
         BaselineFlagship baseline = resolveBaselineFlagship(tenantId);
-        AuditBundle auditBundle = loadAuditMetrics(tenant, usage);
+        AuditBundle auditBundle = loadAuditMetrics(tenant, usage, normalizedAlias);
         Map<Long, LlmServiceDO> serviceById = loadTenantServiceLookup(tenantId, usage.models());
+        Map<String, LlmRoutePolicyDO> policyByAlias = loadTenantPoliciesLookup(tenantId, usage.routeAliases());
 
         LlmRouteAnalyticsRespDTO dto = new LlmRouteAnalyticsRespDTO();
         dto.setEntitled(true);
@@ -92,9 +122,11 @@ public class LlmRoutingAnalyticsService {
         dto.setTo(usage.to().toString());
         dto.setWindowDays(usage.windowDays());
         dto.setMaxSupportedDays(usage.maxSupportedDays());
+        dto.setSelectedRouteAlias(normalizedAlias);
         dto.setSummary(buildSummary(usage.overview()));
         dto.setSavings(buildSavings(usage.overview(), baseline));
         dto.setAuditMetrics(auditBundle.metrics());
+        dto.setRouteAliasDistribution(buildRouteAliases(usage.routeAliases(), policyByAlias, baseline));
         dto.setStrategyDistribution(buildStrategies(usage.strategies(), usage.overview().routedRequests()));
         dto.setRoutedModels(buildModels(usage.models(), usage.overview().routedRequests(), serviceById));
         dto.setDailyTrend(buildDailyTrend(usage.from(), usage.to(), usage.dailyRows(), baseline));
@@ -107,6 +139,7 @@ public class LlmRoutingAnalyticsService {
         dto.setCanReadAll(false);
         dto.setWindowDays(0);
         dto.setMaxSupportedDays(Math.min(tenant.entitlement().usageMaxRangeDays(), 90));
+        dto.setRouteAliasDistribution(List.of());
         dto.setStrategyDistribution(List.of());
         dto.setRoutedModels(List.of());
         dto.setDailyTrend(List.of());
@@ -167,7 +200,8 @@ public class LlmRoutingAnalyticsService {
     }
 
     private AuditBundle loadAuditMetrics(TenantSnapshot tenant,
-                                         RoutingUsageAnalyticsPort.RoutingUsageSummary usage) {
+                                         RoutingUsageAnalyticsPort.RoutingUsageSummary usage,
+                                         String routeAlias) {
         boolean auditEnabled = Integer.valueOf(1).equals(tenant.auditEnabled())
                 && tenant.entitlement().auditEnabled();
         int retentionDays = Math.max(0, tenant.entitlement().auditRetentionDays());
@@ -188,9 +222,13 @@ public class LlmRoutingAnalyticsService {
         }
 
         // 单次扫描按复杂度档位聚合（最多 5 行），同步带回非空耗时总和/计数/最大值以消除二次扫描。
-        List<LlmAuditLogMapper.RoutingComplexityRow> rows = auditLogMapper.selectRoutingAuditComplexityDistribution(
-                usage.tenantId(), usage.effectiveUserId(), usage.apiKeyId(), usage.serviceId(),
-                auditFrom, usage.to());
+        List<LlmAuditLogMapper.RoutingComplexityRow> rows = routeAlias == null
+                ? auditLogMapper.selectRoutingAuditComplexityDistribution(
+                        usage.tenantId(), usage.effectiveUserId(), usage.apiKeyId(), usage.serviceId(),
+                        auditFrom, usage.to())
+                : auditLogMapper.selectRoutingAuditComplexityDistributionByAlias(
+                        usage.tenantId(), usage.effectiveUserId(), usage.apiKeyId(), usage.serviceId(),
+                        routeAlias, auditFrom, usage.to());
 
         long sampleCount = 0L;
         long latencySumMs = 0L;
@@ -238,6 +276,90 @@ public class LlmRoutingAnalyticsService {
         }
         metrics.setComplexityDistribution(dist);
         return new AuditBundle(metrics);
+    }
+
+    private List<LlmRouteAnalyticsRespDTO.RouteAliasStatItem> buildRouteAliases(
+            List<RoutingUsageAnalyticsPort.RouteAliasRow> rows,
+            Map<String, LlmRoutePolicyDO> policyByAlias,
+            BaselineFlagship baseline) {
+        if (rows == null || rows.isEmpty()) {
+            return List.of();
+        }
+        long totalAllRouted = 0L;
+        for (RoutingUsageAnalyticsPort.RouteAliasRow row : rows) {
+            totalAllRouted += Math.max(0L, row.requestCount());
+        }
+        List<LlmRouteAnalyticsRespDTO.RouteAliasStatItem> items = new ArrayList<>(rows.size());
+        for (RoutingUsageAnalyticsPort.RouteAliasRow row : rows) {
+            String alias = row.routeAlias() == null ? "" : row.routeAlias().trim().toLowerCase(Locale.ROOT);
+            LlmRouteAnalyticsRespDTO.RouteAliasStatItem item = new LlmRouteAnalyticsRespDTO.RouteAliasStatItem();
+            item.setRouteAlias(alias);
+            if (RouteAliasResolver.isBuiltinAlias(alias)) {
+                item.setGroupStatus("DEFAULT");
+                item.setDisplayName(builtinAliasLabel(alias));
+            } else {
+                LlmRoutePolicyDO policy = policyByAlias.get(alias);
+                if (policy == null) {
+                    item.setGroupStatus("DELETED");
+                    item.setDisplayName(alias);
+                } else {
+                    item.setGroupStatus(Integer.valueOf(1).equals(policy.getEnabled()) ? "ACTIVE" : "DISABLED");
+                    String name = policy.getDisplayName();
+                    item.setDisplayName(name != null && !name.isBlank() ? name.trim() : alias);
+                }
+            }
+            item.setRequestCount(row.requestCount());
+            item.setRatio(ratioString(row.requestCount(), totalAllRouted));
+            item.setTotalTokens(row.totalTokens());
+            item.setActualCostFen(formatFen(row.actualCostFen()));
+            if (baseline != null && row.pricedTokenRoutedRequests() > 0L) {
+                BigDecimal aliasBaseline = computeCounterfactualCostFen(
+                        row.pricedTokenInputTokens(),
+                        row.pricedTokenCachedInputTokens(),
+                        row.pricedTokenOutputTokens(),
+                        baseline.basePricing());
+                BigDecimal aliasActual = safeDecimal(row.pricedTokenActualCostFen());
+                BigDecimal aliasSavings = aliasBaseline.subtract(aliasActual);
+                item.setEstimatedSavingsFen(formatFen(aliasSavings));
+                item.setSavingsRate(aliasBaseline.signum() > 0
+                        ? aliasSavings.divide(aliasBaseline, 6, RoundingMode.HALF_UP)
+                        .stripTrailingZeros().toPlainString()
+                        : "0");
+            }
+            items.add(item);
+        }
+        return items;
+    }
+
+    private Map<String, LlmRoutePolicyDO> loadTenantPoliciesLookup(
+            Long tenantId, List<RoutingUsageAnalyticsPort.RouteAliasRow> aliasRows) {
+        if (routePolicyMapper == null || aliasRows == null || aliasRows.isEmpty()) {
+            return Map.of();
+        }
+        List<LlmRoutePolicyDO> rows = routePolicyMapper.selectList(
+                Wrappers.lambdaQuery(LlmRoutePolicyDO.class)
+                        .eq(LlmRoutePolicyDO::getTenantId, tenantId));
+        if (rows == null || rows.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, LlmRoutePolicyDO> lookup = new HashMap<>(rows.size());
+        for (LlmRoutePolicyDO row : rows) {
+            if (row.getRouteAlias() != null) {
+                lookup.put(row.getRouteAlias().trim().toLowerCase(Locale.ROOT), row);
+            }
+        }
+        return lookup;
+    }
+
+    private static String builtinAliasLabel(String alias) {
+        return switch (alias) {
+            case "auto" -> "默认路由组";
+            case "auto:balanced" -> "默认 · 均衡";
+            case "auto:cost" -> "默认 · 成本优先";
+            case "auto:quality" -> "默认 · 质量优先";
+            case "auto:speed" -> "默认 · 极速优先";
+            default -> alias;
+        };
     }
 
     private List<LlmRouteAnalyticsRespDTO.StrategyStatItem> buildStrategies(

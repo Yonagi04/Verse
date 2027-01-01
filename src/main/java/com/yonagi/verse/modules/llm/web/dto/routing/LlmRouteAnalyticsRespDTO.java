@@ -39,6 +39,12 @@ public class LlmRouteAnalyticsRespDTO {
     /** 来自审计日志的复杂度与路由决策耗时分布（受套餐审计保留期约束）。 */
     private AuditMetrics auditMetrics;
 
+    /** 当前生效的路由别名下钻筛选值（空表示全部路由流量）。 */
+    private String selectedRouteAlias;
+
+    /** 按请求路由别名拆分的调用分布与参考省费列表（窗口内全部路由流量，最多 50 项）。 */
+    private List<RouteAliasStatItem> routeAliasDistribution;
+
     /** 按生效优化策略拆分的分布列表。 */
     private List<StrategyStatItem> strategyDistribution;
 
@@ -131,6 +137,29 @@ public class LlmRouteAnalyticsRespDTO {
         private Long requestCount;
         /** 在审计样本中的占比（0~1 小数字符串）。 */
         private String ratio;
+    }
+
+    /** 请求路由别名（默认组 / 自定义命名路由组）分布与省费项。 */
+    @Data
+    public static class RouteAliasStatItem {
+        /** 请求路由别名（如 {@code auto} / {@code auto:cost} / {@code auto:coding}）。 */
+        private String routeAlias;
+        /** 路由组展示名（默认内置别名给出中文标签，已删除自定义组回退别名）。 */
+        private String displayName;
+        /** 路由组当前状态（DEFAULT / ACTIVE / DISABLED / DELETED）。 */
+        private String groupStatus;
+        /** 命中请求数。 */
+        private Long requestCount;
+        /** 在窗口全量智能路由请求中的占比（0~1 小数字符串）。 */
+        private String ratio;
+        /** 消耗总 Token 数。 */
+        private Long totalTokens;
+        /** 已计费实付费用（CNY 分）。 */
+        private String actualCostFen;
+        /** 估算参考旗舰省费（CNY 分，无参考基准或无已计费 Token 样本时为空）。 */
+        private String estimatedSavingsFen;
+        /** 估算参考旗舰省费比例（小数字符串，可为负值，无样本时为空）。 */
+        private String savingsRate;
     }
 
     /** 策略维度统计项。 */

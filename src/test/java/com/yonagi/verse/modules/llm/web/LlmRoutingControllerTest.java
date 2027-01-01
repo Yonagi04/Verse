@@ -71,6 +71,7 @@ class LlmRoutingControllerTest {
         resp.setEnabled(true);
         resp.setDefaultStrategy("BALANCED");
         resp.setVersion(1L);
+        resp.setUpdatedAt("2027-01-01T20:30:15");
         resp.setModels(List.of());
         when(manageService.getPolicy(1L, 10L)).thenReturn(resp);
 
@@ -78,7 +79,8 @@ class LlmRoutingControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("0"))
                 .andExpect(jsonPath("$.data.entitled").value(true))
-                .andExpect(jsonPath("$.data.policyId").value("1234567890123456789"));
+                .andExpect(jsonPath("$.data.policyId").value("1234567890123456789"))
+                .andExpect(jsonPath("$.data.updatedAt").value("2027-01-01T20:30:15"));
 
         // 无效参数（maxFailoverAttempts=9 超出 1~5）被 Jakarta Validation 拦截
         mockMvc.perform(post("/api/v1/llm-routing/policy/update")
@@ -175,6 +177,7 @@ class LlmRoutingControllerTest {
                 "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
                 "COST_FIRST", "sess-1");
         assertEquals(200, syncResp.getStatusCode().value());
+        assertEquals("auto", syncResp.getHeaders().getFirst(RouteResponseHeaders.HEADER_ROUTE_ALIAS));
         assertEquals("deepseek-chat", syncResp.getHeaders().getFirst(RouteResponseHeaders.HEADER_ROUTED_MODEL));
         assertEquals("COST_FIRST", syncResp.getHeaders().getFirst(RouteResponseHeaders.HEADER_ROUTE_STRATEGY));
         assertEquals("L1_SIMPLE", syncResp.getHeaders().getFirst(RouteResponseHeaders.HEADER_ROUTE_COMPLEXITY));
@@ -205,6 +208,16 @@ class LlmRoutingControllerTest {
                 .when(forwardService).chatCompletionStreamWithHeaders(any(), anyString(), any(), anyString(), any());
         assertEquals(400, forwardController.chatCompletion("{\"model\":\"auto:bad\",\"stream\":true}", null, null)
                 .getStatusCode().value());
+
+        org.mockito.Mockito.doThrow(new ClientException(LlmForwardErrorCodeEnum.ROUTE_GROUP_NOT_FOUND))
+                .when(forwardService).chatCompletionStreamWithHeaders(any(), anyString(), any(), anyString(), any());
+        assertEquals(404, forwardController.chatCompletion("{\"model\":\"auto:missing\",\"stream\":true}", null, null)
+                .getStatusCode().value());
+
+        org.mockito.Mockito.doThrow(new ClientException(LlmForwardErrorCodeEnum.ROUTE_GROUP_DISABLED))
+                .when(forwardService).chatCompletionStreamWithHeaders(any(), anyString(), any(), anyString(), any());
+        assertEquals(400, forwardController.chatCompletion("{\"model\":\"auto:off\",\"stream\":true}", null, null)
+                .getStatusCode().value());
     }
 
     @Test
@@ -233,6 +246,16 @@ class LlmRoutingControllerTest {
                 .andExpect(jsonPath("$.code").value("0"))
                 .andExpect(jsonPath("$.data.entitled").value(true))
                 .andExpect(jsonPath("$.data.savings.baselineServiceId").value("900719925474099312"));
+
+        LlmRouteAnalyticsRespDTO drillResp = new LlmRouteAnalyticsRespDTO();
+        drillResp.setEntitled(true);
+        drillResp.setSelectedRouteAlias("auto:coding");
+        when(analyticsService.getAnalytics(any(), eq(10L), any(), any(), any(), any(), any(), eq("auto:coding")))
+                .thenReturn(drillResp);
+        fullMvc.perform(get("/api/v1/llm-routing/analytics").param("routeAlias", "auto:coding"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("0"))
+                .andExpect(jsonPath("$.data.selectedRouteAlias").value("auto:coding"));
 
         LlmRouteShadowReportRespDTO shadow = new LlmRouteShadowReportRespDTO();
         shadow.setEntitled(true);

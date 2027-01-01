@@ -122,8 +122,46 @@
         <if test="serviceId != null">AND COALESCE(a.service_id, u.service_id) = #{serviceId}</if>
     </sql>
 
-    <!-- 仅限智能路由请求的事实子查询：将 requested_model 非空谓词下推至 UNION ALL 内层，避免对大量固定模型行执行 4 表 JOIN 与对账子查询 -->
+    <!-- 仅限智能路由请求的事实子查询：将 requested_model 非空或精确别名谓词下推至 UNION ALL 内层 -->
     <sql id="effectiveRoutedOnlyAnalyticsFacts">
+        SELECT u.request_started_at AS event_time,
+               <include refid="routingAnalyticsFactColumns"/>
+        <include refid="routingAnalyticsFactJoins"/>
+        WHERE u.tenant_id = #{tenantId} AND u.source = 'API_KEY'
+        <choose>
+            <when test="routeAlias != null and routeAlias != ''">
+                AND u.requested_model = #{routeAlias}
+            </when>
+            <otherwise>
+                AND u.requested_model IS NOT NULL AND u.requested_model &lt;&gt; ''
+            </otherwise>
+        </choose>
+          AND u.request_started_at &gt;= #{from} AND u.request_started_at &lt; #{to}
+        <if test="userId != null">AND u.user_id = #{userId}</if>
+        <if test="apiKeyId != null">AND u.api_key_id = #{apiKeyId}</if>
+        <if test="serviceId != null">AND COALESCE(a.service_id, u.service_id) = #{serviceId}</if>
+        UNION ALL
+        SELECT u.create_time AS event_time,
+               <include refid="routingAnalyticsFactColumns"/>
+        <include refid="routingAnalyticsFactJoins"/>
+        WHERE u.tenant_id = #{tenantId} AND u.source = 'API_KEY'
+        <choose>
+            <when test="routeAlias != null and routeAlias != ''">
+                AND u.requested_model = #{routeAlias}
+            </when>
+            <otherwise>
+                AND u.requested_model IS NOT NULL AND u.requested_model &lt;&gt; ''
+            </otherwise>
+        </choose>
+          AND u.request_started_at IS NULL
+          AND u.create_time &gt;= #{from} AND u.create_time &lt; #{to}
+        <if test="userId != null">AND u.user_id = #{userId}</if>
+        <if test="apiKeyId != null">AND u.api_key_id = #{apiKeyId}</if>
+        <if test="serviceId != null">AND COALESCE(a.service_id, u.service_id) = #{serviceId}</if>
+    </sql>
+
+    <!-- 窗口内全部智能路由请求事实子查询（不带 routeAlias 过滤，用于路由别名全量分布与下钻下拉） -->
+    <sql id="effectiveAllRoutedAnalyticsFacts">
         SELECT u.request_started_at AS event_time,
                <include refid="routingAnalyticsFactColumns"/>
         <include refid="routingAnalyticsFactJoins"/>
@@ -144,6 +182,17 @@
         <if test="userId != null">AND u.user_id = #{userId}</if>
         <if test="apiKeyId != null">AND u.api_key_id = #{apiKeyId}</if>
         <if test="serviceId != null">AND COALESCE(a.service_id, u.service_id) = #{serviceId}</if>
+    </sql>
+
+    <sql id="routedMatchCondition">
+        <choose>
+            <when test="routeAlias != null and routeAlias != ''">
+                f.requested_model = #{routeAlias}
+            </when>
+            <otherwise>
+                f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; ''
+            </otherwise>
+        </choose>
     </sql>
 
     <select id="selectRoutingAnalyticsStrategies"
@@ -170,24 +219,41 @@
         LIMIT #{limit}
     </select>
 
+    <select id="selectRoutingAnalyticsAliases"
+            resultType="com.yonagi.verse.modules.usage.infra.projection.RoutingUsageProjection$RouteAliasRow">
+        SELECT f.requested_model AS routeAlias,
+               COUNT(*) AS requestCount,
+               COALESCE(SUM(f.total_tokens), 0) AS totalTokens,
+               COALESCE(SUM(CASE WHEN f.cost_status = 'CALCULATED' THEN COALESCE(f.estimated_cost_fen, 0) ELSE 0 END), 0) AS actualCostFen,
+               SUM(CASE WHEN f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN 1 ELSE 0 END) AS pricedTokenRoutedRequests,
+               COALESCE(SUM(CASE WHEN f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN f.input_tokens ELSE 0 END), 0) AS pricedTokenInputTokens,
+               COALESCE(SUM(CASE WHEN f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN f.cached_input_tokens ELSE 0 END), 0) AS pricedTokenCachedInputTokens,
+               COALESCE(SUM(CASE WHEN f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN f.output_tokens ELSE 0 END), 0) AS pricedTokenOutputTokens,
+               COALESCE(SUM(CASE WHEN f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN COALESCE(f.estimated_cost_fen, 0) ELSE 0 END), 0) AS pricedTokenActualCostFen
+        FROM (<include refid="effectiveAllRoutedAnalyticsFacts"/>) f
+        GROUP BY f.requested_model
+        ORDER BY requestCount DESC, routeAlias ASC
+        LIMIT #{limit}
+    </select>
+
     <select id="selectRoutingAnalyticsDaily"
             resultType="com.yonagi.verse.modules.usage.infra.projection.RoutingUsageProjection$DailyRow">
         SELECT DATE_FORMAT(f.event_time, '%Y-%m-%d') AS day,
                COUNT(*) AS totalApiRequests,
-               SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' THEN 1 ELSE 0 END) AS routedRequests,
-               SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' AND f.status = 'SUCCESS' THEN 1 ELSE 0 END) AS routedSuccessRequests,
-               SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' AND f.status &lt;&gt; 'SUCCESS' THEN 1 ELSE 0 END) AS routedFailedRequests,
-               COALESCE(SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' THEN f.input_tokens ELSE 0 END), 0) AS routedInputTokens,
-               COALESCE(SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' THEN f.output_tokens ELSE 0 END), 0) AS routedOutputTokens,
-               COALESCE(SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' THEN f.total_tokens ELSE 0 END), 0) AS routedTotalTokens,
-               COALESCE(SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' AND f.cost_status = 'CALCULATED' THEN COALESCE(f.estimated_cost_fen, 0) ELSE 0 END), 0) AS routedActualCostFen,
-               SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' AND f.cost_status = 'CALCULATED' THEN 1 ELSE 0 END) AS pricedRoutedRequests,
-               SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' AND f.cost_status = 'UNPRICED' THEN 1 ELSE 0 END) AS unpricedRoutedRequests,
-               SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' AND f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN 1 ELSE 0 END) AS pricedTokenRoutedRequests,
-               COALESCE(SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' AND f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN f.input_tokens ELSE 0 END), 0) AS pricedTokenInputTokens,
-               COALESCE(SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' AND f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN f.cached_input_tokens ELSE 0 END), 0) AS pricedTokenCachedInputTokens,
-               COALESCE(SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' AND f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN f.output_tokens ELSE 0 END), 0) AS pricedTokenOutputTokens,
-               COALESCE(SUM(CASE WHEN f.requested_model IS NOT NULL AND f.requested_model &lt;&gt; '' AND f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN COALESCE(f.estimated_cost_fen, 0) ELSE 0 END), 0) AS pricedTokenActualCostFen
+               SUM(CASE WHEN <include refid="routedMatchCondition"/> THEN 1 ELSE 0 END) AS routedRequests,
+               SUM(CASE WHEN <include refid="routedMatchCondition"/> AND f.status = 'SUCCESS' THEN 1 ELSE 0 END) AS routedSuccessRequests,
+               SUM(CASE WHEN <include refid="routedMatchCondition"/> AND f.status &lt;&gt; 'SUCCESS' THEN 1 ELSE 0 END) AS routedFailedRequests,
+               COALESCE(SUM(CASE WHEN <include refid="routedMatchCondition"/> THEN f.input_tokens ELSE 0 END), 0) AS routedInputTokens,
+               COALESCE(SUM(CASE WHEN <include refid="routedMatchCondition"/> THEN f.output_tokens ELSE 0 END), 0) AS routedOutputTokens,
+               COALESCE(SUM(CASE WHEN <include refid="routedMatchCondition"/> THEN f.total_tokens ELSE 0 END), 0) AS routedTotalTokens,
+               COALESCE(SUM(CASE WHEN <include refid="routedMatchCondition"/> AND f.cost_status = 'CALCULATED' THEN COALESCE(f.estimated_cost_fen, 0) ELSE 0 END), 0) AS routedActualCostFen,
+               SUM(CASE WHEN <include refid="routedMatchCondition"/> AND f.cost_status = 'CALCULATED' THEN 1 ELSE 0 END) AS pricedRoutedRequests,
+               SUM(CASE WHEN <include refid="routedMatchCondition"/> AND f.cost_status = 'UNPRICED' THEN 1 ELSE 0 END) AS unpricedRoutedRequests,
+               SUM(CASE WHEN <include refid="routedMatchCondition"/> AND f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN 1 ELSE 0 END) AS pricedTokenRoutedRequests,
+               COALESCE(SUM(CASE WHEN <include refid="routedMatchCondition"/> AND f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN f.input_tokens ELSE 0 END), 0) AS pricedTokenInputTokens,
+               COALESCE(SUM(CASE WHEN <include refid="routedMatchCondition"/> AND f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN f.cached_input_tokens ELSE 0 END), 0) AS pricedTokenCachedInputTokens,
+               COALESCE(SUM(CASE WHEN <include refid="routedMatchCondition"/> AND f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN f.output_tokens ELSE 0 END), 0) AS pricedTokenOutputTokens,
+               COALESCE(SUM(CASE WHEN <include refid="routedMatchCondition"/> AND f.cost_status = 'CALCULATED' AND f.billing_mode = 'TOKEN' THEN COALESCE(f.estimated_cost_fen, 0) ELSE 0 END), 0) AS pricedTokenActualCostFen
         FROM (<include refid="effectiveRoutingAnalyticsFacts"/>) f
         GROUP BY DATE_FORMAT(f.event_time, '%Y-%m-%d')
         ORDER BY day ASC

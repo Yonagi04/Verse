@@ -38,6 +38,29 @@ public final class RoutingUsageProjection {
         private BigDecimal actualCostFen;
     }
 
+    /** 请求路由别名维度聚合行（用于按自定义命名路由组分布与省费下钻）。 */
+    @Data
+    public static class RouteAliasRow {
+        /** 请求路由别名（requested_model）。 */
+        private String routeAlias;
+        /** 请求数。 */
+        private Long requestCount;
+        /** 总 Token 数。 */
+        private Long totalTokens;
+        /** 已计费实付费用合计（分）。 */
+        private BigDecimal actualCostFen;
+        /** 参与 Token 省费对比的路由请求数。 */
+        private Long pricedTokenRoutedRequests;
+        /** 参与 Token 省费对比的输入 Token 合计。 */
+        private Long pricedTokenInputTokens;
+        /** 参与 Token 省费对比的缓存命中输入 Token 合计。 */
+        private Long pricedTokenCachedInputTokens;
+        /** 参与 Token 省费对比的输出 Token 合计。 */
+        private Long pricedTokenOutputTokens;
+        /** 参与 Token 省费对比的实付费用合计（分）。 */
+        private BigDecimal pricedTokenActualCostFen;
+    }
+
     /** 按日趋势聚合行（同时承载可加总览列，由服务层上卷得出 Overview 以避免重复全窗扫描）。 */
     @Data
     public static class DailyRow {
