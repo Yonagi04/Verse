@@ -15,19 +15,26 @@ public interface LlmRoutingReadPort {
     boolean isReservedRouteAlias(String alias);
 
     /**
-     * 判断给定模型标识是否为合法且受支持的智能路由别名（仅 {@code auto} / {@code auto:balanced} / {@code auto:cost} / {@code auto:quality} / {@code auto:speed}）。
+     * 判断给定模型标识是否为合法且受支持的智能路由别名（默认 {@code auto}、4 个内置策略别名或语法合法的自定义 {@code auto:<slug>}）。
      */
     boolean isSupportedRouteAlias(String alias);
 
     /**
-     * 将合法路由别名规范化为小写形式（非法时返回 {@code null}）。
+     * 将合法路由别名规范化为小写形式（非法或命中保留词时返回 {@code null}）。
      */
     String normalizeRouteAlias(String alias);
 
     /**
-     * 返回路由别名对应的人类可读展示名称（用于工作台快照回显）。
+     * 返回路由别名对应的人类可读展示名称（不查租户自定义组表，自定义别名回退为别名本身）。
      */
     String displayNameForAlias(String alias);
+
+    /**
+     * 返回指定租户下路由别名对应的人类可读展示名称（自定义路由组优先展示配置名称，已删除时回退为别名）。
+     */
+    default String displayNameForAlias(Long tenantId, String alias) {
+        return displayNameForAlias(alias);
+    }
 
     /**
      * 实时返回当前租户在 PlayGround 工作台可用的虚拟智能路由模型选项。

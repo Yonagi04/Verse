@@ -334,9 +334,17 @@ public class PlaygroundWorkbenchService {
                 PlaygroundConfiguration.parameters(lane.getConfig(), caps(resolved));
             }
         }
-        // 多栏智能路由对比在事务内仅查询一次实时可用性，避免持锁循环重复查库。
-        boolean autoAvailable = hasAutoLane && llmRoutingReadPort != null
-                && !llmRoutingReadPort.availablePlaygroundAutoOptions(tenant).isEmpty();
+        // 多栏智能路由对比在事务内仅查询一次实时可用选项，按每个栏位的精确路由别名分别判定可用性与名称。
+        Map<String, LlmRoutingReadPort.VirtualRouteModelOption> autoByAlias = Map.of();
+        if (hasAutoLane && llmRoutingReadPort != null) {
+            Map<String, LlmRoutingReadPort.VirtualRouteModelOption> map = new HashMap<>();
+            for (LlmRoutingReadPort.VirtualRouteModelOption opt : llmRoutingReadPort.availablePlaygroundAutoOptions(tenant)) {
+                if (opt != null && opt.alias() != null) {
+                    map.put(opt.alias(), opt);
+                }
+            }
+            autoByAlias = map;
+        }
         int number = history.stream().mapToInt(PlaygroundAttemptDO::getRoundNo).max().orElse(0) + 1;
         workspace.setGenerating(1);
         workspace.setUpdateTime(now());
@@ -351,7 +359,7 @@ public class PlaygroundWorkbenchService {
             PlaygroundAttemptDO attempt = attempt(workspace, normalizedKey, number, lane.getLaneId(), 1,
                     prompt.trim(), initialServiceId);
             if (isAutoLane) {
-                prepareAutoAttempt(payload, history, lane, attempt, autoAvailable);
+                prepareAutoAttempt(tenant, payload, history, lane, attempt, autoByAlias.get(lane.getServiceId()));
             } else {
                 prepareAttempt(tenant, payload, history, lane, attempt);
             }
@@ -362,8 +370,9 @@ public class PlaygroundWorkbenchService {
         return new RoundVO(normalizedKey, accepted);
     }
 
-    private void prepareAutoAttempt(PayloadDTO payload, List<PlaygroundAttemptDO> history,
-                                    LaneDTO lane, PlaygroundAttemptDO attempt, boolean autoAvailable) {
+    private void prepareAutoAttempt(Long tenant, PayloadDTO payload, List<PlaygroundAttemptDO> history,
+                                    LaneDTO lane, PlaygroundAttemptDO attempt,
+                                    LlmRoutingReadPort.VirtualRouteModelOption availableOption) {
         RunConfigDTO config = lane.getConfig();
         List<MessageDTO> messages = context(payload, history, lane.getLaneId(), Integer.MAX_VALUE, false);
         if (config.getSystem() != null && !config.getSystem().isBlank()) {
@@ -371,8 +380,10 @@ public class PlaygroundWorkbenchService {
         }
         messages.add(new MessageDTO("user", attempt.getPrompt()));
         String requestedAlias = lane.getServiceId();
-        String displayName = displayNameForAlias(requestedAlias);
-        // RequestDTO.model 严格保留路由别名（如 auto / auto:cost），确保导出代码可直接运行。
+        String displayName = availableOption != null && availableOption.name() != null
+                ? availableOption.name()
+                : displayNameForAlias(tenant, requestedAlias);
+        // RequestDTO.model 严格保留路由别名（如 auto / auto:cost / auto:coding），确保导出代码可直接运行。
         RequestDTO request = new RequestDTO(requestedAlias, messages, true,
                 config.getTemperature(), config.getTopP(), config.getMaxTokens());
         SnapshotDTO snapshot = SnapshotDTO.builder()
@@ -385,7 +396,7 @@ public class PlaygroundWorkbenchService {
                 .presetVersion(payload.getPresetVersion())
                 .build();
         attempt.setSnapshot(WorkbenchJson.write(snapshot));
-        if (!autoAvailable) {
+        if (availableOption == null) {
             attempt.setStatus(FAILED);
             attempt.setErrorJson(WorkbenchJson.write(error(
                     new ClientException(PlaygroundErrorCodeEnum.MODEL_UNAVAILABLE))));
@@ -679,7 +690,7 @@ public class PlaygroundWorkbenchService {
             snapshot.setAutoRouted(true);
             snapshot.setRequestedModel(requestedAlias);
             snapshot.setRoutingDecision(null);
-            snapshot.setModelName(displayNameForAlias(requestedAlias));
+            snapshot.setModelName(displayNameForAlias(tenant, requestedAlias));
             snapshot.setProvider(null);
             snapshot.setCapabilities(null);
             snapshot.getRequest().setModel(requestedAlias);
@@ -1101,9 +1112,16 @@ public class PlaygroundWorkbenchService {
                 || Long.valueOf(AUTO_PENDING_SERVICE_ID).equals(attempt.getServiceId());
     }
 
-    private String displayNameForAlias(String alias) {
+    private String displayNameForAlias(Long tenantId, String alias) {
         if (llmRoutingReadPort != null) {
-            return llmRoutingReadPort.displayNameForAlias(alias);
+            String name = llmRoutingReadPort.displayNameForAlias(tenantId, alias);
+            if (name != null) {
+                return name;
+            }
+            name = llmRoutingReadPort.displayNameForAlias(alias);
+            if (name != null) {
+                return name;
+            }
         }
         return "智能路由";
     }

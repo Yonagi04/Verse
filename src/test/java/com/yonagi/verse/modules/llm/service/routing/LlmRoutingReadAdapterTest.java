@@ -122,9 +122,59 @@ class LlmRoutingReadAdapterTest {
         assertEquals("auto:speed", adapter.normalizeRouteAlias(" AUTO:SPEED "));
         assertEquals("智能路由 · 极速优先", adapter.displayNameForAlias("auto:speed"));
         assertEquals("智能路由 · 默认策略", adapter.displayNameForAlias("auto"));
-        assertFalse(adapter.isSupportedRouteAlias("auto:unknown"));
-        assertNull(adapter.normalizeRouteAlias("auto:unknown"));
-        assertEquals("智能路由", adapter.displayNameForAlias("auto:unknown"));
+        assertTrue(adapter.isSupportedRouteAlias(" AUTO:Coding-Pro "));
+        assertEquals("auto:coding-pro", adapter.normalizeRouteAlias(" AUTO:Coding-Pro "));
+        assertEquals("智能路由 · auto:coding-pro", adapter.displayNameForAlias("auto:coding-pro"));
+
+        assertFalse(adapter.isSupportedRouteAlias("auto:default"));
+        assertNull(adapter.normalizeRouteAlias("auto:default"));
+        assertFalse(adapter.isSupportedRouteAlias("auto:bad space"));
+        assertNull(adapter.normalizeRouteAlias("auto:bad space"));
+        assertEquals("智能路由", adapter.displayNameForAlias("auto:default"));
+    }
+
+    @Test
+    void exposesCustomRouteGroupsIgnoringParticipateInAutoAndRespectsThreeLevelSwitches() {
+        Long tenantId = 205L;
+        when(tenantAccess.requireActiveTenant(tenantId)).thenReturn(snapshot(tenantId, TenantPlanTier.STANDARD));
+
+        LlmServiceDO svcFlagship = service(301L, "claude-opus", 200000L,
+                "{\"playground\":{\"system\":true,\"temperature\":{\"min\":0.0,\"max\":1.0},\"maxTokens\":8192}}");
+        when(cacheReader.loadCandidatePool(tenantId)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(svcFlagship, ModelOperation.CHAT_COMPLETIONS, UpstreamProtocol.ANTHROPIC_MESSAGES, false)
+        )));
+        when(serviceMapper.selectCallableServiceIds(tenantId)).thenReturn(List.of(301L));
+
+        RoutePolicyConfig defaultOff = new RoutePolicyConfig(
+                1L, "auto", "默认路由组", null,
+                true, false, RouteStrategy.BALANCED, null, null,
+                true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK, false, 1L, true);
+        RoutePolicyConfig codingGroup = new RoutePolicyConfig(
+                2L, "auto:coding", "研发代码旗舰池", "仅限旗舰模型",
+                true, true, RouteStrategy.QUALITY_FIRST, null, null,
+                true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK, false, 1L, true);
+        SmartModelRouter.TenantPoliciesSnapshot snap = new SmartModelRouter.TenantPoliciesSnapshot(
+                defaultOff, java.util.Map.of("auto:coding", new SmartModelRouter.ResolvedCustomGroup(codingGroup, java.util.Set.of(301L))));
+        when(smartModelRouter.loadTenantPolicies(tenantId)).thenReturn(snap);
+
+        // 默认 auto 组关闭不影响已启用自定义组，且旗舰模型 participateInAuto=false 仍可进入 auto:coding
+        List<VirtualRouteModelOption> options = adapter.availablePlaygroundAutoOptions(tenantId);
+        assertEquals(1, options.size());
+        assertEquals("auto:coding", options.getFirst().alias());
+        assertEquals("智能路由 · 研发代码旗舰池", options.getFirst().name());
+        assertEquals("QUALITY_FIRST", options.getFirst().strategy());
+        assertEquals(200000L, options.getFirst().maxContextWindow());
+        assertEquals("智能路由 · 研发代码旗舰池", adapter.displayNameForAlias(tenantId, "auto:coding"));
+        assertEquals("智能路由 · auto:deleted-group", adapter.displayNameForAlias(tenantId, "auto:deleted-group"));
+
+        // 租户级智能路由总开关关闭时，默认组与自定义组一律隐藏
+        RoutePolicyConfig masterOff = new RoutePolicyConfig(
+                1L, "auto", "默认路由组", null,
+                false, true, RouteStrategy.BALANCED, null, null,
+                true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK, false, 1L, true);
+        when(smartModelRouter.loadTenantPolicies(tenantId)).thenReturn(new SmartModelRouter.TenantPoliciesSnapshot(
+                masterOff, java.util.Map.of("auto:coding", new SmartModelRouter.ResolvedCustomGroup(codingGroup, java.util.Set.of(301L)))));
+        assertTrue(adapter.availablePlaygroundAutoOptions(tenantId).isEmpty());
     }
 
     private static TenantSnapshot snapshot(Long tenantId, TenantPlanTier tier) {

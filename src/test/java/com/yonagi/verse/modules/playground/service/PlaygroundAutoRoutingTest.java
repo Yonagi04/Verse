@@ -100,18 +100,27 @@ class PlaygroundAutoRoutingTest {
     }
 
     @Test
-    void configurationAcceptsSupportedAutoAliasesAndRejectsUnknownAutoAlias() {
+    void configurationAcceptsSupportedBuiltinAndCustomAutoAliasesAndRejectsReservedOrInvalid() {
         WorkbenchTypes.ConfigDTO valid = new WorkbenchTypes.ConfigDTO(
-                List.of(new WorkbenchTypes.LaneDTO(UUID.randomUUID().toString(), " AUTO:COST ", new WorkbenchTypes.RunConfigDTO())),
+                List.of(
+                        new WorkbenchTypes.LaneDTO(UUID.randomUUID().toString(), " AUTO:COST ", new WorkbenchTypes.RunConfigDTO()),
+                        new WorkbenchTypes.LaneDTO(UUID.randomUUID().toString(), " AUTO:Coding_Pro-1 ", new WorkbenchTypes.RunConfigDTO())),
                 true, null, null);
         WorkbenchTypes.ConfigDTO normalized = PlaygroundConfiguration.normalize(valid, 3);
-        assertEquals("auto:cost", normalized.getLanes().getFirst().getServiceId());
+        assertEquals("auto:cost", normalized.getLanes().get(0).getServiceId());
+        assertEquals("auto:coding_pro-1", normalized.getLanes().get(1).getServiceId());
 
-        WorkbenchTypes.ConfigDTO invalid = new WorkbenchTypes.ConfigDTO(
-                List.of(new WorkbenchTypes.LaneDTO(UUID.randomUUID().toString(), "auto:fast", new WorkbenchTypes.RunConfigDTO())),
+        WorkbenchTypes.ConfigDTO reserved = new WorkbenchTypes.ConfigDTO(
+                List.of(new WorkbenchTypes.LaneDTO(UUID.randomUUID().toString(), "auto:default", new WorkbenchTypes.RunConfigDTO())),
                 true, null, null);
-        ClientException ex = assertThrows(ClientException.class, () -> PlaygroundConfiguration.normalize(invalid, 3));
+        ClientException ex = assertThrows(ClientException.class, () -> PlaygroundConfiguration.normalize(reserved, 3));
         assertEquals(PlaygroundErrorCodeEnum.INVALID_CONFIG.code(), ex.getErrorCode());
+
+        WorkbenchTypes.ConfigDTO malformed = new WorkbenchTypes.ConfigDTO(
+                List.of(new WorkbenchTypes.LaneDTO(UUID.randomUUID().toString(), "auto:bad space", new WorkbenchTypes.RunConfigDTO())),
+                true, null, null);
+        ClientException badEx = assertThrows(ClientException.class, () -> PlaygroundConfiguration.normalize(malformed, 3));
+        assertEquals(PlaygroundErrorCodeEnum.INVALID_CONFIG.code(), badEx.getErrorCode());
     }
 
     @Test
@@ -258,14 +267,14 @@ class PlaygroundAutoRoutingTest {
         UserContext actor = new UserContext().setUserId(5L).setCurrentTenantId(200L);
         when(playgroundAccess.requireEnabled(actor, 200L)).thenReturn(snapshot(200L, TenantPlanTier.STANDARD));
         when(routingReadPort.displayNameForAlias(any())).thenReturn("智能路由");
+        var caps = new PlaygroundModelParameterPolicy.ModelCapabilities(
+                true,
+                new PlaygroundModelParameterPolicy.ParameterRange(0.0D, 2.0D),
+                new PlaygroundModelParameterPolicy.ParameterRange(0.0D, 1.0D),
+                4096L);
         when(routingReadPort.availablePlaygroundAutoOptions(200L)).thenReturn(List.of(
-                new LlmRoutingReadPort.VirtualRouteModelOption(
-                        "auto", "智能路由 · 默认策略", "BALANCED", "自动选路", 128000L,
-                        new PlaygroundModelParameterPolicy.ModelCapabilities(
-                                true,
-                                new PlaygroundModelParameterPolicy.ParameterRange(0.0D, 2.0D),
-                                new PlaygroundModelParameterPolicy.ParameterRange(0.0D, 1.0D),
-                                4096L))));
+                new LlmRoutingReadPort.VirtualRouteModelOption("auto", "智能路由 · 默认策略", "BALANCED", "自动选路", 128000L, caps),
+                new LlmRoutingReadPort.VirtualRouteModelOption("auto:cost", "智能路由 · 成本优先", "COST_FIRST", "低价选路", 128000L, caps)));
         when(usageLookup.findPlaygroundUsage(anyLong(), anyLong(), any())).thenReturn(Optional.empty());
 
         String lane1 = UUID.randomUUID().toString();
@@ -311,6 +320,23 @@ class PlaygroundAutoRoutingTest {
         ClientException badEx = assertThrows(ClientException.class,
                 () -> workbenchService.round(actor, 200L, 7100L, "非法 topP", UUID.randomUUID().toString()));
         assertEquals(PlaygroundErrorCodeEnum.INVALID_CONFIG.code(), badEx.getErrorCode());
+
+        // 默认 auto 组停用但自定义组 auto:coding 可用时，按栏位精确判定：auto 栏 FAILED，auto:coding 栏 PENDING
+        when(routingReadPort.availablePlaygroundAutoOptions(200L)).thenReturn(List.of(
+                new LlmRoutingReadPort.VirtualRouteModelOption("auto:coding", "智能路由 · 代码旗舰池", "QUALITY_FIRST", "研发代码", 200000L, caps)));
+        WorkbenchTypes.PayloadDTO mixedPayload = WorkbenchTypes.PayloadDTO.builder()
+                .lanes(List.of(
+                        new WorkbenchTypes.LaneDTO(lane1, "auto", topPZeroCfg),
+                        new WorkbenchTypes.LaneDTO(lane2, "auto:coding", topPZeroCfg)))
+                .synced(true)
+                .prefix(List.of())
+                .build();
+        ws.setGenerating(0);
+        ws.setPayload(WorkbenchJson.write(mixedPayload));
+        WorkbenchTypes.RoundVO mixedRound = workbenchService.round(actor, 200L, 7100L, "对比测试", UUID.randomUUID().toString());
+        assertEquals("FAILED", mixedRound.getAttempts().get(0).getStatus());
+        assertEquals("PENDING", mixedRound.getAttempts().get(1).getStatus());
+        assertEquals("智能路由 · 代码旗舰池", mixedRound.getAttempts().get(1).getSnapshot().getModelName());
     }
 
     @Test

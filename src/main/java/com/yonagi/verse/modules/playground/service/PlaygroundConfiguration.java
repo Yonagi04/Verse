@@ -30,22 +30,34 @@ public final class PlaygroundConfiguration {
     private static final Pattern SERVICE_ID = Pattern.compile("[1-9][0-9]{0,18}");
     private static final Set<String> SUPPORTED_AUTO_ALIASES = Set.of(
             "auto", "auto:balanced", "auto:cost", "auto:quality", "auto:speed");
+    private static final Set<String> RESERVED_CUSTOM_SLUGS = Set.of(
+            "balanced", "cost", "quality", "speed", "default", "system");
+    private static final Pattern CUSTOM_AUTO_SLUG = Pattern.compile("^[a-z0-9][a-z0-9_-]{1,31}$");
 
     private PlaygroundConfiguration() {
     }
 
-    /** 判断工作台栏位标识是否为受支持的智能路由虚拟别名。 */
+    /** 判断工作台栏位标识是否为受支持的智能路由虚拟别名（含自定义命名路由组 {@code auto:<slug>}）。 */
     public static boolean isAutoAlias(String serviceId) {
         return normalizeAutoAlias(serviceId) != null;
     }
 
-    /** 规范化智能路由虚拟别名（非法或非路由标识返回 {@code null}）。 */
+    /** 规范化智能路由虚拟别名（非法、保留词或非路由标识返回 {@code null}）。 */
     public static String normalizeAutoAlias(String serviceId) {
         if (serviceId == null) {
             return null;
         }
         String normalized = serviceId.trim().toLowerCase(Locale.ROOT);
-        return SUPPORTED_AUTO_ALIASES.contains(normalized) ? normalized : null;
+        if (SUPPORTED_AUTO_ALIASES.contains(normalized)) {
+            return normalized;
+        }
+        if (normalized.startsWith("auto:")) {
+            String slug = normalized.substring("auto:".length());
+            if (CUSTOM_AUTO_SLUG.matcher(slug).matches() && !RESERVED_CUSTOM_SLUGS.contains(slug)) {
+                return normalized;
+            }
+        }
+        return null;
     }
 
     /** 生成独立规范化配置（默认最大 3 栏位）；调用方栏位不会被生成标识或默认值原地改写。 */
