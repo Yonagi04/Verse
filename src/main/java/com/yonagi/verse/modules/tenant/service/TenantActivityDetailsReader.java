@@ -69,6 +69,9 @@ public final class TenantActivityDetailsReader {
             case "planExpireAt" -> details.setPlanExpireAt(text(parser));
             case "subscriptionNo" -> details.setSubscriptionNo(text(parser));
             case "reason" -> details.setReason(text(parser));
+            case "routeAlias" -> details.setRouteAlias(text(parser));
+            case "displayName" -> details.setDisplayName(text(parser));
+            case "modelCount" -> details.setModelCount(nonNegativeInt(parser));
             case "credentialChanged" -> {
                 if (parser.currentToken() == JsonToken.VALUE_TRUE || parser.currentToken() == JsonToken.VALUE_FALSE) {
                     details.setCredentialChanged(parser.getBooleanValue());
@@ -80,6 +83,15 @@ public final class TenantActivityDetailsReader {
 
     private static String text(JsonParser parser) throws IOException {
         return parser.currentToken() == JsonToken.VALUE_STRING ? parser.getText() : null;
+    }
+
+    private static Integer nonNegativeInt(JsonParser parser) throws IOException {
+        if (parser.currentToken() != JsonToken.VALUE_NUMBER_INT
+                || parser.getNumberType() != JsonParser.NumberType.INT) {
+            return null;
+        }
+        int value = parser.getIntValue();
+        return value >= 0 ? value : null;
     }
 
     private static List<String> readChangedFields(JsonParser parser) throws IOException {

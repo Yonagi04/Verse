@@ -52,6 +52,24 @@ class TenantActivityDetailsReaderTest {
                         """, "{}"),
                 Arguments.of("LLM_SERVICE_UPDATED", "{\"changedFields\":\"name\",\"credentialChanged\":true}",
                         "{\"credentialChanged\":true}"),
+                Arguments.of("LLM_ROUTING_GROUP_CREATED", """
+                        {"routeAlias":"auto:coding","displayName":"研发代码旗舰池","modelCount":3,"secret":"drop"}
+                        """, "{\"routeAlias\":\"auto:coding\",\"displayName\":\"研发代码旗舰池\",\"modelCount\":3}"),
+                Arguments.of("LLM_ROUTING_GROUP_UPDATED", """
+                        {"routeAlias":"auto:coding","changedFields":["models","enabled"],"displayName":"drop"}
+                        """, "{\"routeAlias\":\"auto:coding\",\"changedFields\":[\"models\",\"enabled\"]}"),
+                Arguments.of("LLM_ROUTING_GROUP_DELETED", """
+                        {"routeAlias":"auto:coding","displayName":"研发代码旗舰池","modelCount":2}
+                        """, "{\"routeAlias\":\"auto:coding\",\"displayName\":\"研发代码旗舰池\"}"),
+                Arguments.of("LLM_ROUTING_GROUP_CREATED", """
+                        {"routeAlias":"auto:coding","displayName":"研发代码旗舰池","modelCount":"3"}
+                        """, "{\"routeAlias\":\"auto:coding\",\"displayName\":\"研发代码旗舰池\"}"),
+                Arguments.of("LLM_ROUTING_GROUP_CREATED", """
+                        {"routeAlias":"auto:coding","displayName":"研发代码旗舰池","modelCount":-1}
+                        """, "{\"routeAlias\":\"auto:coding\",\"displayName\":\"研发代码旗舰池\"}"),
+                Arguments.of("LLM_ROUTING_GROUP_CREATED", """
+                        {"routeAlias":"auto:coding","displayName":"研发代码旗舰池","modelCount":9999999999999}
+                        """, "{\"routeAlias\":\"auto:coding\",\"displayName\":\"研发代码旗舰池\"}"),
                 Arguments.of("TENANT_DISABLED", "{\"changedFields\":[\"name\"],\"status\":\"DISABLED\"}", "{}"),
                 Arguments.of("FUTURE_EVENT", "{\"joinSource\":\"APPROVAL\"}", "{}"),
                 Arguments.of(null, "{\"joinSource\":\"APPROVAL\"}", "{}"),

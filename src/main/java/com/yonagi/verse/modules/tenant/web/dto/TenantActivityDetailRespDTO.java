@@ -53,4 +53,10 @@ public class TenantActivityDetailRespDTO {
     private String subscriptionNo;
     /** 降级、解绑或扣款失败原因码。 */
     private String reason;
+    /** 自定义路由组完整别名（如 auto:coding）。 */
+    private String routeAlias;
+    /** 自定义路由组展示名称。 */
+    private String displayName;
+    /** 自定义路由组绑定的候选模型数量。 */
+    private Integer modelCount;
 }
