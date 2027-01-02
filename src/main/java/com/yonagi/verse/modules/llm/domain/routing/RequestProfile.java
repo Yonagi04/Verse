@@ -30,6 +30,12 @@ import java.util.Set;
  * @param reasoningSignalScore          推理/数学/架构特征分（0~100）
  * @param explicitReasoningEffort       是否显式请求了中/高强度推理（{@code reasoning_effort} / {@code reasoning.effort}）
  * @param chatProtocolFacts             Chat 原生协议适配器 1:1 前置兼容事实集合
+ * @param semanticText                  净化后供本地语义向量编码的短文本切片（严禁输出至日志）
+ * @param reusablePrefixTokens          可复用历史前缀估算 Token 数（钳位在 {@code [0, estimatedInputTokens]}）
+ * @param promptCacheKey                宽容提取的有效 {@code prompt_cache_key}（可空，严禁输出至日志）
+ * @param hasInvalidPromptCacheKey      请求是否携带非法或超长 {@code prompt_cache_key}（仅跳过粘性不阻断转发）
+ * @param previousResponseId            Responses API 合法 {@code previous_response_id}（可空，严禁输出至日志）
+ * @param hasInvalidPreviousResponseId  Responses API 是否携带空白/超长/含控制字符的 {@code previous_response_id}
  */
 public record RequestProfile(
         /** 客户端操作。 */
@@ -79,7 +85,17 @@ public record RequestProfile(
         /** Chat 原生协议适配器 1:1 前置兼容事实集合。 */
         ChatProtocolFacts chatProtocolFacts,
         /** 净化后供本地语义向量编码的短文本切片（最多 2000 字符，严禁出现在 {@link #toString()} 中）。 */
-        String semanticText
+        String semanticText,
+        /** 可复用历史前缀估算 Token 数（工具定义与本轮新增输入之前的前缀消息总和）。 */
+        long reusablePrefixTokens,
+        /** 宽容提取后的合法 {@code prompt_cache_key}（可空，严禁出现在 {@link #toString()} 中）。 */
+        String promptCacheKey,
+        /** 请求体是否包含非空但格式不合法或超长的 {@code prompt_cache_key}。 */
+        boolean hasInvalidPromptCacheKey,
+        /** Responses API 提取的合法 {@code previous_response_id}（可空，严禁出现在 {@link #toString()} 中）。 */
+        String previousResponseId,
+        /** Responses API 是否包含空白、超长或含控制字符的 {@code previous_response_id}。 */
+        boolean hasInvalidPreviousResponseId
 ) {
 
     public RequestProfile {
@@ -89,6 +105,42 @@ public record RequestProfile(
         if (semanticText == null) {
             semanticText = "";
         }
+        long upperBound = Math.max(0L, estimatedInputTokens);
+        reusablePrefixTokens = Math.max(0L, Math.min(reusablePrefixTokens, upperBound));
+    }
+
+    /** 兼容既有 24 参构造器（动态前缀与原生会话键默认空值）。 */
+    public RequestProfile(
+            ModelOperation operation,
+            boolean stream,
+            Set<String> topLevelKeys,
+            Set<String> messageKeys,
+            Set<String> messageRoles,
+            ToolChoiceKind toolChoiceKind,
+            boolean hasMultimodalContent,
+            boolean hasEmptyNonToolMessageContent,
+            boolean hasInvalidToolCallArguments,
+            boolean hasMissingToolParameters,
+            boolean hasNonStringOrArrayStop,
+            boolean hasToolRoleHistory,
+            boolean hasUnmatchedToolCallId,
+            Set<String> requiredTags,
+            long estimatedInputTokens,
+            Long requestedMaxOutputTokens,
+            int turnCount,
+            int systemPromptLength,
+            int toolCount,
+            int codeSignalScore,
+            int reasoningSignalScore,
+            boolean explicitReasoningEffort,
+            ChatProtocolFacts chatProtocolFacts,
+            String semanticText) {
+        this(operation, stream, topLevelKeys, messageKeys, messageRoles, toolChoiceKind,
+                hasMultimodalContent, hasEmptyNonToolMessageContent, hasInvalidToolCallArguments,
+                hasMissingToolParameters, hasNonStringOrArrayStop, hasToolRoleHistory,
+                hasUnmatchedToolCallId, requiredTags, estimatedInputTokens, requestedMaxOutputTokens,
+                turnCount, systemPromptLength, toolCount, codeSignalScore, reasoningSignalScore,
+                explicitReasoningEffort, chatProtocolFacts, semanticText, 0L, null, false, null, false);
     }
 
     /** 兼容既有 23 参构造器（{@code semanticText} 默认空串）。 */
@@ -121,11 +173,12 @@ public record RequestProfile(
                 hasMissingToolParameters, hasNonStringOrArrayStop, hasToolRoleHistory,
                 hasUnmatchedToolCallId, requiredTags, estimatedInputTokens, requestedMaxOutputTokens,
                 turnCount, systemPromptLength, toolCount, codeSignalScore, reasoningSignalScore,
-                explicitReasoningEffort, chatProtocolFacts, "");
+                explicitReasoningEffort, chatProtocolFacts, "", 0L, null, false, null, false);
     }
 
     /**
-     * 显式屏蔽 {@code semanticText} 原文，仅输出长度，防止日志与异常堆栈泄露用户 Prompt（INV-06）。
+     * 显式屏蔽 {@code semanticText}、{@code promptCacheKey} 与 {@code previousResponseId} 原文，
+     * 仅输出长度或存在性，防止日志与异常堆栈泄露敏感信息（INV-06）。
      */
     @Override
     public String toString() {
@@ -133,12 +186,15 @@ public record RequestProfile(
                 + "operation=" + operation
                 + ", stream=" + stream
                 + ", estimatedInputTokens=" + estimatedInputTokens
+                + ", reusablePrefixTokens=" + reusablePrefixTokens
                 + ", turnCount=" + turnCount
                 + ", toolCount=" + toolCount
                 + ", requiredTags=" + requiredTags
                 + ", codeSignalScore=" + codeSignalScore
                 + ", reasoningSignalScore=" + reasoningSignalScore
                 + ", explicitReasoningEffort=" + explicitReasoningEffort
+                + ", hasPromptCacheKey=" + (promptCacheKey != null)
+                + ", hasPreviousResponseId=" + (previousResponseId != null)
                 + ", semanticTextLength=" + semanticText.length()
                 + ']';
     }

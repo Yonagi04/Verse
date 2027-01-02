@@ -323,6 +323,43 @@ class ProtocolAndHardConstraintFilterTest {
         assertEquals(99L, customOutcome.qualified().getFirst().serviceId());
     }
 
+    @Test
+    void nativeProtocolsAllowStrippablePromptCacheKeyWhileStillRejectingOtherUnknownFields() {
+        RequestProfile withValidPck = extractor.extract(
+                "{\"model\":\"auto\",\"prompt_cache_key\":\"session-alpha\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.OPENAI_COMPAT, null, withValidPck));
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.ANTHROPIC_MESSAGES, null, withValidPck));
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.GEMINI_GENERATE_CONTENT, null, withValidPck));
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(
+                UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", withValidPck));
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.OLLAMA_NATIVE, null, withValidPck));
+
+        // 即使携带非法类型的 prompt_cache_key（智能路由转发前将无条件剥离），也不误淘汰原生候选
+        RequestProfile withInvalidPck = extractor.extract(
+                "{\"model\":\"auto\",\"prompt_cache_key\":999,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.ANTHROPIC_MESSAGES, null, withInvalidPck));
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.GEMINI_GENERATE_CONTENT, null, withInvalidPck));
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(
+                UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", withInvalidPck));
+        assertNull(ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.OLLAMA_NATIVE, null, withInvalidPck));
+
+        // 同时携带其他不受支持顶层字段时仍严格拒绝
+        RequestProfile withExtraUnknown = extractor.extract(
+                "{\"model\":\"auto\",\"prompt_cache_key\":\"s1\",\"presence_penalty\":0.5,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertEquals("ANTHROPIC_UNSUPPORTED_FIELDS",
+                ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.ANTHROPIC_MESSAGES, null, withExtraUnknown));
+        assertEquals("GEMINI_UNSUPPORTED_FIELDS",
+                ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.GEMINI_GENERATE_CONTENT, null, withExtraUnknown));
+        assertEquals("BEDROCK_UNSUPPORTED_FIELDS",
+                ProtocolFeatureCompatibility.incompatibilityReason(
+                        UpstreamProtocol.BEDROCK_CONVERSE, "{\"region\":\"us-east-1\"}", withExtraUnknown));
+        assertEquals("OLLAMA_UNSUPPORTED_FIELDS",
+                ProtocolFeatureCompatibility.incompatibilityReason(UpstreamProtocol.OLLAMA_NATIVE, null, withExtraUnknown));
+    }
+
     private RouteCandidateDescriptor candidate(Long id, String name, UpstreamProtocol protocol,
                                                Long ctxWin, Long maxOut, Set<String> tags, boolean participate) {
         String settings = protocol == UpstreamProtocol.BEDROCK_CONVERSE ? "{\"region\":\"us-east-1\"}" : null;

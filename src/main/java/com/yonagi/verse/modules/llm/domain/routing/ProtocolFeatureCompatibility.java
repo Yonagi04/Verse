@@ -29,6 +29,8 @@ public final class ProtocolFeatureCompatibility {
     private static final Set<String> OLLAMA_TOP_KEYS = Set.of(
             "model", "messages", "temperature", "top_p", "max_tokens",
             "stream", "stop");
+    /** 智能路由在转发前会按目标协议/供应商白名单自动剥离的顶层字段集合（不影响固定模型直调适配器白名单）。 */
+    public static final Set<String> AUTO_STRIPPABLE_TOP_KEYS = Set.of("prompt_cache_key");
 
     private static final Set<String> NATIVE_ROLES = Set.of("system", "developer", "user", "assistant", "tool");
     private static final Set<String> NATIVE_MSG_KEYS = Set.of("role", "content", "tool_calls", "tool_call_id");
@@ -90,7 +92,7 @@ public final class ProtocolFeatureCompatibility {
 
     private static String checkAnthropic(RequestProfile profile) {
         RequestProfile.ChatProtocolFacts facts = profile.chatProtocolFacts();
-        if (!ANTHROPIC_TOP_KEYS.containsAll(profile.topLevelKeys())) {
+        if (!containsOnlyAllowedTopKeys(ANTHROPIC_TOP_KEYS, profile.topLevelKeys())) {
             return "ANTHROPIC_UNSUPPORTED_FIELDS";
         }
         if (profile.hasMultimodalContent() || facts.hasNonStringContent()) {
@@ -124,7 +126,7 @@ public final class ProtocolFeatureCompatibility {
 
     private static String checkGemini(RequestProfile profile) {
         RequestProfile.ChatProtocolFacts facts = profile.chatProtocolFacts();
-        if (!GEMINI_TOP_KEYS.containsAll(profile.topLevelKeys())) {
+        if (!containsOnlyAllowedTopKeys(GEMINI_TOP_KEYS, profile.topLevelKeys())) {
             return "GEMINI_UNSUPPORTED_FIELDS";
         }
         if (profile.hasMultimodalContent() || facts.hasNonStringContent()) {
@@ -162,7 +164,7 @@ public final class ProtocolFeatureCompatibility {
         if (settings == null || isBlank(settings.getString("region"))) {
             return "BEDROCK_REGION_MISSING";
         }
-        if (!BEDROCK_TOP_KEYS.containsAll(profile.topLevelKeys())) {
+        if (!containsOnlyAllowedTopKeys(BEDROCK_TOP_KEYS, profile.topLevelKeys())) {
             return "BEDROCK_UNSUPPORTED_FIELDS";
         }
         if (profile.hasMultimodalContent() || facts.hasNonStringContent()) {
@@ -201,7 +203,7 @@ public final class ProtocolFeatureCompatibility {
 
     private static String checkOllama(RequestProfile profile) {
         RequestProfile.ChatProtocolFacts facts = profile.chatProtocolFacts();
-        if (!OLLAMA_TOP_KEYS.containsAll(profile.topLevelKeys())) {
+        if (!containsOnlyAllowedTopKeys(OLLAMA_TOP_KEYS, profile.topLevelKeys())) {
             return "OLLAMA_UNSUPPORTED_FIELDS";
         }
         if (profile.hasMultimodalContent() || facts.hasNonStringContent()
@@ -215,6 +217,15 @@ public final class ProtocolFeatureCompatibility {
             return "OLLAMA_MESSAGE_SHAPE_UNSUPPORTED";
         }
         return null;
+    }
+
+    private static boolean containsOnlyAllowedTopKeys(Set<String> allowedKeys, Set<String> actualTopKeys) {
+        for (String key : actualTopKeys) {
+            if (!allowedKeys.contains(key) && !AUTO_STRIPPABLE_TOP_KEYS.contains(key)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static JSONObject parseSettings(String json) {

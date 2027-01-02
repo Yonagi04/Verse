@@ -347,4 +347,137 @@ class RequestFeatureExtractorAndClassifierTest {
         assertTrue(longProfile.semanticText().contains("请基于上述代码给出分布式锁无死锁的严格证明"),
                 "单轮超长文档结尾的核心提问必须保留在尾部窗口中");
     }
+
+    @Test
+    void splitsChatReusablePrefixAccuratelyForShortChatAndMultiRoundToolAgentLoops() {
+        // 1) 2 轮短对话：可复用前缀远低于 1024 Token
+        String shortChat = "{\"model\":\"auto\",\"messages\":["
+                + "{\"role\":\"user\",\"content\":\"你好\"},"
+                + "{\"role\":\"assistant\",\"content\":\"你好，有什么可以帮您？\"},"
+                + "{\"role\":\"user\",\"content\":\"帮我把 apple 翻译成中文\"}"
+                + "]}";
+        RequestProfile shortProfile = extractor.extract(shortChat, ModelOperation.CHAT_COMPLETIONS);
+        assertEquals(2, shortProfile.turnCount());
+        assertTrue(shortProfile.reusablePrefixTokens() > 0L);
+        assertTrue(shortProfile.reusablePrefixTokens() < 1024L);
+        assertTrue(shortProfile.reusablePrefixTokens() < shortProfile.estimatedInputTokens());
+
+        // 2) 20 轮单 user 工具调用 Agent 循环：turnCount 仍为 1，但末尾 assistant+tool 之前的前缀与 tools 全部计入可复用前缀
+        StringBuilder messages = new StringBuilder();
+        messages.append("{\"role\":\"system\",\"content\":\"").append("System prompt rules. ".repeat(40)).append("\"},");
+        messages.append("{\"role\":\"user\",\"content\":\"Refactor the payment module.\"}");
+        for (int round = 1; round <= 19; round++) {
+            String callId = "call_" + round;
+            messages.append(",{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"")
+                    .append(callId).append("\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"src/File")
+                    .append(round).append(".java\\\"}\"}}]}");
+            messages.append(",{\"role\":\"tool\",\"tool_call_id\":\"").append(callId)
+                    .append("\",\"content\":\"").append("public class FileContent { int x = 42; } ".repeat(12)).append("\"}");
+        }
+        // 最新一轮并行工具回调（assistant + 2 个连续 tool）均应划归本轮新增输入，不计入可复用前缀
+        messages.append(",{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+                + "{\"id\":\"call_20a\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"A.java\\\"}\"}},"
+                + "{\"id\":\"call_20b\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"B.java\\\"}\"}}]}");
+        messages.append(",{\"role\":\"tool\",\"tool_call_id\":\"call_20a\",\"content\":\"").append("new_a ".repeat(400)).append("\"}");
+        messages.append(",{\"role\":\"tool\",\"tool_call_id\":\"call_20b\",\"content\":\"").append("new_b ".repeat(400)).append("\"}");
+
+        String agentBody = "{\"model\":\"auto\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\"}}}],"
+                + "\"messages\":[" + messages + "]}";
+        RequestProfile agentProfile = extractor.extract(agentBody, ModelOperation.CHAT_COMPLETIONS);
+        assertEquals(1, agentProfile.turnCount(), "单 user 多轮工具循环中 user 轮数保持为 1");
+        assertTrue(agentProfile.reusablePrefixTokens() >= 2_000L, "历史工具回合与 tools 应计入可复用前缀");
+        assertTrue(agentProfile.estimatedInputTokens() - agentProfile.reusablePrefixTokens() >= 1_000L,
+                "最新一轮 assistant + 连续 tool 应归入新增输入");
+
+        // 3) 含非对象元素混入 messages 时安全跳过，不引发下标越界或前缀错位
+        String withBadElem = "{\"model\":\"auto\",\"messages\":[{\"role\":\"system\",\"content\":\""
+                + "abc ".repeat(200) + "\"},\"corrupted\",{\"role\":\"user\",\"content\":\"hi\"}]}";
+        RequestProfile badElemProfile = extractor.extract(withBadElem, ModelOperation.CHAT_COMPLETIONS);
+        assertTrue(badElemProfile.chatProtocolFacts().hasNonObjectMessage());
+        assertTrue(badElemProfile.reusablePrefixTokens() >= 100L);
+        assertTrue(badElemProfile.reusablePrefixTokens() < badElemProfile.estimatedInputTokens());
+    }
+
+    @Test
+    void splitsResponsesReusablePrefixAcrossStringAndParallelFunctionCallArrays() {
+        // 1) input 为字符串时仅 instructions + tools 计入可复用前缀
+        String strBody = "{\"model\":\"auto\",\"instructions\":\"" + "You are a coding assistant. ".repeat(50)
+                + "\",\"input\":\"" + "Write a parser. ".repeat(60) + "\"}";
+        RequestProfile strProfile = extractor.extract(strBody, ModelOperation.RESPONSES);
+        assertTrue(strProfile.reusablePrefixTokens() > 200L);
+        assertTrue(strProfile.reusablePrefixTokens() < strProfile.estimatedInputTokens());
+
+        // 2) input 为数组且末尾为 reasoning + 2 条并行 function_call + 2 条并行 function_call_output
+        String arrBody = "{\"model\":\"auto\",\"instructions\":\"Base instructions.\","
+                + "\"input\":["
+                + "{\"role\":\"user\",\"content\":\"" + "Historical project spec. ".repeat(120) + "\"},"
+                + "{\"type\":\"function_call\",\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"history\\\"}\"},"
+                + "{\"type\":\"function_call_output\",\"output\":\"" + "history_result ".repeat(200) + "\"},"
+                + "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"" + "thinking ".repeat(100) + "\"}]},"
+                + "{\"type\":\"function_call\",\"name\":\"read\",\"arguments\":\"{\\\"f\\\":\\\"a\\\"}\"},"
+                + "{\"type\":\"function_call\",\"name\":\"read\",\"arguments\":\"{\\\"f\\\":\\\"b\\\"}\"},"
+                + "{\"type\":\"function_call_output\",\"output\":\"" + "fresh_out_a ".repeat(200) + "\"},"
+                + "{\"type\":\"function_call_output\",\"output\":\"" + "fresh_out_b ".repeat(200) + "\"}"
+                + "]}";
+        RequestProfile arrProfile = extractor.extract(arrBody, ModelOperation.RESPONSES);
+        assertTrue(arrProfile.reusablePrefixTokens() >= 1_000L, "前置历史消息与旧工具轮应归入可复用前缀");
+        assertTrue(arrProfile.estimatedInputTokens() - arrProfile.reusablePrefixTokens() >= 1_000L,
+                "最新一轮 reasoning + 并行 function_call + function_call_output 应整体归入本轮新输入");
+    }
+
+    @Test
+    void extractsPromptCacheKeyTolerantlyAndValidatesPreviousResponseIdAndRedactsToString() {
+        // 合法 prompt_cache_key（两端空格裁剪）与脱敏
+        RequestProfile validPck = extractor.extract(
+                "{\"model\":\"auto\",\"prompt_cache_key\":\"  secret_pck_7788  \",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertEquals("secret_pck_7788", validPck.promptCacheKey());
+        assertFalse(validPck.hasInvalidPromptCacheKey());
+        assertFalse(validPck.toString().contains("secret_pck_7788"));
+
+        // 显式 null 视为未提供（非非法跳过）
+        RequestProfile nullPck = extractor.extract(
+                "{\"model\":\"auto\",\"prompt_cache_key\":null,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                ModelOperation.CHAT_COMPLETIONS);
+        assertEquals(null, nullPck.promptCacheKey());
+        assertFalse(nullPck.hasInvalidPromptCacheKey());
+
+        // 非字符串、空白、含控制字符（含末尾换行）、超长 257 字符、海量前后空白填充（>512 原始字符）均宽容标记 invalid 而不抛异常
+        String[] badPckValues = {
+                "123", "\"   \"", "\"abc\\n\"", "\"" + "k".repeat(257) + "\"",
+                "\"" + " ".repeat(600) + "ok" + " ".repeat(600) + "\""
+        };
+        for (String badVal : badPckValues) {
+            RequestProfile p = extractor.extract(
+                    "{\"model\":\"auto\",\"prompt_cache_key\":" + badVal
+                            + ",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                    ModelOperation.CHAT_COMPLETIONS);
+            assertEquals(null, p.promptCacheKey());
+            assertTrue(p.hasInvalidPromptCacheKey(), "应宽容跳过非法 prompt_cache_key: " + badVal);
+        }
+
+        // Responses previous_response_id：合法提取并脱敏；非字符串抛 400 A000811；空白/超长/控制字符/海量空白填充标记 invalid
+        RequestProfile validPrev = extractor.extract(
+                "{\"model\":\"auto\",\"previous_response_id\":\" resp_secret_9900 \",\"input\":\"next\"}",
+                ModelOperation.RESPONSES);
+        assertEquals("resp_secret_9900", validPrev.previousResponseId());
+        assertFalse(validPrev.hasInvalidPreviousResponseId());
+        assertFalse(validPrev.toString().contains("resp_secret_9900"));
+
+        ClientException nonStringPrev = assertThrows(ClientException.class, () -> extractor.extract(
+                "{\"model\":\"auto\",\"previous_response_id\":12345,\"input\":\"next\"}",
+                ModelOperation.RESPONSES));
+        assertEquals(LlmForwardErrorCodeEnum.ROUTE_PARAM_INVALID.code(), nonStringPrev.getErrorCode());
+
+        for (String badPrev : new String[]{
+                "\"   \"", "\"resp_1\\r\\n\"", "\"" + "r".repeat(257) + "\"",
+                "\"" + " ".repeat(600) + "resp_ok" + "\""
+        }) {
+            RequestProfile p = extractor.extract(
+                    "{\"model\":\"auto\",\"previous_response_id\":" + badPrev + ",\"input\":\"next\"}",
+                    ModelOperation.RESPONSES);
+            assertEquals(null, p.previousResponseId());
+            assertTrue(p.hasInvalidPreviousResponseId(), "应标记无效 previous_response_id: " + badPrev);
+        }
+    }
 }

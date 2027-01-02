@@ -65,6 +65,10 @@ public class RequestFeatureExtractor {
     private static final int SHORT_LATEST_TURN_CHARS = 20;
     /** URL 替换阈值长度。 */
     private static final int LONG_URL_THRESHOLD = 40;
+    /** {@code prompt_cache_key} 与 {@code previous_response_id} 最大允许长度（防大字符串哈希 DoS）。 */
+    public static final int MAX_NATIVE_SESSION_KEY_LENGTH = 256;
+    /** 原始未去空白字符串的最大扫描长度上界（防海量前后空白填充引发线性扫描与大串拷贝）。 */
+    private static final int MAX_RAW_NATIVE_SESSION_KEY_LENGTH = MAX_NATIVE_SESSION_KEY_LENGTH * 2;
 
     private static final Set<String> SYSTEM_ALLOWED_KEYS = Set.of("role", "content");
     private static final Set<String> USER_ASSISTANT_ALLOWED_KEYS = Set.of("role", "content", "tool_calls");
@@ -143,6 +147,7 @@ public class RequestFeatureExtractor {
         int systemPromptLength = 0;
         StringBuilder systemScan = new StringBuilder();
         List<String> userTexts = new ArrayList<>();
+        List<MessageSpan> messageSpans = new ArrayList<>();
 
         JSONArray messages = optionalJsonArray(json, "messages");
         boolean messagesMissingOrNull = messages == null;
@@ -154,6 +159,7 @@ public class RequestFeatureExtractor {
                     hasNonObjectMessage = true;
                     continue;
                 }
+                long msgTokens = 0L;
                 messageKeys.addAll(message.keySet());
                 String role = optionalStringOrNull(message, "role");
                 if (role == null) {
@@ -185,7 +191,7 @@ public class RequestFeatureExtractor {
                                 declaredToolCallIds.add(id);
                             }
                             String args = optionalStringOrNull(fn, "arguments");
-                            tokenUnits += estimateTextTokens(args);
+                            msgTokens += estimateTextTokens(args);
                             if (!isValidJsonText(args)) {
                                 hasInvalidToolCallArgs = true;
                             }
@@ -202,7 +208,7 @@ public class RequestFeatureExtractor {
 
                 Object content = message.get("content");
                 if (content instanceof String text) {
-                    tokenUnits += estimateTextTokens(text);
+                    msgTokens += estimateTextTokens(text);
                     if (text.isEmpty()) {
                         if ("assistant".equals(role) && toolCalls != null) {
                             hasEmptyContentWithToolCalls = true;
@@ -229,17 +235,17 @@ public class RequestFeatureExtractor {
                         if ("text".equals(type)) {
                             String text = optionalStringOrNull(part, "text");
                             if (text != null) {
-                                tokenUnits += estimateTextTokens(text);
+                                msgTokens += estimateTextTokens(text);
                                 appendBounded(partText, text, MAX_USER_SCAN_CHARS);
                             }
                         } else if ("image_url".equals(type) || "input_image".equals(type)) {
                             hasMultimodal = true;
                             requiredTags.add(TAG_IMAGE_UNDERSTANDING);
-                            tokenUnits += IMAGE_ESTIMATED_TOKENS;
+                            msgTokens += IMAGE_ESTIMATED_TOKENS;
                         } else if ("input_audio".equals(type) || "audio".equals(type)) {
                             hasMultimodal = true;
                             requiredTags.add(TAG_AUDIO_INPUT);
-                            tokenUnits += AUDIO_ESTIMATED_TOKENS;
+                            msgTokens += AUDIO_ESTIMATED_TOKENS;
                         } else {
                             hasMultimodal = true;
                         }
@@ -266,11 +272,18 @@ public class RequestFeatureExtractor {
                         hasMissingOrNullRequiredContent = true;
                     }
                 }
+                tokenUnits += msgTokens;
+                messageSpans.add(new MessageSpan(role, msgTokens));
             }
         }
 
         ToolInspection tools = inspectTools(optionalJsonArray(json, "tools"), requiredTags);
         tokenUnits += tools.estimatedTokens();
+        long estimatedInputTokens = Math.max(1L, tokenUnits);
+        long reusablePrefixTokens = Math.max(0L, Math.min(
+                computeChatReusablePrefixTokens(messageSpans, tools.estimatedTokens()),
+                estimatedInputTokens));
+        KeyExtraction promptCacheKey = extractPromptCacheKey(json);
         RequestProfile.ToolChoiceKind toolChoiceKind = classifyToolChoice(json);
 
         JSONObject responseFormat = optionalJsonObject(json, "response_format");
@@ -324,7 +337,7 @@ public class RequestFeatureExtractor {
                 hasToolRoleHistory,
                 hasUnmatchedToolCallId,
                 Collections.unmodifiableSet(requiredTags),
-                Math.max(1L, tokenUnits),
+                estimatedInputTokens,
                 requestedMaxOutput,
                 turnCount,
                 systemPromptLength,
@@ -333,25 +346,35 @@ public class RequestFeatureExtractor {
                 reasoningSignal,
                 explicitReasoning,
                 chatFacts,
-                semanticText
+                semanticText,
+                reusablePrefixTokens,
+                promptCacheKey.value(),
+                promptCacheKey.invalid(),
+                null,
+                false
         );
     }
 
     private RequestProfile extractResponses(JSONObject json, boolean stream,
                                             Set<String> topLevelKeys, Long requestedMaxOutput) {
+        KeyExtraction previousResponseId = extractPreviousResponseId(json);
+        KeyExtraction promptCacheKey = extractPromptCacheKey(json);
         Set<String> requiredTags = new LinkedHashSet<>();
         boolean hasMultimodal = false;
         boolean hasToolRoleHistory = false;
         long tokenUnits = 0L;
+        long instructionsTokens = 0L;
         int turnCount = 0;
         int systemPromptLength = 0;
         StringBuilder systemScan = new StringBuilder();
         List<String> userTexts = new ArrayList<>();
+        List<MessageSpan> inputSpans = new ArrayList<>();
 
         String instructions = optionalStringOrNull(json, "instructions");
         if (instructions != null && !instructions.isEmpty()) {
             systemPromptLength = instructions.length();
-            tokenUnits += estimateTextTokens(instructions);
+            instructionsTokens = estimateTextTokens(instructions);
+            tokenUnits += instructionsTokens;
             appendBounded(systemScan, instructions, MAX_SYSTEM_SCAN_CHARS);
         }
 
@@ -363,9 +386,11 @@ public class RequestFeatureExtractor {
         } else if (input instanceof JSONArray items) {
             for (Object itemObj : items) {
                 if (itemObj instanceof String text) {
-                    tokenUnits += estimateTextTokens(text);
+                    long itemTokens = estimateTextTokens(text);
+                    tokenUnits += itemTokens;
                     turnCount++;
                     userTexts.add(text);
+                    inputSpans.add(new MessageSpan("user", itemTokens));
                     continue;
                 }
                 if (!(itemObj instanceof JSONObject item)) {
@@ -374,19 +399,30 @@ public class RequestFeatureExtractor {
                 String itemType = optionalStringOrNull(item, "type");
                 if ("function_call".equals(itemType)) {
                     hasToolRoleHistory = true;
-                    tokenUnits += estimateTextTokens(optionalStringOrNull(item, "name"));
-                    tokenUnits += estimateTextTokens(optionalStringOrNull(item, "arguments"));
+                    long itemTokens = estimateTextTokens(optionalStringOrNull(item, "name"))
+                            + estimateTextTokens(optionalStringOrNull(item, "arguments"));
+                    tokenUnits += itemTokens;
+                    inputSpans.add(new MessageSpan("function_call", itemTokens));
                     continue;
                 }
                 if ("function_call_output".equals(itemType)) {
                     hasToolRoleHistory = true;
-                    tokenUnits += estimateTextTokens(optionalStringOrNull(item, "output"));
+                    long itemTokens = estimateTextTokens(optionalStringOrNull(item, "output"));
+                    tokenUnits += itemTokens;
+                    inputSpans.add(new MessageSpan("function_call_output", itemTokens));
+                    continue;
+                }
+                if ("reasoning".equals(itemType)) {
+                    long itemTokens = estimateReasoningItemTokens(item);
+                    tokenUnits += itemTokens;
+                    inputSpans.add(new MessageSpan("reasoning", itemTokens));
                     continue;
                 }
                 String role = optionalStringOrNull(item, "role");
                 Object content = item.get("content");
+                long itemTokens = 0L;
                 if (content instanceof String text) {
-                    tokenUnits += estimateTextTokens(text);
+                    itemTokens += estimateTextTokens(text);
                     if ("system".equals(role) || "developer".equals(role)) {
                         systemPromptLength += text.length();
                         appendBounded(systemScan, text, MAX_SYSTEM_SCAN_CHARS);
@@ -404,17 +440,17 @@ public class RequestFeatureExtractor {
                         if ("input_text".equals(partType) || "text".equals(partType) || "output_text".equals(partType)) {
                             String text = optionalStringOrNull(part, "text");
                             if (text != null) {
-                                tokenUnits += estimateTextTokens(text);
+                                itemTokens += estimateTextTokens(text);
                                 appendBounded(partText, text, MAX_USER_SCAN_CHARS);
                             }
                         } else if ("input_image".equals(partType) || "image_url".equals(partType)) {
                             hasMultimodal = true;
                             requiredTags.add(TAG_IMAGE_UNDERSTANDING);
-                            tokenUnits += IMAGE_ESTIMATED_TOKENS;
+                            itemTokens += IMAGE_ESTIMATED_TOKENS;
                         } else if ("input_audio".equals(partType) || "audio".equals(partType)) {
                             hasMultimodal = true;
                             requiredTags.add(TAG_AUDIO_INPUT);
-                            tokenUnits += AUDIO_ESTIMATED_TOKENS;
+                            itemTokens += AUDIO_ESTIMATED_TOKENS;
                         }
                     }
                     if ("system".equals(role) || "developer".equals(role)) {
@@ -425,11 +461,17 @@ public class RequestFeatureExtractor {
                         userTexts.add(partText.toString());
                     }
                 }
+                tokenUnits += itemTokens;
+                inputSpans.add(new MessageSpan(role == null ? "user" : role, itemTokens));
             }
         }
 
         ToolInspection tools = inspectTools(optionalJsonArray(json, "tools"), requiredTags);
         tokenUnits += tools.estimatedTokens();
+        long estimatedInputTokens = Math.max(1L, tokenUnits);
+        long reusablePrefixTokens = Math.max(0L, Math.min(
+                computeResponsesReusablePrefixTokens(inputSpans, instructionsTokens, tools.estimatedTokens()),
+                estimatedInputTokens));
         RequestProfile.ToolChoiceKind toolChoiceKind = classifyToolChoice(json);
 
         JSONObject textObj = optionalJsonObject(json, "text");
@@ -467,7 +509,7 @@ public class RequestFeatureExtractor {
                 hasToolRoleHistory,
                 false,
                 Collections.unmodifiableSet(requiredTags),
-                Math.max(1L, tokenUnits),
+                estimatedInputTokens,
                 requestedMaxOutput,
                 turnCount,
                 systemPromptLength,
@@ -476,7 +518,12 @@ public class RequestFeatureExtractor {
                 reasoningSignal,
                 explicitReasoning,
                 RequestProfile.ChatProtocolFacts.EMPTY,
-                semanticText
+                semanticText,
+                reusablePrefixTokens,
+                promptCacheKey.value(),
+                promptCacheKey.invalid(),
+                previousResponseId.value(),
+                previousResponseId.invalid()
         );
     }
 
@@ -988,6 +1035,155 @@ public class RequestFeatureExtractor {
             }
         }
         return Math.max(1L, Math.round(cjk / 1.5D + other / 4.0D));
+    }
+
+    private static long computeChatReusablePrefixTokens(List<MessageSpan> spans, long toolsTokens) {
+        long prefix = toolsTokens;
+        if (spans.isEmpty()) {
+            return prefix;
+        }
+        int splitIdx = spans.size() - 1;
+        String lastRole = spans.get(splitIdx).role();
+        if ("tool".equals(lastRole)) {
+            while (splitIdx > 0 && "tool".equals(spans.get(splitIdx - 1).role())) {
+                splitIdx--;
+            }
+            // 工具回调紧邻前一条 assistant 工具调用消息尚未在前序 prefill 中被缓存，一并归入本轮新输入。
+            if (splitIdx > 0 && "assistant".equals(spans.get(splitIdx - 1).role())) {
+                splitIdx--;
+            }
+        } else if ("user".equals(lastRole)) {
+            while (splitIdx > 0 && "user".equals(spans.get(splitIdx - 1).role())) {
+                splitIdx--;
+            }
+        }
+        for (int i = 0; i < splitIdx; i++) {
+            prefix += spans.get(i).tokens();
+        }
+        return prefix;
+    }
+
+    private static long computeResponsesReusablePrefixTokens(List<MessageSpan> spans,
+                                                             long instructionsTokens,
+                                                             long toolsTokens) {
+        long prefix = instructionsTokens + toolsTokens;
+        if (spans.isEmpty()) {
+            return prefix;
+        }
+        int splitIdx = spans.size() - 1;
+        String lastKind = spans.get(splitIdx).role();
+        if ("function_call_output".equals(lastKind)) {
+            while (splitIdx > 0 && "function_call_output".equals(spans.get(splitIdx - 1).role())) {
+                splitIdx--;
+            }
+            // 支持单轮多工具并行调用及紧邻前置 reasoning 条目，整体归入本轮新输入。
+            while (splitIdx > 0 && "function_call".equals(spans.get(splitIdx - 1).role())) {
+                splitIdx--;
+            }
+            while (splitIdx > 0 && "reasoning".equals(spans.get(splitIdx - 1).role())) {
+                splitIdx--;
+            }
+        } else if ("user".equals(lastKind)) {
+            while (splitIdx > 0 && "user".equals(spans.get(splitIdx - 1).role())) {
+                splitIdx--;
+            }
+        }
+        for (int i = 0; i < splitIdx; i++) {
+            prefix += spans.get(i).tokens();
+        }
+        return prefix;
+    }
+
+    private long estimateReasoningItemTokens(JSONObject item) {
+        long tokens = 0L;
+        Object summary = item.get("summary");
+        if (summary instanceof String text) {
+            tokens += estimateTextTokens(text);
+        } else if (summary instanceof JSONArray parts) {
+            for (Object partObj : parts) {
+                if (partObj instanceof JSONObject part) {
+                    tokens += estimateTextTokens(optionalStringOrNull(part, "text"));
+                }
+            }
+        }
+        Object content = item.get("content");
+        if (content instanceof String text) {
+            tokens += estimateTextTokens(text);
+        } else if (content instanceof JSONArray parts) {
+            for (Object partObj : parts) {
+                if (partObj instanceof JSONObject part) {
+                    tokens += estimateTextTokens(optionalStringOrNull(part, "text"));
+                }
+            }
+        }
+        return tokens;
+    }
+
+    /** 宽容提取 {@code prompt_cache_key}：缺失/null 视为未携带；非法或超长标记跳过粘性，不阻断转发。 */
+    private KeyExtraction extractPromptCacheKey(JSONObject json) {
+        Object raw = json.get("prompt_cache_key");
+        if (raw == null) {
+            return KeyExtraction.ABSENT;
+        }
+        if (!(raw instanceof String text)) {
+            return KeyExtraction.INVALID;
+        }
+        String normalized = normalizeNativeSessionKey(text);
+        return normalized == null ? KeyExtraction.INVALID : new KeyExtraction(normalized, false);
+    }
+
+    /**
+     * 提取 Responses API 的 {@code previous_response_id}：
+     * 缺省或 null 视为未携带；非字符串抛出 {@code 400 A000811}；空白/超长/含控制字符标记无效供上层按 {@code 400 A000815} 拦截。
+     */
+    private KeyExtraction extractPreviousResponseId(JSONObject json) {
+        Object raw = json.get("previous_response_id");
+        if (raw == null) {
+            return KeyExtraction.ABSENT;
+        }
+        if (!(raw instanceof String text)) {
+            throw new ClientException("参数 previous_response_id 必须为字符串",
+                    LlmForwardErrorCodeEnum.ROUTE_PARAM_INVALID);
+        }
+        String normalized = normalizeNativeSessionKey(text);
+        return normalized == null ? KeyExtraction.INVALID : new KeyExtraction(normalized, false);
+    }
+
+    /**
+     * 统一归一化并校验原生会话键（{@code prompt_cache_key}、{@code previous_response_id} 与 Responses 响应 {@code id}）：
+     * 先按原始长度上界快速拦截海量前后空白填充，再校验控制字符与去空白后的有效长度；非法返回 {@code null}。
+     */
+    public static String normalizeNativeSessionKey(String text) {
+        if (text == null || text.isEmpty() || text.length() > MAX_RAW_NATIVE_SESSION_KEY_LENGTH) {
+            return null;
+        }
+        if (containsControlChar(text)) {
+            return null;
+        }
+        String trimmed = text.trim();
+        if (trimmed.isEmpty() || trimmed.length() > MAX_NATIVE_SESSION_KEY_LENGTH) {
+            return null;
+        }
+        return trimmed;
+    }
+
+    private static boolean containsControlChar(String text) {
+        int len = text.length();
+        for (int i = 0; i < len; i++) {
+            char ch = text.charAt(i);
+            if (ch < 0x20 || ch == 0x7F) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private record MessageSpan(String role, long tokens) {
+    }
+
+    private record KeyExtraction(String value, boolean invalid) {
+        private static final KeyExtraction ABSENT = new KeyExtraction(null, false);
+        private static final KeyExtraction INVALID = new KeyExtraction(null, true);
     }
 
     private record ToolInspection(
