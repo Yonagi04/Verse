@@ -158,6 +158,30 @@ verse:
       stickiness-bonus: 0.12
       low-confidence-escalation-threshold: 0.65
       context-window-safety-ratio: 0.92
+      stickiness:
+        # 会话粘性模式：DYNAMIC（Prompt Cache 感知动态粘性，默认）/ STATIC（紧急一键回退至原静态模式）
+        mode: ${VERSE_LLM_ROUTING_STICKINESS_MODE:DYNAMIC}
+        # Responses API previous_response_id 响应链强绑定开关（不受租户软粘性开关影响）
+        responses-binding-enabled: ${VERSE_LLM_ROUTING_RESPONSES_BINDING_ENABLED:true}
+        # Responses 强绑定 Redis TTL（秒，默认 12 小时）
+        responses-binding-ttl-seconds: ${VERSE_LLM_ROUTING_RESPONSES_BINDING_TTL_SECONDS:43200}
+        # 智能路由出站原样保留 prompt_cache_key 的供应商白名单（其余上游自动剥离）
+        prompt-cache-key-supported-providers:
+          - openai
+          - azure
+        min-cache-prefix-tokens: 1024
+        saturation-prefix-tokens: 16384
+        prefix-cache-efficiency: 0.85
+        base-bonus: 0.02
+        max-bonus-cost-first: 0.18
+        max-bonus-balanced: 0.12
+        max-bonus-latency-first: 0.10
+        max-bonus-quality-first: 0.05
+        max-bonus-custom-weights: 0.12
+        global-slow-ratio: 2.0
+        stream-slow-floor-ms: 2500
+        sync-slow-floor-ms: 8000
+        session-consecutive-slow-threshold: 2
       telemetry:
         ewma-alpha: 0.2
         min-latency-samples: 3

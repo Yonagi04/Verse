@@ -279,8 +279,14 @@ public class RedisKeyConstant {
     /** 智能路由模型运行时延迟与健康遥测 Hash 前缀（按 serviceId）。 */
     public static final String LLM_ROUTING_TELEMETRY_KEY = "verse:llm-routing:telemetry:";
 
-    /** 智能路由多轮会话粘性键前缀（{tenantId}:{apiKeyId}:{sha256(sessionId)}）。 */
+    /** 智能路由多轮会话粘性键前缀（{tenantId}:{apiKeyId}:{groupSegment}:{sha256(sessionId)}，STATIC 模式使用）。 */
     public static final String LLM_ROUTING_STICKY_KEY = "verse:llm-routing:sticky:";
+
+    /** 智能路由 v2 动态软粘性锚点 Hash 前缀（{tenantId}:{apiKeyId}:{groupSegment}:{source}:{sha256(key)}，与 v1 隔离防 WRONGTYPE）。 */
+    public static final String LLM_ROUTING_STICKY_V2_KEY = "verse:llm-routing:sticky:v2:";
+
+    /** 智能路由 Responses API previous_response_id 强绑定键前缀（{tenantId}:{apiKeyId}:{sha256(responseId)}）。 */
+    public static final String LLM_ROUTING_RESPONSES_BINDING_KEY = "verse:llm-routing:resp-bind:";
 
     /** 智能路由影子模式按日聚合统计 Hash 前缀（{tenantId}:{yyyyMMdd}，TTL 35 天）。 */
     public static final String LLM_ROUTING_SHADOW_STATS_KEY = "verse:llm-routing:shadow-stats:";

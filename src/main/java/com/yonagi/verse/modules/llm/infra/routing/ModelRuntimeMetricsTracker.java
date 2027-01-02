@@ -4,6 +4,7 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.yonagi.verse.common.config.SchedulingConfig;
 import com.yonagi.verse.common.constant.RedisKeyConstant;
+import com.yonagi.verse.modules.llm.domain.routing.CooldownReason;
 import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
 import com.yonagi.verse.modules.llm.service.UpstreamFailureException;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -46,7 +47,9 @@ public class ModelRuntimeMetricsTracker {
     private static final String FIELD_FAILURE_COUNT = "fail";
     private static final String FIELD_SUCCESS_RATE = "sr";
     private static final String FIELD_COOLDOWN_UNTIL = "cdUntil";
+    private static final String FIELD_COOLDOWN_REASON = "cdReason";
     private static final String FIELD_LAST_CD_END = "lastCdEnd";
+    private static final String FIELD_TTFT_SAMPLES = "ttftSamples";
     private static final String FIELD_UPDATED_AT = "updatedAt";
 
     private static final double MIN_RAMP_FACTOR = 0.60D;
@@ -67,8 +70,17 @@ public class ModelRuntimeMetricsTracker {
             local windowMs = tonumber(ARGV[8]) or 300000
             local ttlSec = tonumber(ARGV[9]) or 300
             local alpha = tonumber(ARGV[10]) or 0.2
+            local deltaTtft = tonumber(ARGV[11]) or 0
+            local argCdReason = ARGV[12] or 'NONE'
 
-            local cur = redis.call('HMGET', key, 'succ', 'fail', 'ttft', 'e2e', 'cdUntil', 'lastCdEnd', 'winStart', 'updatedAt')
+            local function cdPriority(r)
+              if r == 'AUTH_FAILURE' then return 3 end
+              if r == 'SERVER_ERROR' then return 2 end
+              if r == 'RATE_LIMIT' then return 1 end
+              return 0
+            end
+
+            local cur = redis.call('HMGET', key, 'succ', 'fail', 'ttft', 'e2e', 'cdUntil', 'lastCdEnd', 'winStart', 'updatedAt', 'ttftSamples', 'cdReason')
             local succ = tonumber(cur[1]) or 0
             local fail = tonumber(cur[2]) or 0
             local ttft = tonumber(cur[3]) or 0
@@ -76,6 +88,11 @@ public class ModelRuntimeMetricsTracker {
             local cdUntil = tonumber(cur[5]) or 0
             local lastCdEnd = tonumber(cur[6]) or 0
             local winStart = tonumber(cur[7]) or 0
+            local ttftSamples = tonumber(cur[9])
+            if ttftSamples == nil then
+              ttftSamples = (ttft > 0) and succ or 0
+            end
+            local cdReason = cur[10] or 'NONE'
 
             if winStart <= 0 then
               winStart = now
@@ -84,10 +101,12 @@ public class ModelRuntimeMetricsTracker {
               if periods >= 10 then
                 succ = 0
                 fail = 0
+                ttftSamples = 0
               else
                 for _ = 1, periods do
                   succ = math.floor(succ / 2)
                   fail = math.floor(fail / 2)
+                  ttftSamples = math.floor(ttftSamples / 2)
                 end
               end
               winStart = now
@@ -95,12 +114,28 @@ public class ModelRuntimeMetricsTracker {
 
             succ = succ + deltaSucc
             fail = fail + deltaFail
+            ttftSamples = ttftSamples + deltaTtft
 
-            if argCdUntil > cdUntil then cdUntil = argCdUntil end
+            if cdUntil <= now then
+              cdReason = 'NONE'
+            end
+            if argCdUntil > now then
+              if argCdUntil > cdUntil then
+                cdUntil = argCdUntil
+                cdReason = argCdReason
+              elseif argCdUntil == cdUntil then
+                if cdPriority(argCdReason) > cdPriority(cdReason) then
+                  cdReason = argCdReason
+                end
+              end
+            end
+            if cdUntil <= now then
+              cdReason = 'NONE'
+            end
             if argLastCdEnd > lastCdEnd then lastCdEnd = argLastCdEnd end
 
             if deltaSucc > 0 then
-              if argTtft > 0 then
+              if deltaTtft > 0 and argTtft > 0 then
                 if ttft <= 0 then
                   ttft = argTtft
                 else
@@ -126,16 +161,18 @@ public class ModelRuntimeMetricsTracker {
               'succ', tostring(succ),
               'fail', tostring(fail),
               'samples', tostring(succ),
+              'ttftSamples', tostring(ttftSamples),
               'totalSamples', tostring(total),
               'sr', tostring(sr),
               'ttft', tostring(ttft),
               'e2e', tostring(e2e),
               'cdUntil', tostring(cdUntil),
+              'cdReason', cdReason,
               'lastCdEnd', tostring(lastCdEnd),
               'winStart', tostring(winStart),
               'updatedAt', tostring(now))
             redis.call('EXPIRE', key, ttlSec)
-            return {tostring(ttft), tostring(e2e), tostring(succ), tostring(fail), tostring(sr), tostring(cdUntil), tostring(lastCdEnd), tostring(now)}
+            return {tostring(ttft), tostring(e2e), tostring(succ), tostring(fail), tostring(sr), tostring(cdUntil), tostring(lastCdEnd), tostring(now), tostring(ttftSamples), cdReason}
             """, List.class);
 
     private final LlmRoutingProperties properties;
@@ -197,9 +234,9 @@ public class ModelRuntimeMetricsTracker {
         LocalState state = localStates.asMap().computeIfAbsent(serviceId, ignored -> new LocalState(now));
         LlmRoutingProperties.Telemetry cfg = properties.getTelemetry();
         if (Integer.valueOf(429).equals(status)) {
-            state.recordCooldownFailure(now, cfg.getRateLimitCooldownSeconds() * 1_000L, cfg);
+            state.recordCooldownFailure(now, cfg.getRateLimitCooldownSeconds() * 1_000L, CooldownReason.RATE_LIMIT, cfg);
         } else if (Integer.valueOf(401).equals(status) || Integer.valueOf(403).equals(status)) {
-            state.recordCooldownFailure(now, cfg.getAuthFailureCooldownSeconds() * 1_000L, cfg);
+            state.recordCooldownFailure(now, cfg.getAuthFailureCooldownSeconds() * 1_000L, CooldownReason.AUTH_FAILURE, cfg);
         } else if (failure.isUpstreamHealthFailure()) {
             state.recordServerFailure(now, cfg);
         }
@@ -321,8 +358,11 @@ public class ModelRuntimeMetricsTracker {
                         String.valueOf(now),
                         String.valueOf(windowMs),
                         String.valueOf(ttlSeconds),
-                        String.valueOf(alpha));
-                state.acknowledgeFlush(flush.deltaSuccess(), flush.deltaFailure(), flush.dirtyVersion());
+                        String.valueOf(alpha),
+                        String.valueOf(flush.deltaTtft()),
+                        flush.cooldownReason().name());
+                state.acknowledgeFlush(
+                        flush.deltaSuccess(), flush.deltaFailure(), flush.deltaTtft(), flush.dirtyVersion());
                 RemoteSnapshot updatedRemote = parseLuaResult(merged, now);
                 if (updatedRemote != null) {
                     remoteCache.put(serviceId, updatedRemote);
@@ -357,8 +397,12 @@ public class ModelRuntimeMetricsTracker {
         double e2e = 0.0D;
         long localSucc = 0L;
         long localFail = 0L;
+        long localTtftSamples = 0L;
         long pendingSucc = 0L;
         long pendingFail = 0L;
+        long pendingTtft = 0L;
+        long localCooldownUntil = 0L;
+        CooldownReason localCooldownReason = CooldownReason.NONE;
         long cooldownUntil = 0L;
         long lastCooldownEnd = 0L;
 
@@ -368,36 +412,38 @@ public class ModelRuntimeMetricsTracker {
             e2e = snap.ewmaE2eMs();
             localSucc = snap.successCount();
             localFail = snap.failureCount();
+            localTtftSamples = snap.ttftSuccessCount();
             pendingSucc = snap.pendingSuccessDelta();
             pendingFail = snap.pendingFailureDelta();
-            cooldownUntil = snap.cooldownUntilMs();
+            pendingTtft = snap.pendingTtftDelta();
+            localCooldownUntil = snap.cooldownUntilMs();
+            localCooldownReason = snap.cooldownReason();
+            cooldownUntil = localCooldownUntil;
             lastCooldownEnd = snap.lastCooldownEndMs();
         }
 
         long effSucc = localSucc;
         long effFail = localFail;
+        long effTtftSamples = localTtftSamples;
+        CooldownReason effCooldownReason = localCooldownUntil > now ? localCooldownReason : CooldownReason.NONE;
         boolean remoteFresh = remote != null
                 && remote.updatedAtMs() > 0L
                 && now - remote.updatedAtMs() <= windowMs;
         if (remoteFresh) {
+            effCooldownReason = CooldownReason.merge(
+                    localCooldownUntil, localCooldownReason,
+                    remote.cooldownUntilMs(), remote.cooldownReason(), now);
             cooldownUntil = Math.max(cooldownUntil, remote.cooldownUntilMs());
             lastCooldownEnd = Math.max(lastCooldownEnd, remote.lastCooldownEndMs());
             effSucc = Math.max(localSucc, remote.successCount() + pendingSucc);
             effFail = Math.max(localFail, remote.failureCount() + pendingFail);
-            if (remote.successCount() > localSucc) {
-                if (remote.ewmaTtftMs() > 0.0D) {
-                    ttft = remote.ewmaTtftMs();
-                }
-                if (remote.ewmaE2eMs() > 0.0D) {
-                    e2e = remote.ewmaE2eMs();
-                }
-            } else {
-                if (ttft <= 0.0D && remote.ewmaTtftMs() > 0.0D) {
-                    ttft = remote.ewmaTtftMs();
-                }
-                if (e2e <= 0.0D && remote.ewmaE2eMs() > 0.0D) {
-                    e2e = remote.ewmaE2eMs();
-                }
+            effTtftSamples = Math.max(localTtftSamples, remote.ttftSamples() + pendingTtft);
+            // 解耦 TTFT 与 E2E 的来源选择：流式 TTFT 按 ttftSamples 比较，防止同步多样本实例的偶发流式毛刺压过集群多样本 TTFT。
+            if (remote.ewmaTtftMs() > 0.0D && (ttft <= 0.0D || remote.ttftSamples() > localTtftSamples)) {
+                ttft = remote.ewmaTtftMs();
+            }
+            if (remote.ewmaE2eMs() > 0.0D && (e2e <= 0.0D || remote.successCount() > localSucc)) {
+                e2e = remote.ewmaE2eMs();
             }
         }
 
@@ -408,9 +454,13 @@ public class ModelRuntimeMetricsTracker {
         }
 
         long cooldownRemaining = Math.max(0L, cooldownUntil - now);
+        if (cooldownRemaining <= 0L) {
+            effCooldownReason = CooldownReason.NONE;
+        }
         double rampFactor = computeRampFactor(now, cooldownRemaining, lastCooldownEnd, rampWindowMs);
-        // TelemetryView.samples 保持为有效延迟成功样本数，避免失败次数误触发延迟 EWMA 最小样本门槛。
-        return new TelemetryView(ttft, e2e, effSucc, successRate, cooldownRemaining, rampFactor);
+        // TelemetryView.samples 保持为有效延迟成功样本数，ttftSamples 独立统计流式首字样本。
+        return new TelemetryView(ttft, e2e, effSucc, successRate, cooldownRemaining, rampFactor,
+                effTtftSamples, effCooldownReason);
     }
 
     @SuppressWarnings("unchecked")
@@ -467,32 +517,48 @@ public class ModelRuntimeMetricsTracker {
         } else {
             fail = 0L;
         }
+        long cdUntil = parseLong(raw.get(FIELD_COOLDOWN_UNTIL), 0L);
+        long ttftSamples = raw.containsKey(FIELD_TTFT_SAMPLES)
+                ? parseLong(raw.get(FIELD_TTFT_SAMPLES), 0L)
+                : (ttft > 0.0D ? succ : 0L);
+        CooldownReason cdReason = cdUntil > now && raw.get(FIELD_COOLDOWN_REASON) != null
+                ? CooldownReason.parseOrNone(String.valueOf(raw.get(FIELD_COOLDOWN_REASON)))
+                : CooldownReason.NONE;
         return new RemoteSnapshot(
                 ttft,
                 e2e,
                 succ,
                 fail,
                 sr,
-                parseLong(raw.get(FIELD_COOLDOWN_UNTIL), 0L),
+                cdUntil,
                 parseLong(raw.get(FIELD_LAST_CD_END), 0L),
                 parseLong(raw.get(FIELD_UPDATED_AT), 0L),
-                now);
+                now,
+                ttftSamples,
+                cdReason);
     }
 
+    /** 兼容 8/9/10 元素 Lua 返回（滚动升级期历史脚本及既有 8 元素单测无缝解析）。 */
     private RemoteSnapshot parseLuaResult(List<?> merged, long now) {
         if (merged == null || merged.size() < 8) {
             return null;
         }
+        double ttft = parseDouble(merged.get(0), 0.0D);
+        double e2e = parseDouble(merged.get(1), 0.0D);
+        long succ = parseLong(merged.get(2), 0L);
+        long fail = parseLong(merged.get(3), 0L);
+        double sr = parseDouble(merged.get(4), 1.0D);
+        long cdUntil = parseLong(merged.get(5), 0L);
+        long lastCdEnd = parseLong(merged.get(6), 0L);
+        long updatedAt = parseLong(merged.get(7), now);
+        long ttftSamples = merged.size() >= 9
+                ? parseLong(merged.get(8), ttft > 0.0D ? succ : 0L)
+                : (ttft > 0.0D ? succ : 0L);
+        CooldownReason cdReason = (merged.size() >= 10 && cdUntil > now && merged.get(9) != null)
+                ? CooldownReason.parseOrNone(String.valueOf(merged.get(9)))
+                : CooldownReason.NONE;
         return new RemoteSnapshot(
-                parseDouble(merged.get(0), 0.0D),
-                parseDouble(merged.get(1), 0.0D),
-                parseLong(merged.get(2), 0L),
-                parseLong(merged.get(3), 0L),
-                parseDouble(merged.get(4), 1.0D),
-                parseLong(merged.get(5), 0L),
-                parseLong(merged.get(6), 0L),
-                parseLong(merged.get(7), now),
-                now);
+                ttft, e2e, succ, fail, sr, cdUntil, lastCdEnd, updatedAt, now, ttftSamples, cdReason);
     }
 
     private double computeRampFactor(long now, long cooldownRemaining, long lastCooldownEnd, long rampWindowMs) {
@@ -552,26 +618,51 @@ public class ModelRuntimeMetricsTracker {
             /** 冷却剩余毫秒数。 */
             long cooldownRemainingMs,
             /** 冷却恢复爬坡因子（0.6~1.0）。 */
-            double recoveryRampFactor
+            double recoveryRampFactor,
+            /** 有效流式 TTFT 成功样本计数。 */
+            long ttftSamples,
+            /** 当前被动冷却触发原因（未冷却为 {@link CooldownReason#NONE}）。 */
+            CooldownReason cooldownReason
     ) {
         /** 冷启动健康默认遥测视图。 */
-        public static final TelemetryView HEALTHY_EMPTY = new TelemetryView(0.0D, 0.0D, 0L, 1.0D, 0L, 1.0D);
+        public static final TelemetryView HEALTHY_EMPTY = new TelemetryView(
+                0.0D, 0.0D, 0L, 1.0D, 0L, 1.0D, 0L, CooldownReason.NONE);
+
+        public TelemetryView {
+            if (ttftSamples < 0L) {
+                ttftSamples = 0L;
+            }
+            if (cooldownReason == null || cooldownRemainingMs <= 0L) {
+                cooldownReason = CooldownReason.NONE;
+            }
+        }
+
+        /** 兼容既有 6 参构造器。 */
+        public TelemetryView(double ewmaTtftMs, double ewmaE2eMs, long samples,
+                             double successRate, long cooldownRemainingMs, double recoveryRampFactor) {
+            this(ewmaTtftMs, ewmaE2eMs, samples, successRate, cooldownRemainingMs, recoveryRampFactor,
+                    (Double.isFinite(ewmaTtftMs) && ewmaTtftMs > 0.0D) ? Math.max(0L, samples) : 0L,
+                    CooldownReason.NONE);
+        }
     }
 
     private record LocalSnapshot(double ewmaTtftMs, double ewmaE2eMs, long successCount, long failureCount,
-                                 long pendingSuccessDelta, long pendingFailureDelta,
-                                 long cooldownUntilMs, long lastCooldownEndMs) {
+                                 long ttftSuccessCount, long pendingSuccessDelta, long pendingFailureDelta,
+                                 long pendingTtftDelta, long cooldownUntilMs, CooldownReason cooldownReason,
+                                 long lastCooldownEndMs) {
     }
 
     private record PendingFlush(double ewmaTtftMs, double ewmaE2eMs, long deltaSuccess, long deltaFailure,
-                                long cooldownUntilMs, long lastCooldownEndMs, long dirtyVersion) {
+                                long deltaTtft, long cooldownUntilMs, CooldownReason cooldownReason,
+                                long lastCooldownEndMs, long dirtyVersion) {
     }
 
     private record RemoteSnapshot(double ewmaTtftMs, double ewmaE2eMs, long successCount, long failureCount,
                                   double successRate, long cooldownUntilMs, long lastCooldownEndMs,
-                                  long updatedAtMs, long fetchedAtMs) {
+                                  long updatedAtMs, long fetchedAtMs, long ttftSamples,
+                                  CooldownReason cooldownReason) {
         private static RemoteSnapshot empty(long now) {
-            return new RemoteSnapshot(0.0D, 0.0D, 0L, 0L, 1.0D, 0L, 0L, 0L, now);
+            return new RemoteSnapshot(0.0D, 0.0D, 0L, 0L, 1.0D, 0L, 0L, 0L, now, 0L, CooldownReason.NONE);
         }
     }
 
@@ -581,10 +672,13 @@ public class ModelRuntimeMetricsTracker {
         private double ewmaE2eMs;
         private long successCount;
         private long failureCount;
+        private long ttftSuccessCount;
         private long pendingSuccessDelta;
         private long pendingFailureDelta;
+        private long pendingTtftDelta;
         private int consecutiveServerErrors;
         private long cooldownUntilMs;
+        private CooldownReason cooldownReason = CooldownReason.NONE;
         private long lastCooldownEndMs;
         private long dirtyVersion;
         private volatile boolean dirty;
@@ -599,6 +693,8 @@ public class ModelRuntimeMetricsTracker {
             double alpha = cfg.getEwmaAlpha() > 0.0D && cfg.getEwmaAlpha() <= 1.0D ? cfg.getEwmaAlpha() : 0.2D;
             if (ttftMs > 0L) {
                 ewmaTtftMs = ewmaTtftMs <= 0.0D ? ttftMs : (alpha * ttftMs + (1.0D - alpha) * ewmaTtftMs);
+                ttftSuccessCount++;
+                pendingTtftDelta++;
             }
             if (e2eMs > 0L) {
                 ewmaE2eMs = ewmaE2eMs <= 0.0D ? e2eMs : (alpha * e2eMs + (1.0D - alpha) * ewmaE2eMs);
@@ -611,15 +707,19 @@ public class ModelRuntimeMetricsTracker {
         }
 
         private synchronized void recordCooldownFailure(long now, long cooldownMs,
+                                                        CooldownReason reason,
                                                         LlmRoutingProperties.Telemetry cfg) {
             rotateIfExpired(now, cfg);
             failureCount++;
             pendingFailureDelta++;
             long target = now + Math.max(1_000L, cooldownMs);
+            CooldownReason mergedReason = CooldownReason.merge(
+                    cooldownUntilMs, cooldownReason, target, reason, now);
             if (target > cooldownUntilMs) {
                 cooldownUntilMs = target;
-                lastCooldownEndMs = target;
+                lastCooldownEndMs = Math.max(lastCooldownEndMs, target);
             }
+            cooldownReason = mergedReason;
             dirtyVersion++;
             dirty = true;
         }
@@ -631,10 +731,13 @@ public class ModelRuntimeMetricsTracker {
             consecutiveServerErrors++;
             if (consecutiveServerErrors >= Math.max(1, cfg.getConsecutiveServerErrorThreshold())) {
                 long target = now + Math.max(1_000L, cfg.getServerErrorCooldownSeconds() * 1_000L);
+                CooldownReason mergedReason = CooldownReason.merge(
+                        cooldownUntilMs, cooldownReason, target, CooldownReason.SERVER_ERROR, now);
                 if (target > cooldownUntilMs) {
                     cooldownUntilMs = target;
-                    lastCooldownEndMs = target;
+                    lastCooldownEndMs = Math.max(lastCooldownEndMs, target);
                 }
+                cooldownReason = mergedReason;
             }
             dirtyVersion++;
             dirty = true;
@@ -642,8 +745,10 @@ public class ModelRuntimeMetricsTracker {
 
         private synchronized LocalSnapshot snapshot(long now, LlmRoutingProperties.Telemetry cfg) {
             rotateIfExpired(now, cfg);
+            CooldownReason activeReason = cooldownUntilMs > now ? cooldownReason : CooldownReason.NONE;
             return new LocalSnapshot(ewmaTtftMs, ewmaE2eMs, successCount, failureCount,
-                    pendingSuccessDelta, pendingFailureDelta, cooldownUntilMs, lastCooldownEndMs);
+                    ttftSuccessCount, pendingSuccessDelta, pendingFailureDelta, pendingTtftDelta,
+                    cooldownUntilMs, activeReason, lastCooldownEndMs);
         }
 
         private boolean isDirty() {
@@ -655,14 +760,18 @@ public class ModelRuntimeMetricsTracker {
                 return null;
             }
             rotateIfExpired(now, cfg);
+            CooldownReason activeReason = cooldownUntilMs > now ? cooldownReason : CooldownReason.NONE;
             return new PendingFlush(ewmaTtftMs, ewmaE2eMs, pendingSuccessDelta, pendingFailureDelta,
-                    cooldownUntilMs, lastCooldownEndMs, dirtyVersion);
+                    pendingTtftDelta, cooldownUntilMs, activeReason, lastCooldownEndMs, dirtyVersion);
         }
 
-        private synchronized void acknowledgeFlush(long flushedSuccess, long flushedFailure, long flushedVersion) {
+        private synchronized void acknowledgeFlush(long flushedSuccess, long flushedFailure,
+                                                   long flushedTtft, long flushedVersion) {
             pendingSuccessDelta = Math.max(0L, pendingSuccessDelta - flushedSuccess);
             pendingFailureDelta = Math.max(0L, pendingFailureDelta - flushedFailure);
-            if (dirtyVersion == flushedVersion && pendingSuccessDelta == 0L && pendingFailureDelta == 0L) {
+            pendingTtftDelta = Math.max(0L, pendingTtftDelta - flushedTtft);
+            if (dirtyVersion == flushedVersion && pendingSuccessDelta == 0L
+                    && pendingFailureDelta == 0L && pendingTtftDelta == 0L) {
                 dirty = false;
             }
         }
@@ -670,11 +779,13 @@ public class ModelRuntimeMetricsTracker {
         private void rotateIfExpired(long now, LlmRoutingProperties.Telemetry cfg) {
             long windowMs = Math.max(60L, cfg.getWindowSeconds()) * 1_000L;
             if (now - windowStartedAt >= windowMs) {
-                // 保留折半历史样本实现平滑窗口过渡，防止整点瞬时清零抖动
+                // 保留折半历史样本实现平滑窗口过渡（ttftSuccessCount 同步折半衰减防止陈旧流式样本残留）
                 successCount = successCount / 2L;
                 failureCount = failureCount / 2L;
+                ttftSuccessCount = ttftSuccessCount / 2L;
                 pendingSuccessDelta = Math.min(pendingSuccessDelta, successCount);
                 pendingFailureDelta = Math.min(pendingFailureDelta, failureCount);
+                pendingTtftDelta = Math.min(pendingTtftDelta, ttftSuccessCount);
                 windowStartedAt = now;
             }
         }

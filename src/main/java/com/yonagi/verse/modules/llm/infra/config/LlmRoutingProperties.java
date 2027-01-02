@@ -1,8 +1,14 @@
 package com.yonagi.verse.modules.llm.infra.config;
 
+import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
+import com.yonagi.verse.modules.llm.domain.routing.DynamicStickinessPolicy;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 
 /**
  * 智能模型路由平台级开关与运行参数配置。
@@ -35,6 +41,99 @@ public class LlmRoutingProperties {
 
     /** 本地语义复杂度分类器（ONNX + 锚点原型）参数。 */
     private Classifier classifier = new Classifier();
+
+    /** Prompt Cache 感知动态会话粘性与 Responses 响应链强绑定参数。 */
+    private Stickiness stickiness = new Stickiness();
+
+    /** 转换为领域层纯值对象配置，保持领域层零 infra 依赖。 */
+    public DynamicStickinessPolicy.Config toDynamicStickinessConfig() {
+        Stickiness cfg = this.stickiness == null ? new Stickiness() : this.stickiness;
+        Telemetry tel = this.telemetry == null ? new Telemetry() : this.telemetry;
+        return new DynamicStickinessPolicy.Config(
+                cfg.getMinCachePrefixTokens(),
+                cfg.getSaturationPrefixTokens(),
+                cfg.getPrefixCacheEfficiency(),
+                cfg.getBaseBonus(),
+                cfg.getMaxBonusCostFirst(),
+                cfg.getMaxBonusBalanced(),
+                cfg.getMaxBonusLatencyFirst(),
+                cfg.getMaxBonusQualityFirst(),
+                cfg.getMaxBonusCustomWeights(),
+                cfg.getGlobalSlowRatio(),
+                cfg.getStreamSlowFloorMs(),
+                cfg.getSyncSlowFloorMs(),
+                cfg.getSessionConsecutiveSlowThreshold(),
+                tel.getMinLatencySamples());
+    }
+
+    /** 判断目标候选协议与供应商是否在出站透传 {@code prompt_cache_key} 白名单内。 */
+    public boolean supportsPromptCacheKey(UpstreamProtocol protocol, String provider) {
+        if (protocol != UpstreamProtocol.OPENAI_COMPAT && protocol != UpstreamProtocol.AZURE_OPENAI_V1) {
+            return false;
+        }
+        if (provider == null || provider.isBlank()) {
+            return false;
+        }
+        Stickiness cfg = this.stickiness == null ? new Stickiness() : this.stickiness;
+        List<String> allowed = cfg.getPromptCacheKeySupportedProviders();
+        if (allowed == null || allowed.isEmpty()) {
+            return false;
+        }
+        String normalized = provider.trim().toLowerCase(Locale.ROOT);
+        for (String item : allowed) {
+            if (item != null && normalized.equals(item.trim().toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 会话粘性运行模式（支持通过环境变量一键回退至原静态模式）。 */
+    public enum StickinessMode {
+        /** Prompt Cache 感知动态粘性 + 双层高延迟退避 + Redis Hash CAS 防并发覆写（默认）。 */
+        DYNAMIC,
+        /** 原静态 0.50 命中假设 + 固定加分 + v1 String 键模式（一键回退止损模式）。 */
+        STATIC
+    }
+
+    /** 动态会话粘性、协议透传白名单与 Responses 强绑定配置。 */
+    @Data
+    public static class Stickiness {
+        /** 软粘性运行模式：DYNAMIC（默认）或 STATIC（一键回退）。 */
+        private StickinessMode mode = StickinessMode.DYNAMIC;
+        /** 是否开启 Responses API {@code previous_response_id} 强绑定（默认 true）。 */
+        private boolean responsesBindingEnabled = true;
+        /** Responses 响应链绑定 Redis TTL（秒，默认 12 小时 / 43200s）。 */
+        private long responsesBindingTtlSeconds = 43_200L;
+        /** 允许在智能路由出站请求体原样透传 {@code prompt_cache_key} 的供应商白名单（小写匹配）。 */
+        private List<String> promptCacheKeySupportedProviders = new ArrayList<>(List.of("openai", "azure"));
+        /** 触发动态缓存红利评估的最小可复用历史前缀 Token 门槛。 */
+        private long minCachePrefixTokens = 1_024L;
+        /** 前缀长度因子达到饱和（1.0）的 Token 数。 */
+        private long saturationPrefixTokens = 16_384L;
+        /** 可复用前缀预期实际命中缓存的保守效率系数。 */
+        private double prefixCacheEfficiency = 0.85D;
+        /** 短对话或无缓存差价模型的基础连贯性偏置。 */
+        private double baseBonus = 0.02D;
+        /** COST_FIRST 策略下动态粘性加分封顶上限。 */
+        private double maxBonusCostFirst = 0.18D;
+        /** BALANCED 策略下动态粘性加分封顶上限。 */
+        private double maxBonusBalanced = 0.12D;
+        /** LATENCY_FIRST 策略下动态粘性加分封顶上限。 */
+        private double maxBonusLatencyFirst = 0.10D;
+        /** QUALITY_FIRST 策略下动态粘性加分封顶上限。 */
+        private double maxBonusQualityFirst = 0.05D;
+        /** 租户自定义四维权重生效时动态粘性加分封顶上限。 */
+        private double maxBonusCustomWeights = 0.12D;
+        /** 全局高延迟退避相对同池健康中位数的倍率门槛。 */
+        private double globalSlowRatio = 2.0D;
+        /** 流式首字慢判定绝对底线（毫秒）。 */
+        private long streamSlowFloorMs = 2_500L;
+        /** 非流式端到端慢判定绝对底线（毫秒）。 */
+        private long syncSlowFloorMs = 8_000L;
+        /** 单会话连续慢响应触发破粘退避的次数阈值。 */
+        private int sessionConsecutiveSlowThreshold = 2;
+    }
 
     /** 运行时遥测同步与冷却配置。 */
     @Data
