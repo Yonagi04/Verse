@@ -8,17 +8,21 @@ import org.junit.jupiter.api.BeforeAll;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort;
 import com.yonagi.verse.modules.identity.api.UserDirectoryPort.UserProfileView;
 import com.yonagi.verse.modules.llm.api.LlmManageErrorCodeEnum;
+import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfileResolver;
 import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
 import com.yonagi.verse.modules.llm.infra.entity.LlmRouteGroupModelDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO;
+import com.yonagi.verse.modules.llm.infra.entity.LlmServiceCapabilityDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmRouteGroupModelMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceRouteProfileMapper;
 import com.yonagi.verse.modules.llm.infra.routing.ModelCatalogRegistry;
 import com.yonagi.verse.modules.llm.service.LlmMetadataService;
+import com.yonagi.verse.modules.llm.service.PricingResolver;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteGroupCreateReqDTO;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteGroupItemRespDTO;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteGroupListRespDTO;
@@ -28,12 +32,17 @@ import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
 import com.yonagi.verse.modules.tenant.api.TenantActivityPort;
 import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
+import com.yonagi.verse.modules.usage.api.BillingMode;
+import com.yonagi.verse.modules.usage.api.PricePeriodType;
+import com.yonagi.verse.modules.usage.api.PricingSnapshot;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.springframework.dao.DuplicateKeyException;
 
+import java.math.BigDecimal;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +51,7 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -63,8 +73,10 @@ class LlmRoutingGroupServiceTest {
     private LlmRoutePolicyMapper policyMapper;
     private LlmRouteGroupModelMapper groupModelMapper;
     private LlmServiceMapper serviceMapper;
+    private LlmServiceCapabilityMapper capabilityMapper;
     private LlmServiceRouteProfileMapper profileMapper;
     private LlmMetadataService metadataService;
+    private PricingResolver pricingResolver;
     private SmartModelRouter smartModelRouter;
     private LlmRoutingGroupService service;
 
@@ -74,6 +86,7 @@ class LlmRoutingGroupServiceTest {
         TableInfoHelper.initTableInfo(assistant, LlmRoutePolicyDO.class);
         TableInfoHelper.initTableInfo(assistant, LlmRouteGroupModelDO.class);
         TableInfoHelper.initTableInfo(assistant, LlmServiceDO.class);
+        TableInfoHelper.initTableInfo(assistant, LlmServiceCapabilityDO.class);
     }
 
     @BeforeEach
@@ -85,9 +98,13 @@ class LlmRoutingGroupServiceTest {
         policyMapper = mock(LlmRoutePolicyMapper.class);
         groupModelMapper = mock(LlmRouteGroupModelMapper.class);
         serviceMapper = mock(LlmServiceMapper.class);
+        capabilityMapper = mock(LlmServiceCapabilityMapper.class);
         profileMapper = mock(LlmServiceRouteProfileMapper.class);
         metadataService = mock(LlmMetadataService.class);
+        pricingResolver = mock(PricingResolver.class);
         smartModelRouter = mock(SmartModelRouter.class);
+        when(capabilityMapper.selectList(any())).thenReturn(List.of());
+        when(pricingResolver.resolveBatch(any(), anyCollection(), any())).thenReturn(Map.of());
         when(smartModelRouter.toPolicyConfig(any())).thenAnswer(inv -> {
             LlmRoutePolicyDO row = inv.getArgument(0);
             if (row == null) {
@@ -116,10 +133,12 @@ class LlmRoutingGroupServiceTest {
                     true);
         });
         ModelCapabilityProfileResolver profileResolver = new ModelCapabilityProfileResolver(new ModelCatalogRegistry());
+        RoutingModelEligibilityHelper eligibilityHelper =
+                new RoutingModelEligibilityHelper(capabilityMapper, pricingResolver);
         service = new LlmRoutingGroupService(
                 tenantAccess, userDirectory, activityRecorder, routingProperties,
                 policyMapper, groupModelMapper, serviceMapper, profileMapper,
-                metadataService, profileResolver, smartModelRouter);
+                metadataService, eligibilityHelper, profileResolver, smartModelRouter);
     }
 
     @Test
@@ -352,6 +371,71 @@ class LlmRoutingGroupServiceTest {
     }
 
     @Test
+    void createGroupRejectsNonChatServicesAndListGroupsAlignsPriceTierAndUnsupportedStatus() {
+        TenantSnapshot standard = tenant(10L, TenantPlanTier.STANDARD);
+        when(tenantAccess.requireMember(1L, 10L)).thenReturn(standard);
+        when(tenantAccess.lockActiveTenantForUpdate(10L)).thenReturn(standard);
+        when(userDirectory.lockActiveUserForShare(1L)).thenReturn(
+                Optional.of(new UserProfileView(1L, "admin", "Admin", null, 1, 0, 10L)));
+        when(policyMapper.countCustomGroupsByTenant(10L)).thenReturn(0L);
+
+        // 1. 建组包含仅绑定 EMBEDDINGS 的非对话模型 -> 拒绝（LLM_ROUTING_PARAM_INVALID）
+        when(serviceMapper.selectCount(any())).thenReturn(1L);
+        when(capabilityMapper.selectList(any())).thenReturn(List.of(cap(201L, ModelOperation.EMBEDDINGS.name(), 1)));
+        LlmRouteGroupCreateReqDTO embedReq = validCreateReq("embed-only");
+        embedReq.setServiceIds(List.of(201L));
+        ClientException nonChatEx = assertThrows(ClientException.class, () -> service.createGroup(1L, 10L, embedReq));
+        assertEquals(LlmManageErrorCodeEnum.LLM_ROUTING_PARAM_INVALID.code(), nonChatEx.getErrorCode());
+
+        // 2. 列表展示：私有高价模型按租户活跃对话模型价格分位升档至 Tier 3（与策略页一致），非对话成员标为 UNSUPPORTED
+        LlmRoutePolicyDO customRow = new LlmRoutePolicyDO();
+        customRow.setPolicyId(30L);
+        customRow.setTenantId(10L);
+        customRow.setRouteAlias("auto:private");
+        customRow.setDisplayName("私有模型池");
+        customRow.setEnabled(1);
+        customRow.setDefaultStrategy("BALANCED");
+        customRow.setSessionStickinessEnabled(1);
+        customRow.setStickinessTtlSeconds(1800);
+        customRow.setMaxFailoverAttempts(3);
+        customRow.setUnpricedModelPolicy("MEDIAN_FALLBACK");
+        customRow.setVersion(1L);
+        when(policyMapper.selectList(any())).thenReturn(List.of(customRow));
+        when(groupModelMapper.selectList(any())).thenReturn(List.of(
+                member(30L, 10L, 302L, 0),
+                member(30L, 10L, 201L, 1)));
+
+        LlmServiceDO embedSvc = svc(201L, "embed-v1", 1, 0);
+        LlmServiceDO lowPrivate = svc(301L, "corp-base", 1, 0);
+        LlmServiceDO highPrivate = svc(302L, "corp-alpha", 1, 0);
+        lowPrivate.setProvider("custom");
+        lowPrivate.setModelName("corp-base-v1");
+        highPrivate.setProvider("custom");
+        highPrivate.setModelName("corp-alpha-v1");
+        when(serviceMapper.selectList(any())).thenReturn(List.of(embedSvc, lowPrivate, highPrivate));
+        when(capabilityMapper.selectList(any())).thenReturn(List.of(
+                cap(201L, ModelOperation.EMBEDDINGS.name(), 1),
+                cap(301L, ModelOperation.CHAT_COMPLETIONS.name(), 1),
+                cap(302L, ModelOperation.RESPONSES.name(), 1)));
+        when(profileMapper.selectList(any())).thenReturn(List.of());
+        when(metadataService.tagsByServiceIds(anyCollection())).thenReturn(Map.of());
+        when(pricingResolver.resolveBatch(eq(10L), anyCollection(), any())).thenReturn(Map.of(
+                301L, tokenPricing(1L, "10", "20"),
+                302L, tokenPricing(2L, "100", "200")));
+
+        LlmRouteGroupListRespDTO resp = service.listGroups(1L, 10L);
+        LlmRouteGroupItemRespDTO item = resp.getGroups().getFirst();
+        assertEquals(1, item.getActiveModelCount());
+        assertEquals(1, item.getInvalidModelCount());
+        // 302 价格分位为 1.0（>= 0.75），未命中内置目录时由 Tier 2 升至 Tier 3，与策略页口径一致
+        assertEquals("ACTIVE", item.getMembers().get(0).getMemberStatus());
+        assertEquals(3, item.getMembers().get(0).getEffectiveTier());
+        // 201 仅支持 EMBEDDINGS -> 标为 UNSUPPORTED 且 effectiveTier 为空
+        assertEquals("UNSUPPORTED", item.getMembers().get(1).getMemberStatus());
+        assertNull(item.getMembers().get(1).getEffectiveTier());
+    }
+
+    @Test
     void freeTenantSeesUnentitledWithZeroMaxQuota() {
         TenantSnapshot free = tenant(11L, TenantPlanTier.FREE);
         when(tenantAccess.requireMember(1L, 11L)).thenReturn(free);
@@ -385,6 +469,22 @@ class LlmRoutingGroupServiceTest {
         row.setTenantId(tenantId);
         row.setServiceId(serviceId);
         return row;
+    }
+
+    private static LlmServiceCapabilityDO cap(Long serviceId, String operation, int enabled) {
+        LlmServiceCapabilityDO row = new LlmServiceCapabilityDO();
+        row.setServiceId(serviceId);
+        row.setOperation(operation);
+        row.setEnabled(enabled);
+        row.setUpstreamProtocol("OPENAI_COMPAT");
+        return row;
+    }
+
+    private static PricingSnapshot tokenPricing(Long id, String inputFen, String outputFen) {
+        return new PricingSnapshot(
+                id, BillingMode.TOKEN, "CNY", PricePeriodType.BASE, null,
+                new BigDecimal(inputFen), new BigDecimal(inputFen), new BigDecimal(outputFen), null,
+                Instant.EPOCH, null);
     }
 
     private static LlmRouteGroupCreateReqDTO validCreateReq(String slug) {

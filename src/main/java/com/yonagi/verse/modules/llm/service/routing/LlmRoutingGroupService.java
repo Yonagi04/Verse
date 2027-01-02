@@ -42,6 +42,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -75,6 +76,7 @@ public class LlmRoutingGroupService {
     private static final String MEMBER_STATUS_ACTIVE = "ACTIVE";
     private static final String MEMBER_STATUS_DISABLED = "DISABLED";
     private static final String MEMBER_STATUS_DELETED = "DELETED";
+    private static final String MEMBER_STATUS_UNSUPPORTED = "UNSUPPORTED";
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     private final TenantAccessPort tenantAccess;
@@ -86,6 +88,7 @@ public class LlmRoutingGroupService {
     private final LlmServiceMapper serviceMapper;
     private final LlmServiceRouteProfileMapper profileMapper;
     private final LlmMetadataService metadataService;
+    private final RoutingModelEligibilityHelper eligibilityHelper;
     private final ModelCapabilityProfileResolver profileResolver;
     private final SmartModelRouter smartModelRouter;
 
@@ -383,17 +386,25 @@ public class LlmRoutingGroupService {
             }
         }
 
-        // 不加 status=1 / del_flag=0 过滤，以便管理界面准确提示“已停用”与“已删除”的失效模型成员。
+        // 不加 status=1 / del_flag=0 过滤，以便管理界面准确提示“已停用”、“已删除”与“不支持对话路由”的失效成员。
         Map<Long, LlmServiceDO> serviceById = new HashMap<>();
         Map<Long, List<String>> tagsByService = Map.of();
         Map<Long, LlmServiceRouteProfileDO> profilesByService = new HashMap<>();
+        Set<Long> capableChatIds = Set.of();
+        Map<Long, Double> pricePercentiles = Map.of();
         if (!allServiceIds.isEmpty()) {
             List<LlmServiceDO> services = serviceMapper.selectList(Wrappers.lambdaQuery(LlmServiceDO.class)
                     .eq(LlmServiceDO::getTenantId, tenantId)
                     .in(LlmServiceDO::getServiceId, allServiceIds));
+            Set<Long> activeMemberIds = new LinkedHashSet<>();
             if (services != null) {
                 for (LlmServiceDO svc : services) {
                     serviceById.put(svc.getServiceId(), svc);
+                    if (!Integer.valueOf(1).equals(svc.getDelFlag())
+                            && Integer.valueOf(1).equals(svc.getStatus())
+                            && svc.getServiceId() != null) {
+                        activeMemberIds.add(svc.getServiceId());
+                    }
                 }
             }
             tagsByService = metadataService.tagsByServiceIds(allServiceIds);
@@ -405,6 +416,36 @@ public class LlmRoutingGroupService {
                 for (LlmServiceRouteProfileDO pr : profileRows) {
                     profilesByService.put(pr.getServiceId(), pr);
                 }
+            }
+            if (!activeMemberIds.isEmpty()) {
+                // 使用与策略页一致的租户全量活跃对话模型池计算价格分位，确保两页 effectiveTier 完全一致。
+                List<LlmServiceDO> activeTenantServices = serviceMapper.selectList(
+                        Wrappers.lambdaQuery(LlmServiceDO.class)
+                                .select(LlmServiceDO::getServiceId, LlmServiceDO::getStatus, LlmServiceDO::getDelFlag)
+                                .eq(LlmServiceDO::getTenantId, tenantId)
+                                .eq(LlmServiceDO::getStatus, 1)
+                                .eq(LlmServiceDO::getDelFlag, 0));
+                List<Long> activeTenantIds = new ArrayList<>();
+                if (activeTenantServices != null) {
+                    for (LlmServiceDO svc : activeTenantServices) {
+                        if (svc != null && svc.getServiceId() != null
+                                && Integer.valueOf(1).equals(svc.getStatus())
+                                && !Integer.valueOf(1).equals(svc.getDelFlag())) {
+                            activeTenantIds.add(svc.getServiceId());
+                        }
+                    }
+                }
+                Set<Long> capabilityCheckIds = new LinkedHashSet<>(activeTenantIds);
+                capabilityCheckIds.addAll(activeMemberIds);
+                capableChatIds = eligibilityHelper.resolveTextGenerationCapableIds(capabilityCheckIds);
+                List<Long> tenantChatIds = new ArrayList<>(activeTenantIds.size());
+                for (Long activeId : activeTenantIds) {
+                    if (capableChatIds.contains(activeId)) {
+                        tenantChatIds.add(activeId);
+                    }
+                }
+                pricePercentiles = eligibilityHelper.computeRepresentativePricePercentiles(
+                        tenantId, tenantChatIds, Instant.now());
             }
         }
 
@@ -461,14 +502,20 @@ public class LlmRoutingGroupService {
                     m.setProvider(svc.getProvider());
                     m.setModelName(svc.getModelName());
                     m.setMemberStatus(MEMBER_STATUS_DISABLED);
-                    m.setEffectiveTier(resolveTier(svc, tagList, override));
+                    m.setEffectiveTier(resolveTier(svc, tagList, override, null));
+                    invalidCount++;
+                } else if (!capableChatIds.contains(sid)) {
+                    m.setName(svc.getName());
+                    m.setProvider(svc.getProvider());
+                    m.setModelName(svc.getModelName());
+                    m.setMemberStatus(MEMBER_STATUS_UNSUPPORTED);
                     invalidCount++;
                 } else {
                     m.setName(svc.getName());
                     m.setProvider(svc.getProvider());
                     m.setModelName(svc.getModelName());
                     m.setMemberStatus(MEMBER_STATUS_ACTIVE);
-                    m.setEffectiveTier(resolveTier(svc, tagList, override));
+                    m.setEffectiveTier(resolveTier(svc, tagList, override, pricePercentiles.get(sid)));
                     activeCount++;
                 }
                 members.add(m);
@@ -489,7 +536,10 @@ public class LlmRoutingGroupService {
         return ts == null ? null : ts.truncatedTo(ChronoUnit.SECONDS).format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
     }
 
-    private int resolveTier(LlmServiceDO svc, List<String> tags, LlmServiceRouteProfileDO override) {
+    private int resolveTier(LlmServiceDO svc,
+                            List<String> tags,
+                            LlmServiceRouteProfileDO override,
+                            Double relativePricePercent) {
         RouteCandidateDescriptor descriptor = new RouteCandidateDescriptor(
                 svc.getServiceId(),
                 svc.getName(),
@@ -508,7 +558,7 @@ public class LlmRoutingGroupService {
                 override == null ? null : override.getReasoningScore(),
                 override == null ? null : override.getCodingScore(),
                 override == null || override.getPriorityBoost() == null ? 0 : override.getPriorityBoost());
-        ModelCapabilityProfile profile = profileResolver.resolve(descriptor, null);
+        ModelCapabilityProfile profile = profileResolver.resolve(descriptor, relativePricePercent);
         return profile.capabilityTier();
     }
 
@@ -540,6 +590,11 @@ public class LlmRoutingGroupService {
         if (activeCount == null || activeCount != serviceIds.size()) {
             throw new ClientException("所选候选模型包含不存在、已停用或不属于当前租户的服务，请刷新后重试",
                     LlmManageErrorCodeEnum.LLM_SERVICE_IS_NOT_EXIST);
+        }
+        Set<Long> capableIds = eligibilityHelper.resolveTextGenerationCapableIds(serviceIds);
+        if (capableIds.size() != serviceIds.size()) {
+            throw new ClientException("所选候选模型包含不支持对话路由（Chat Completions / Responses）的服务，请移除后重试",
+                    LlmManageErrorCodeEnum.LLM_ROUTING_PARAM_INVALID);
         }
     }
 

@@ -2,18 +2,15 @@ package com.yonagi.verse.modules.llm.service.routing;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.yonagi.verse.common.security.UserContext;
-import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfile;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfileResolver;
 import com.yonagi.verse.modules.llm.domain.routing.RouteAliasResolver;
 import com.yonagi.verse.modules.llm.domain.routing.RouteCandidateDescriptor;
 import com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO;
-import com.yonagi.verse.modules.llm.infra.entity.LlmServiceCapabilityDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceRouteProfileDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmAuditLogMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper;
-import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceRouteProfileMapper;
 import com.yonagi.verse.modules.llm.service.LlmMetadataService;
@@ -61,7 +58,7 @@ public class LlmRoutingAnalyticsService {
     private final RoutingUsageAnalyticsPort usageAnalyticsPort;
     private final LlmAuditLogMapper auditLogMapper;
     private final LlmServiceMapper serviceMapper;
-    private final LlmServiceCapabilityMapper capabilityMapper;
+    private final RoutingModelEligibilityHelper eligibilityHelper;
     private final LlmServiceRouteProfileMapper routeProfileMapper;
     private final LlmMetadataService metadataService;
     private final PricingResolver pricingResolver;
@@ -453,7 +450,7 @@ public class LlmRoutingAnalyticsService {
             return null;
         }
         List<Long> serviceIds = services.stream().map(LlmServiceDO::getServiceId).toList();
-        Set<Long> chatOrResponsesIds = resolveTextGenerationCapableIds(serviceIds);
+        Set<Long> chatOrResponsesIds = eligibilityHelper.resolveTextGenerationCapableIds(serviceIds);
         if (chatOrResponsesIds.isEmpty()) {
             return null;
         }
@@ -519,38 +516,6 @@ public class LlmRoutingAnalyticsService {
                 .thenComparingLong(c -> c.service().getServiceId()));
         BaselineCandidate top = targetPool.getFirst();
         return new BaselineFlagship(top.service(), top.basePricing());
-    }
-
-    private Set<Long> resolveTextGenerationCapableIds(List<Long> serviceIds) {
-        List<LlmServiceCapabilityDO> caps = capabilityMapper.selectList(
-                Wrappers.lambdaQuery(LlmServiceCapabilityDO.class)
-                        .in(LlmServiceCapabilityDO::getServiceId, serviceIds));
-        Map<Long, List<LlmServiceCapabilityDO>> byService = new HashMap<>();
-        if (caps != null) {
-            for (LlmServiceCapabilityDO cap : caps) {
-                byService.computeIfAbsent(cap.getServiceId(), ignored -> new ArrayList<>()).add(cap);
-            }
-        }
-        Set<Long> eligible = new LinkedHashSet<>();
-        for (Long sid : serviceIds) {
-            List<LlmServiceCapabilityDO> list = byService.get(sid);
-            if (list == null || list.isEmpty()) {
-                // 镜像历史兜底语义：无能力绑定行默认支持 CHAT_COMPLETIONS
-                eligible.add(sid);
-                continue;
-            }
-            for (LlmServiceCapabilityDO cap : list) {
-                if (!Integer.valueOf(1).equals(cap.getEnabled())) {
-                    continue;
-                }
-                if (ModelOperation.CHAT_COMPLETIONS.name().equals(cap.getOperation())
-                        || ModelOperation.RESPONSES.name().equals(cap.getOperation())) {
-                    eligible.add(sid);
-                    break;
-                }
-            }
-        }
-        return eligible;
     }
 
     private Map<Long, LlmServiceDO> loadTenantServiceLookup(Long tenantId,

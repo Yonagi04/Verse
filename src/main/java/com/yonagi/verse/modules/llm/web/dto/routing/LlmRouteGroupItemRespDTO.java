@@ -105,7 +105,7 @@ public class LlmRouteGroupItemRespDTO {
         /** 上游真实模型名称（可空）。 */
         private String modelName;
 
-        /** 成员实时可用态：ACTIVE / DISABLED / DELETED。 */
+        /** 成员实时可用态：ACTIVE / DISABLED / DELETED / UNSUPPORTED（不支持对话路由）。 */
         private String memberStatus;
 
         /** 该模型是否参与全局默认 auto 池（仅作信息提示，不限制本自定义组使用）。 */

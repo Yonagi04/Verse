@@ -29,7 +29,6 @@ import com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceRouteProfileMapper;
 import com.yonagi.verse.modules.llm.service.LlmMetadataService;
-import com.yonagi.verse.modules.llm.service.PricingResolver;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRoutePolicyRespDTO;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRoutePolicyUpdateReqDTO;
 import com.yonagi.verse.modules.llm.web.dto.routing.LlmRouteSimulateReqDTO;
@@ -42,8 +41,6 @@ import com.yonagi.verse.modules.tenant.api.TenantActivityPort;
 import com.yonagi.verse.modules.tenant.api.TenantActivityTargetType;
 import com.yonagi.verse.modules.tenant.api.TenantActivityType;
 import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
-import com.yonagi.verse.modules.usage.api.BillingMode;
-import com.yonagi.verse.modules.usage.api.PricingSnapshot;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -52,7 +49,6 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -89,7 +85,6 @@ public class LlmRoutingManageService {
     private static final int MIN_PRIORITY_BOOST = -20;
     private static final int MAX_PRIORITY_BOOST = 20;
     private static final Set<String> VALID_REASONING_EFFORTS = Set.of("low", "medium", "high");
-    private static final double EPSILON = 1.0E-9D;
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
     private final TenantAccessPort tenantAccess;
@@ -100,7 +95,7 @@ public class LlmRoutingManageService {
     private final LlmServiceRouteProfileMapper profileMapper;
     private final LlmServiceMapper serviceMapper;
     private final LlmMetadataService metadataService;
-    private final PricingResolver pricingResolver;
+    private final RoutingModelEligibilityHelper eligibilityHelper;
     private final ModelCapabilityProfileResolver profileResolver;
     private final SmartModelRouter smartModelRouter;
     private final LlmRoutingShadowCoordinator shadowCoordinator;
@@ -338,12 +333,24 @@ public class LlmRoutingManageService {
     }
 
     private List<LlmRoutePolicyRespDTO.ModelRouteProfileItem> loadModelProfileViews(Long tenantId) {
-        List<LlmServiceDO> services = serviceMapper.selectList(Wrappers.lambdaQuery(LlmServiceDO.class)
+        List<LlmServiceDO> allServices = serviceMapper.selectList(Wrappers.lambdaQuery(LlmServiceDO.class)
                 .eq(LlmServiceDO::getTenantId, tenantId)
                 .eq(LlmServiceDO::getStatus, 1)
                 .eq(LlmServiceDO::getDelFlag, 0));
-        if (services == null || services.isEmpty()) {
+        if (allServices == null || allServices.isEmpty()) {
             return List.of();
+        }
+        List<Long> allServiceIds = allServices.stream().map(LlmServiceDO::getServiceId).toList();
+        // 仅保留支持对话路由（Chat Completions / Responses）的活跃模型，避免非对话服务污染候选池与价格分位。
+        Set<Long> eligibleIds = eligibilityHelper.resolveTextGenerationCapableIds(allServiceIds);
+        if (eligibleIds.isEmpty()) {
+            return List.of();
+        }
+        List<LlmServiceDO> services = new ArrayList<>(eligibleIds.size());
+        for (LlmServiceDO service : allServices) {
+            if (eligibleIds.contains(service.getServiceId())) {
+                services.add(service);
+            }
         }
         services.sort(Comparator.comparing(LlmServiceDO::getServiceId));
         List<Long> serviceIds = services.stream().map(LlmServiceDO::getServiceId).toList();
@@ -359,8 +366,8 @@ public class LlmRoutingManageService {
             }
         }
 
-        Map<Long, PricingSnapshot> pricingByService = pricingResolver.resolveBatch(tenantId, serviceIds, Instant.now());
-        Map<Long, Double> pricePercentiles = computeRepresentativePricePercentiles(serviceIds, pricingByService);
+        Map<Long, Double> pricePercentiles = eligibilityHelper.computeRepresentativePricePercentiles(
+                tenantId, serviceIds, Instant.now());
 
         List<LlmRoutePolicyRespDTO.ModelRouteProfileItem> items = new ArrayList<>(services.size());
         for (LlmServiceDO service : services) {
@@ -411,42 +418,6 @@ public class LlmRoutingManageService {
             items.add(item);
         }
         return items;
-    }
-
-    private Map<Long, Double> computeRepresentativePricePercentiles(List<Long> serviceIds,
-                                                                    Map<Long, PricingSnapshot> pricingByService) {
-        Map<Long, Double> representative = new HashMap<>();
-        List<Double> values = new ArrayList<>();
-        for (Long sid : serviceIds) {
-            PricingSnapshot snapshot = pricingByService == null ? null : pricingByService.get(sid);
-            if (snapshot == null || !snapshot.priced()) {
-                continue;
-            }
-            Double rep = null;
-            if (snapshot.billingMode() == BillingMode.REQUEST && snapshot.requestPriceFen() != null) {
-                rep = snapshot.requestPriceFen().doubleValue();
-            } else if (snapshot.cacheMissInputPriceFen() != null && snapshot.outputPriceFen() != null) {
-                BigDecimal blended = snapshot.cacheMissInputPriceFen()
-                        .add(snapshot.outputPriceFen().multiply(BigDecimal.valueOf(2)));
-                rep = blended.doubleValue();
-            }
-            if (rep != null) {
-                representative.put(sid, rep);
-                values.add(rep);
-            }
-        }
-        Map<Long, Double> ranks = new HashMap<>();
-        if (values.size() <= 1) {
-            return ranks;
-        }
-        values.sort(Double::compareTo);
-        double min = values.getFirst();
-        double max = values.getLast();
-        if (Math.abs(max - min) < EPSILON) {
-            return ranks;
-        }
-        representative.forEach((sid, val) -> ranks.put(sid, Math.max(0.0D, Math.min(1.0D, (val - min) / (max - min)))));
-        return ranks;
     }
 
     private LlmRouteSimulateRespDTO toSimulateResp(ModelOperation operation,

@@ -15,9 +15,11 @@ import com.yonagi.verse.modules.llm.domain.routing.RouteStrategy;
 import com.yonagi.verse.modules.llm.domain.routing.TaskDomain;
 import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
 import com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO;
+import com.yonagi.verse.modules.llm.infra.entity.LlmServiceCapabilityDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceRouteProfileDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceRouteProfileMapper;
 import com.yonagi.verse.modules.llm.infra.routing.ModelCatalogRegistry;
@@ -66,6 +68,7 @@ class LlmRoutingManageServiceTest {
     private LlmRoutePolicyMapper policyMapper;
     private LlmServiceRouteProfileMapper profileMapper;
     private LlmServiceMapper serviceMapper;
+    private LlmServiceCapabilityMapper capabilityMapper;
     private LlmMetadataService metadataService;
     private PricingResolver pricingResolver;
     private SmartModelRouter smartModelRouter;
@@ -78,6 +81,7 @@ class LlmRoutingManageServiceTest {
         TableInfoHelper.initTableInfo(assistant, LlmRoutePolicyDO.class);
         TableInfoHelper.initTableInfo(assistant, LlmServiceRouteProfileDO.class);
         TableInfoHelper.initTableInfo(assistant, LlmServiceDO.class);
+        TableInfoHelper.initTableInfo(assistant, LlmServiceCapabilityDO.class);
     }
 
     @BeforeEach
@@ -89,10 +93,12 @@ class LlmRoutingManageServiceTest {
         policyMapper = mock(LlmRoutePolicyMapper.class);
         profileMapper = mock(LlmServiceRouteProfileMapper.class);
         serviceMapper = mock(LlmServiceMapper.class);
+        capabilityMapper = mock(LlmServiceCapabilityMapper.class);
         metadataService = mock(LlmMetadataService.class);
         pricingResolver = mock(PricingResolver.class);
         smartModelRouter = mock(SmartModelRouter.class);
         shadowCoordinator = mock(LlmRoutingShadowCoordinator.class);
+        when(capabilityMapper.selectList(any())).thenReturn(List.of());
 
         // 为 toPolicyConfig(null) 注入真实 properties，使用一个小型真实实例代理
         SmartModelRouter realPolicyConverter = new SmartModelRouter(
@@ -100,10 +106,12 @@ class LlmRoutingManageServiceTest {
                 null, null, null, null, null, null);
         when(smartModelRouter.toPolicyConfig(any())).thenAnswer(inv -> realPolicyConverter.toPolicyConfig(inv.getArgument(0)));
 
+        RoutingModelEligibilityHelper eligibilityHelper =
+                new RoutingModelEligibilityHelper(capabilityMapper, pricingResolver);
         service = new LlmRoutingManageService(
                 tenantAccess, userDirectory, activityRecorder, routingProperties,
                 policyMapper, profileMapper, serviceMapper, metadataService,
-                pricingResolver, new ModelCapabilityProfileResolver(new ModelCatalogRegistry()),
+                eligibilityHelper, new ModelCapabilityProfileResolver(new ModelCatalogRegistry()),
                 smartModelRouter, shadowCoordinator);
     }
 
@@ -367,6 +375,60 @@ class LlmRoutingManageServiceTest {
         badEffort.setReasoningEffort("extreme");
         ClientException badEffEx = assertThrows(ClientException.class, () -> service.simulate(1L, 10L, badEffort));
         assertEquals(LlmManageErrorCodeEnum.LLM_ROUTING_PARAM_INVALID.code(), badEffEx.getErrorCode());
+    }
+
+    @Test
+    void getPolicyExcludesNonChatServicesFromModelsAndPricePercentiles() {
+        TenantSnapshot std = tenant(10L, TenantPlanTier.STANDARD);
+        when(tenantAccess.requireMember(1L, 10L)).thenReturn(std);
+        when(policyMapper.selectOne(any())).thenReturn(null);
+
+        LlmServiceDO embed = LlmServiceDO.builder()
+                .serviceId(201L).tenantId(10L).name("embed-small").provider("openai").modelName("text-embedding-3-small").status(1).build();
+        LlmServiceDO lowChat = LlmServiceDO.builder()
+                .serviceId(202L).tenantId(10L).name("corp-base").provider("custom").modelName("corp-base-v1").status(1).build();
+        LlmServiceDO highChat = LlmServiceDO.builder()
+                .serviceId(203L).tenantId(10L).name("corp-alpha").provider("custom").modelName("corp-alpha-v1").status(1).build();
+        when(serviceMapper.selectList(any())).thenReturn(List.of(embed, lowChat, highChat));
+
+        LlmServiceCapabilityDO embedCap = new LlmServiceCapabilityDO();
+        embedCap.setServiceId(201L);
+        embedCap.setOperation(ModelOperation.EMBEDDINGS.name());
+        embedCap.setEnabled(1);
+        LlmServiceCapabilityDO chatCap1 = new LlmServiceCapabilityDO();
+        chatCap1.setServiceId(202L);
+        chatCap1.setOperation(ModelOperation.CHAT_COMPLETIONS.name());
+        chatCap1.setEnabled(1);
+        LlmServiceCapabilityDO chatCap2 = new LlmServiceCapabilityDO();
+        chatCap2.setServiceId(203L);
+        chatCap2.setOperation(ModelOperation.RESPONSES.name());
+        chatCap2.setEnabled(1);
+        when(capabilityMapper.selectList(any())).thenReturn(List.of(embedCap, chatCap1, chatCap2));
+        when(metadataService.tagsByServiceIds(any())).thenReturn(Map.of());
+        when(profileMapper.selectList(any())).thenReturn(List.of());
+        when(pricingResolver.resolveBatch(eq(10L), any(), any())).thenReturn(Map.of(
+                201L, new com.yonagi.verse.modules.usage.api.PricingSnapshot(
+                        1L, com.yonagi.verse.modules.usage.api.BillingMode.TOKEN, "CNY",
+                        com.yonagi.verse.modules.usage.api.PricePeriodType.BASE, null,
+                        new java.math.BigDecimal("1"), new java.math.BigDecimal("1"),
+                        new java.math.BigDecimal("1"), null, java.time.Instant.EPOCH, null),
+                202L, new com.yonagi.verse.modules.usage.api.PricingSnapshot(
+                        2L, com.yonagi.verse.modules.usage.api.BillingMode.TOKEN, "CNY",
+                        com.yonagi.verse.modules.usage.api.PricePeriodType.BASE, null,
+                        new java.math.BigDecimal("100"), new java.math.BigDecimal("100"),
+                        new java.math.BigDecimal("200"), null, java.time.Instant.EPOCH, null),
+                203L, new com.yonagi.verse.modules.usage.api.PricingSnapshot(
+                        3L, com.yonagi.verse.modules.usage.api.BillingMode.TOKEN, "CNY",
+                        com.yonagi.verse.modules.usage.api.PricePeriodType.BASE, null,
+                        new java.math.BigDecimal("300"), new java.math.BigDecimal("300"),
+                        new java.math.BigDecimal("600"), null, java.time.Instant.EPOCH, null)));
+
+        LlmRoutePolicyRespDTO view = service.getPolicy(1L, 10L);
+        assertEquals(2, view.getModels().size());
+        assertEquals(202L, view.getModels().get(0).getServiceId());
+        assertEquals(1, view.getModels().get(0).getEffectiveTier());
+        assertEquals(203L, view.getModels().get(1).getServiceId());
+        assertEquals(3, view.getModels().get(1).getEffectiveTier());
     }
 
     private TenantSnapshot tenant(Long id, TenantPlanTier tier) {

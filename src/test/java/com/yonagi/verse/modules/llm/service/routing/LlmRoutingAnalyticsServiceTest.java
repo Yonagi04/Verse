@@ -88,9 +88,11 @@ class LlmRoutingAnalyticsServiceTest {
         pricingResolver = mock(PricingResolver.class);
         profileResolver = mock(ModelCapabilityProfileResolver.class);
         routePolicyMapper = mock(LlmRoutePolicyMapper.class);
+        RoutingModelEligibilityHelper eligibilityHelper =
+                new RoutingModelEligibilityHelper(capabilityMapper, pricingResolver);
         service = new LlmRoutingAnalyticsService(
                 tenantAccess, usageAnalyticsPort, auditLogMapper, serviceMapper,
-                capabilityMapper, routeProfileMapper, metadataService, pricingResolver,
+                eligibilityHelper, routeProfileMapper, metadataService, pricingResolver,
                 profileResolver, routePolicyMapper);
     }
 
