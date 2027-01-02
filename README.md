@@ -205,6 +205,42 @@ curl http://localhost:8080/api/v1/openai/chat/completions \
   }'
 ```
 
+#### 智能路由零改造接入与 Prompt Cache 会话粘性
+
+标准版及以上团队租户可直接将 `model` 设为 `auto`（或 `auto:balanced` / `auto:cost` / `auto:quality` / `auto:speed` / 自定义路由组 `auto:<slug>`），零改造兼容 OpenAI 原生 `prompt_cache_key` 与 Responses `previous_response_id`：
+
+```bash
+# 1) Chat Completions：传入 prompt_cache_key 自动触发 Prompt Cache 感知动态粘性（非白名单上游自动剥离该字段）
+curl http://localhost:8080/api/v1/openai/chat/completions \
+  -H "Authorization: Bearer sk_your_verse_key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "auto",
+    "prompt_cache_key": "agent-session-001",
+    "messages": [
+      {"role": "system", "content": "You are a helpful coding assistant."},
+      {"role": "user", "content": "Explain Verse smart routing briefly."}
+    ]
+  }'
+
+# 2) Responses API：首轮自动记录 response.id -> 原模型强绑定（默认 TTL 12 小时，不受软粘性开关影响）；次轮严格锁回原模型
+curl http://localhost:8080/api/v1/openai/responses \
+  -H "Authorization: Bearer sk_your_verse_key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "auto",
+    "previous_response_id": "resp_replace_with_first_id",
+    "input": "Expand on the cost budget guard."
+  }'
+```
+
+- **会话标识优先级**：`previous_response_id`（仅 Responses）> `X-Verse-Session-Id` > `prompt_cache_key`，按租户 + API Key + 路由组 + 来源物理隔离。
+- **Responses 响应链异常指引**：
+  - `429 A000814`（`rate_limit_error`，携带动态 `Retry-After`）：原绑定模型触发限流冷却或分钟配额饱和，请按 `Retry-After` 秒数退避重试；
+  - `400 A000815`（映射不存在或已过期）/ `400 A000816`（原模型停用、移出自定义组、配置漂移、熔断或预算耗尽）：请移除 `previous_response_id` 重建新会话；
+  - `503 B000801`：响应链绑定存储暂不可用（Fail-Closed，绝不跨模型转发），请稍后重试。
+- **运维一键回退开关**：环境变量 `VERSE_LLM_ROUTING_STICKINESS_MODE` 默认 `DYNAMIC`，紧急可切换为 `STATIC` 秒级回退原静态粘性；`VERSE_LLM_ROUTING_RESPONSES_BINDING_ENABLED`（默认 `true`）与 `VERSE_LLM_ROUTING_RESPONSES_BINDING_TTL_SECONDS`（默认 `43200`）可独立控制 Responses 响应链强绑定。
+
 ## 构建、测试与质量门禁
 
 仓库已建立**单元测试与集成测试双轨分离**及完整的静态/安全检查体系：
