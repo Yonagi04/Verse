@@ -112,33 +112,92 @@ public class MultiObjectiveRouteScorer {
                                                   double stickinessBonus,
                                                   int minLatencySamples,
                                                   ComplexityTier minQualityTier) {
+        return scoreAndRankWithDetails(candidates, runtimeByServiceId, profileResolver, requestProfile,
+                assessment, weights, unpricedPolicy, stickyServiceId, stickinessBonus,
+                minLatencySamples, minQualityTier, null, null);
+    }
+
+    /**
+     * 对通过硬约束过滤的候选列表执行质量门槛与多目标评分排序（支持动态 Prompt Cache 预期命中 Token 与高延迟慢模型末位后置）。
+     *
+     * @param expectedStickyCachedTokens 动态模式下粘性模型的预期缓存命中 Token 数；
+     *                                   传入 {@code null} 时沿用传统静态 50% 命中估算（供 {@code STATIC} 回退模式与旧单测兼容）
+     * @param demoteServiceId            触发高延迟退避时需在质量门槛达标子集（规模 {@code >= 2}）内顺位后置为末位兜底的模型 ID（可空）
+     */
+    public ScoringOutcome scoreAndRankWithDetails(List<RouteCandidateDescriptor> candidates,
+                                                  Map<Long, CandidateRuntimeSnapshot> runtimeByServiceId,
+                                                  ModelCapabilityProfileResolver profileResolver,
+                                                  RequestProfile requestProfile,
+                                                  ComplexityAssessment assessment,
+                                                  RouteWeights weights,
+                                                  UnpricedModelPolicy unpricedPolicy,
+                                                  Long stickyServiceId,
+                                                  double stickinessBonus,
+                                                  int minLatencySamples,
+                                                  ComplexityTier minQualityTier,
+                                                  Long expectedStickyCachedTokens,
+                                                  Long demoteServiceId) {
+        return scoreAndRankWithDetails(
+                candidates, runtimeByServiceId, profileResolver, requestProfile, assessment,
+                weights, unpricedPolicy, minLatencySamples, minQualityTier,
+                new StickinessScoringContext(
+                        stickyServiceId, stickinessBonus, expectedStickyCachedTokens, demoteServiceId));
+    }
+
+    /**
+     * 对通过硬约束过滤的候选列表执行质量门槛与多目标评分排序（使用不可变 {@link StickinessScoringContext} 收拢粘性与退避参数）。
+     */
+    public ScoringOutcome scoreAndRankWithDetails(List<RouteCandidateDescriptor> candidates,
+                                                  Map<Long, CandidateRuntimeSnapshot> runtimeByServiceId,
+                                                  ModelCapabilityProfileResolver profileResolver,
+                                                  RequestProfile requestProfile,
+                                                  ComplexityAssessment assessment,
+                                                  RouteWeights weights,
+                                                  UnpricedModelPolicy unpricedPolicy,
+                                                  int minLatencySamples,
+                                                  ComplexityTier minQualityTier,
+                                                  StickinessScoringContext stickiness) {
         if (candidates == null || candidates.isEmpty()) {
             return new ScoringOutcome(List.of(), List.of());
         }
-        // 1. 分离两套成本：baseCosts（不含粘性折扣）专供画像启发式价格分位，scoringCosts（含粘性缓存折扣）用于成本打分。
+        QualityGateSelection gateSelection = selectQualityGate(
+                candidates, runtimeByServiceId, profileResolver, requestProfile, assessment, minQualityTier);
+        return scoreGatePassed(
+                gateSelection, requestProfile, assessment, weights, unpricedPolicy, minLatencySamples, stickiness);
+    }
+
+    /**
+     * Step 1 质量门槛预筛（零粘性依赖）：基于不含粘性折扣的基准价计算价格分位与三层能力画像，
+     * 产出同档质量门槛达标子集与 {@code BELOW_QUALITY_GATE} 淘汰明细，供动态粘性在同档子集内精准评估延迟退避。
+     */
+    public QualityGateSelection selectQualityGate(List<RouteCandidateDescriptor> candidates,
+                                                  Map<Long, CandidateRuntimeSnapshot> runtimeByServiceId,
+                                                  ModelCapabilityProfileResolver profileResolver,
+                                                  RequestProfile requestProfile,
+                                                  ComplexityAssessment assessment,
+                                                  ComplexityTier minQualityTier) {
+        ComplexityTier effectiveQualityTier = (minQualityTier != null
+                && minQualityTier.level() > assessment.tier().level())
+                ? minQualityTier : assessment.tier();
+        if (candidates == null || candidates.isEmpty()) {
+            return new QualityGateSelection(effectiveQualityTier, List.of(), List.of(), false);
+        }
+        // 1. 仅基于不含粘性折扣的基准价计算画像启发式价格分位，防止多轮粘性导致自我降档。
         Map<Long, Double> baseCosts = new HashMap<>(candidates.size());
-        Map<Long, Double> scoringCosts = new HashMap<>(candidates.size());
         List<Double> basePricedValues = new ArrayList<>();
         for (RouteCandidateDescriptor candidate : candidates) {
             CandidateRuntimeSnapshot runtime = runtimeFor(candidate.serviceId(), runtimeByServiceId);
-            Double baseCostFen = estimateCostFen(runtime.pricingSnapshot(), requestProfile, assessment.tier(), false);
+            Double baseCostFen = estimateCostFen(runtime.pricingSnapshot(), requestProfile, assessment.tier(), 0L);
             if (baseCostFen != null) {
                 baseCosts.put(candidate.serviceId(), baseCostFen);
                 basePricedValues.add(baseCostFen);
-            }
-            boolean isSticky = stickyServiceId != null && stickyServiceId.equals(candidate.serviceId());
-            Double scoringCostFen = isSticky
-                    ? estimateCostFen(runtime.pricingSnapshot(), requestProfile, assessment.tier(), true)
-                    : baseCostFen;
-            if (scoringCostFen != null) {
-                scoringCosts.put(candidate.serviceId(), scoringCostFen);
             }
         }
         basePricedValues.sort(Double::compareTo);
         Map<Long, Double> relativePriceRanks = computePricePercentiles(baseCosts, basePricedValues);
 
         // 2. 解析全部候选三层能力画像并计算当前任务领域有效能力分
-        List<EvaluatedEntry> evaluated = new ArrayList<>(candidates.size());
+        List<GatePassedCandidate> evaluated = new ArrayList<>(candidates.size());
         double maxEffectiveCapability = 0.0D;
         for (RouteCandidateDescriptor candidate : candidates) {
             ModelCapabilityProfile capProfile = profileResolver.resolve(
@@ -146,22 +205,19 @@ public class MultiObjectiveRouteScorer {
             double effectiveCap = capProfile.effectiveCapabilityScore(
                     assessment.domain(), candidate.hasTag(RequestFeatureExtractor.TAG_REASONING));
             maxEffectiveCapability = Math.max(maxEffectiveCapability, effectiveCap);
-            evaluated.add(new EvaluatedEntry(
+            evaluated.add(new GatePassedCandidate(
                     candidate,
                     runtimeFor(candidate.serviceId(), runtimeByServiceId),
                     capProfile,
                     effectiveCap,
-                    scoringCosts.get(candidate.serviceId())));
+                    baseCosts.get(candidate.serviceId())));
         }
 
-        // 3. Step 1: 质量门槛过滤（支持路由组最低能力档位保底；达标子集非空时优先，否则平滑放宽至 Top 10 分带）
-        ComplexityTier effectiveQualityTier = (minQualityTier != null
-                && minQualityTier.level() > assessment.tier().level())
-                ? minQualityTier : assessment.tier();
+        // 3. 质量门槛过滤（支持路由组最低能力档位保底；达标子集非空时优先，否则平滑放宽至 Top 10 分带）
         double threshold = effectiveQualityTier.qualityThreshold();
-        List<EvaluatedEntry> gatePassed = new ArrayList<>();
+        List<GatePassedCandidate> gatePassed = new ArrayList<>();
         List<HardConstraintFilter.RejectedCandidate> gateRejected = new ArrayList<>();
-        for (EvaluatedEntry entry : evaluated) {
+        for (GatePassedCandidate entry : evaluated) {
             if (entry.effectiveCapability() >= threshold) {
                 gatePassed.add(entry);
             }
@@ -170,7 +226,7 @@ public class MultiObjectiveRouteScorer {
         if (gatePassed.isEmpty()) {
             gateRelaxed = true;
             double relaxedFloor = maxEffectiveCapability - QUALITY_FALLBACK_BAND;
-            for (EvaluatedEntry entry : evaluated) {
+            for (GatePassedCandidate entry : evaluated) {
                 if (entry.effectiveCapability() >= relaxedFloor) {
                     gatePassed.add(entry);
                 } else {
@@ -180,7 +236,7 @@ public class MultiObjectiveRouteScorer {
                 }
             }
         } else {
-            for (EvaluatedEntry entry : evaluated) {
+            for (GatePassedCandidate entry : evaluated) {
                 if (entry.effectiveCapability() < threshold) {
                     gateRejected.add(new HardConstraintFilter.RejectedCandidate(
                             entry.candidate().serviceId(), entry.candidate().name(),
@@ -192,15 +248,56 @@ public class MultiObjectiveRouteScorer {
             gatePassed = evaluated;
             gateRejected.clear();
         }
+        return new QualityGateSelection(
+                effectiveQualityTier, List.copyOf(gatePassed), List.copyOf(gateRejected), gateRelaxed);
+    }
 
-        // 4. 在达标子集内计算未定价兜底成本、能力区间与对数成本/实时延迟边界
+    /**
+     * Step 2 多目标评分排序：在 {@link #selectQualityGate} 产出的同档达标子集内叠加粘性缓存折扣、
+     * 四维归一化得分、确定性排序及高延迟慢模型末位后置。
+     */
+    public ScoringOutcome scoreGatePassed(QualityGateSelection gateSelection,
+                                          RequestProfile requestProfile,
+                                          ComplexityAssessment assessment,
+                                          RouteWeights weights,
+                                          UnpricedModelPolicy unpricedPolicy,
+                                          int minLatencySamples,
+                                          StickinessScoringContext stickiness) {
+        if (gateSelection == null || gateSelection.passed().isEmpty()) {
+            return new ScoringOutcome(List.of(),
+                    gateSelection == null ? List.of() : gateSelection.gateRejected());
+        }
+        StickinessScoringContext ctx = stickiness == null ? StickinessScoringContext.NONE : stickiness;
+        Long stickyServiceId = ctx.stickyServiceId();
+        double stickinessBonus = ctx.stickinessBonus();
+        Long expectedStickyCachedTokens = ctx.expectedStickyCachedTokens();
+        Long demoteServiceId = ctx.demoteServiceId();
+        ComplexityTier effectiveQualityTier = gateSelection.effectiveQualityTier();
+        boolean gateRelaxed = gateSelection.gateRelaxed();
+
+        // 4. 在达标子集内叠加粘性缓存折扣，并计算未定价兜底成本、能力区间与对数成本/实时延迟边界
+        List<EvaluatedEntry> gatePassed = new ArrayList<>(gateSelection.passed().size());
         List<Double> subsetPriced = new ArrayList<>();
         double minRealLatency = Double.POSITIVE_INFINITY;
         double maxRealLatency = Double.NEGATIVE_INFINITY;
         int observedLatencyCount = 0;
         double minSubsetCap = Double.POSITIVE_INFINITY;
         double maxSubsetCap = Double.NEGATIVE_INFINITY;
-        for (EvaluatedEntry entry : gatePassed) {
+        for (GatePassedCandidate item : gateSelection.passed()) {
+            boolean isSticky = stickyServiceId != null && stickyServiceId.equals(item.candidate().serviceId());
+            Double scoringCostFen;
+            if (!isSticky) {
+                scoringCostFen = item.baseCostFen();
+            } else if (expectedStickyCachedTokens != null) {
+                scoringCostFen = estimateCostFen(
+                        item.runtime().pricingSnapshot(), requestProfile, assessment.tier(), expectedStickyCachedTokens);
+            } else {
+                scoringCostFen = estimateCostFen(item.runtime().pricingSnapshot(), requestProfile, assessment.tier(), true);
+            }
+            EvaluatedEntry entry = new EvaluatedEntry(
+                    item.candidate(), item.runtime(), item.profile(), item.effectiveCapability(), scoringCostFen);
+            gatePassed.add(entry);
+
             minSubsetCap = Math.min(minSubsetCap, entry.effectiveCapability());
             maxSubsetCap = Math.max(maxSubsetCap, entry.effectiveCapability());
             if (entry.rawCostFen() != null) {
@@ -298,7 +395,21 @@ public class MultiObjectiveRouteScorer {
 
         scored.sort(Comparator.comparingDouble(ScoredCandidate::totalScore).reversed()
                 .thenComparingLong(item -> item.candidate().serviceId()));
-        return new ScoringOutcome(List.copyOf(scored), List.copyOf(gateRejected));
+        // 高延迟退避后置：仅在质量门槛达标子集存在健康替代候选（size >= 2）时将原慢模型移至末位兜底，绝不击穿质量门槛。
+        if (demoteServiceId != null && scored.size() >= 2) {
+            int demoteIdx = -1;
+            for (int i = 0; i < scored.size(); i++) {
+                if (demoteServiceId.equals(scored.get(i).candidate().serviceId())) {
+                    demoteIdx = i;
+                    break;
+                }
+            }
+            if (demoteIdx >= 0 && demoteIdx < scored.size() - 1) {
+                ScoredCandidate demoted = scored.remove(demoteIdx);
+                scored.add(demoted);
+            }
+        }
+        return new ScoringOutcome(List.copyOf(scored), gateSelection.gateRejected());
     }
 
     private double computeCapabilityScore(double effectiveCapability,
@@ -318,13 +429,26 @@ public class MultiObjectiveRouteScorer {
     /**
      * 按请求特征与复杂度档位估算单次调用费用（CNY 分；未定价或非 CNY 返回 {@code null}）。
      *
-     * <p>供主路由打分与 Shadow Mode 同口径对比共同复用。</p>
+     * <p>供主路由静态回退模式与 Shadow Mode 同口径对比共同复用。</p>
      */
     public Double estimateCostFen(PricingSnapshot pricing,
                                   RequestProfile requestProfile,
                                   ComplexityTier tier,
                                   boolean stickyHit) {
-        if (pricing == null || !pricing.priced()) {
+        long cachedTokens = stickyHit && requestProfile != null && requestProfile.turnCount() >= 2
+                ? Math.round(requestProfile.estimatedInputTokens() * STICKY_CACHE_HIT_RATIO)
+                : 0L;
+        return estimateCostFen(pricing, requestProfile, tier, cachedTokens);
+    }
+
+    /**
+     * 按显式预期缓存命中 Token 数估算单次调用费用（CNY 分；未定价或非 CNY 返回 {@code null}）。
+     */
+    public Double estimateCostFen(PricingSnapshot pricing,
+                                  RequestProfile requestProfile,
+                                  ComplexityTier tier,
+                                  long expectedCachedTokens) {
+        if (pricing == null || !pricing.priced() || requestProfile == null || tier == null) {
             return null;
         }
         if (pricing.currency() != null && !CURRENCY_CNY.equalsIgnoreCase(pricing.currency())) {
@@ -348,8 +472,7 @@ public class MultiObjectiveRouteScorer {
         long outputTokens = requestProfile.requestedMaxOutputTokens() != null
                 ? Math.min(requestProfile.requestedMaxOutputTokens(), tier.estimatedOutputTokens() * 2L)
                 : tier.estimatedOutputTokens();
-        long cachedTokens = stickyHit && requestProfile.turnCount() >= 2
-                ? Math.round(inputTokens * STICKY_CACHE_HIT_RATIO) : 0L;
+        long cachedTokens = Math.max(0L, Math.min(inputTokens, expectedCachedTokens));
         long missTokens = Math.max(0L, inputTokens - cachedTokens);
 
         BigDecimal total = BigDecimal.valueOf(missTokens).multiply(missPrice)
@@ -361,11 +484,9 @@ public class MultiObjectiveRouteScorer {
     }
 
     private double observedLatencyMs(CandidateRuntimeSnapshot runtime, boolean stream, int minSamples) {
-        if (runtime.sampleCount() < Math.max(1, minSamples)) {
-            return 0.0D;
-        }
-        double ttft = finitePositive(runtime.ewmaTtftMs());
-        double e2e = finitePositive(runtime.ewmaE2eMs());
+        int threshold = Math.max(1, minSamples);
+        double ttft = runtime.ttftSampleCount() >= threshold ? finitePositive(runtime.ewmaTtftMs()) : 0.0D;
+        double e2e = runtime.sampleCount() >= threshold ? finitePositive(runtime.ewmaE2eMs()) : 0.0D;
         if (ttft > 0.0D && e2e > 0.0D) {
             return stream ? (0.70D * ttft + 0.30D * e2e) : (0.70D * e2e + 0.30D * ttft);
         }
@@ -429,6 +550,73 @@ public class MultiObjectiveRouteScorer {
             ModelCapabilityProfile profile,
             double effectiveCapability,
             Double rawCostFen) {
+    }
+
+    /** 评分阶段的会话粘性与高延迟退避参数对象（收拢离散同类型位置参数，防止误传）。 */
+    public record StickinessScoringContext(
+            /** 当前会话粘性命中的模型服务 ID（可空）。 */
+            Long stickyServiceId,
+            /** 命中粘性时的加分（约束至 0.0~0.5）。 */
+            double stickinessBonus,
+            /** 动态模式下粘性模型的预期缓存命中 Token 数；为空时沿用传统静态 50% 命中估算。 */
+            Long expectedStickyCachedTokens,
+            /** 触发高延迟退避时需在质量门槛达标子集（规模 {@code >= 2}）内顺位后置为末位兜底的模型 ID（可空）。 */
+            Long demoteServiceId
+    ) {
+        /** 无粘性与无退避后置的默认空上下文。 */
+        public static final StickinessScoringContext NONE = new StickinessScoringContext(null, 0.0D, null, null);
+    }
+
+    /** 通过质量门槛预筛的单个同档候选及其基准成本与能力画像快照。 */
+    public record GatePassedCandidate(
+            /** 候选模型静态视图。 */
+            RouteCandidateDescriptor candidate,
+            /** 候选实时运行态快照。 */
+            CandidateRuntimeSnapshot runtime,
+            /** 融合后的三层能力画像。 */
+            ModelCapabilityProfile profile,
+            /** 任务领域有效能力分（0~100）。 */
+            double effectiveCapability,
+            /** 不含粘性折扣的基准估算费用（CNY 分；未定价为空）。 */
+            Double baseCostFen
+    ) {
+    }
+
+    /** 质量门槛预筛结果（零粘性依赖，供动态粘性仅在同档达标子集内计算中位延迟与退避）。 */
+    public record QualityGateSelection(
+            /** 生效质量档位（已结合路由组最低能力档位保底）。 */
+            ComplexityTier effectiveQualityTier,
+            /** 通过质量门槛的同档候选快照列表。 */
+            List<GatePassedCandidate> passed,
+            /** 未通过质量门槛被淘汰的候选记录（原因码 {@link #REASON_BELOW_QUALITY_GATE}）。 */
+            List<HardConstraintFilter.RejectedCandidate> gateRejected,
+            /** 是否触发了 Top 10 分带质量门槛放宽。 */
+            boolean gateRelaxed
+    ) {
+        /** 返回通过质量门槛的候选描述列表（保持原序）。 */
+        public List<RouteCandidateDescriptor> passedDescriptors() {
+            if (passed == null || passed.isEmpty()) {
+                return List.of();
+            }
+            List<RouteCandidateDescriptor> descriptors = new ArrayList<>(passed.size());
+            for (GatePassedCandidate item : passed) {
+                descriptors.add(item.candidate());
+            }
+            return List.copyOf(descriptors);
+        }
+
+        /** 判断指定服务 ID 是否位于质量门槛达标子集内。 */
+        public boolean containsServiceId(Long serviceId) {
+            if (serviceId == null || passed == null || passed.isEmpty()) {
+                return false;
+            }
+            for (GatePassedCandidate item : passed) {
+                if (serviceId.equals(item.candidate().serviceId())) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     /** 评分排序完整输出（含入选排序列表与被质量门槛淘汰的诊断记录）。 */

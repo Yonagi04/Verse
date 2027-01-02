@@ -320,6 +320,59 @@ class ProfileResolverAndScorerTest {
                         && MultiObjectiveRouteScorer.REASON_BELOW_QUALITY_GATE.equals(r.reason())));
     }
 
+    @Test
+    void dynamicCachedTokensRewardSingleTurnToolLoopAndDemoteMovesSlowStickyToBackWithinQualityGate() {
+        // 1. 单 user 多轮工具循环（turnCount=1，但 expectedStickyCachedTokens=15000）应获得真实缓存成本折价
+        RequestProfile toolLoop = new RequestProfile(
+                ModelOperation.CHAT_COMPLETIONS, false, Set.of("model", "messages"), Set.of("role", "content"),
+                Set.of("user", "assistant", "tool"), RequestProfile.ToolChoiceKind.ABSENT,
+                false, false, false, false, false, true, false, Set.of(),
+                20_000L, null, 1, 500, 2, 40, 0, false,
+                RequestProfile.ChatProtocolFacts.EMPTY, "",
+                18_000L, "pck-agent", false, null, false);
+        ComplexityAssessment l3 = new ComplexityAssessment(ComplexityTier.L3_COMPLEX, TaskDomain.CODING, 75, 0.9D, false);
+
+        RouteCandidateDescriptor modelA = descriptor(10L, "model-a", "anthropic", "claude-sonnet-4",
+                Set.of(), 3, 88, 88, 90, 0);
+        RouteCandidateDescriptor modelB = descriptor(20L, "model-b", "openai", "gpt-4o",
+                Set.of(), 3, 88, 88, 90, 0);
+        PricingSnapshot discountedA = new PricingSnapshot(1L, BillingMode.TOKEN, "CNY", PricePeriodType.BASE, null,
+                new BigDecimal("100"), new BigDecimal("10"), new BigDecimal("200"), null, Instant.EPOCH, null);
+        PricingSnapshot cheaperMissB = new PricingSnapshot(2L, BillingMode.TOKEN, "CNY", PricePeriodType.BASE, null,
+                new BigDecimal("80"), new BigDecimal("80"), new BigDecimal("200"), null, Instant.EPOCH, null);
+        Map<Long, CandidateRuntimeSnapshot> runtime = Map.of(
+                10L, CandidateRuntimeSnapshot.healthyDefault(10L, discountedA),
+                20L, CandidateRuntimeSnapshot.healthyDefault(20L, cheaperMissB)
+        );
+
+        // 动态预期缓存命中 15000 tokens 使原本未命中更贵的 modelA 综合成本反超 modelB
+        MultiObjectiveRouteScorer.ScoringOutcome dynamicSticky = scorer.scoreAndRankWithDetails(
+                List.of(modelA, modelB), runtime, profileResolver,
+                toolLoop, l3, RouteStrategy.COST_FIRST.defaultWeights(),
+                UnpricedModelPolicy.MEDIAN_FALLBACK, 10L, 0.16D, 3, null, 15_300L, null);
+        assertEquals(10L, dynamicSticky.ranked().getFirst().candidate().serviceId());
+        assertTrue(dynamicSticky.ranked().getFirst().estimatedCostFen() < dynamicSticky.ranked().get(1).estimatedCostFen());
+
+        // 2. 高延迟退避 demoteServiceId=20L：即使 20L 在 COST_FIRST 下得分最高，在达标子集 >= 2 时必须顺位后置为末位兜底
+        MultiObjectiveRouteScorer.ScoringOutcome demoted = scorer.scoreAndRankWithDetails(
+                List.of(modelA, modelB), runtime, profileResolver,
+                toolLoop, l3, RouteStrategy.COST_FIRST.defaultWeights(),
+                UnpricedModelPolicy.MEDIAN_FALLBACK, null, 0.0D, 3, null, null, 20L);
+        assertEquals(2, demoted.ranked().size());
+        assertEquals(10L, demoted.ranked().getFirst().candidate().serviceId());
+        assertEquals(20L, demoted.ranked().getLast().candidate().serviceId());
+
+        // 3. 质量门槛仅剩唯一达标模型时，demoteServiceId 仍保留在首位，绝不击穿质量门槛
+        RouteCandidateDescriptor weakMini = descriptor(30L, "weak-mini", "openai", "gpt-4o-mini",
+                Set.of(), 1, 60, 60, 60, 0);
+        MultiObjectiveRouteScorer.ScoringOutcome onlyQualified = scorer.scoreAndRankWithDetails(
+                List.of(modelB, weakMini), runtime, profileResolver,
+                toolLoop, l3, RouteStrategy.COST_FIRST.defaultWeights(),
+                UnpricedModelPolicy.MEDIAN_FALLBACK, null, 0.0D, 3, null, null, 20L);
+        assertEquals(1, onlyQualified.ranked().size());
+        assertEquals(20L, onlyQualified.ranked().getFirst().candidate().serviceId());
+    }
+
     private RouteCandidateDescriptor descriptor(Long id, String name, String provider, String modelName,
                                                 Set<String> tags, Integer tier, Integer gen, Integer reas,
                                                 Integer code, int boost) {
