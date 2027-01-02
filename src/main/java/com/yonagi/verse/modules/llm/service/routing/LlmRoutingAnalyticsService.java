@@ -25,7 +25,6 @@ import com.yonagi.verse.modules.usage.api.BillingMode;
 import com.yonagi.verse.modules.usage.api.PricingSnapshot;
 import com.yonagi.verse.modules.usage.api.RoutingUsageAnalyticsPort;
 import lombok.RequiredArgsConstructor;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -67,13 +66,7 @@ public class LlmRoutingAnalyticsService {
     private final LlmMetadataService metadataService;
     private final PricingResolver pricingResolver;
     private final ModelCapabilityProfileResolver profileResolver;
-    private LlmRoutePolicyMapper routePolicyMapper;
-
-    /** 可选注入路由策略 Mapper，用于按路由别名补全自定义路由组展示名与启停状态（兼容既有 9 参单测构造器）。 */
-    @Autowired(required = false)
-    public void setRoutePolicyMapper(LlmRoutePolicyMapper routePolicyMapper) {
-        this.routePolicyMapper = routePolicyMapper;
-    }
+    private final LlmRoutePolicyMapper routePolicyMapper;
 
     /**
      * 查询当前租户指定时间窗内的智能路由效果与参考旗舰省费分析。
@@ -333,7 +326,7 @@ public class LlmRoutingAnalyticsService {
 
     private Map<String, LlmRoutePolicyDO> loadTenantPoliciesLookup(
             Long tenantId, List<RoutingUsageAnalyticsPort.RouteAliasRow> aliasRows) {
-        if (routePolicyMapper == null || aliasRows == null || aliasRows.isEmpty()) {
+        if (aliasRows == null || aliasRows.isEmpty()) {
             return Map.of();
         }
         List<LlmRoutePolicyDO> rows = routePolicyMapper.selectList(

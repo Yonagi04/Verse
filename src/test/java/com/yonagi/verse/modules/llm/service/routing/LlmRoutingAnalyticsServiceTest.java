@@ -5,9 +5,11 @@ import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfile;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfileResolver;
+import com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceCapabilityDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmAuditLogMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceRouteProfileMapper;
@@ -71,6 +73,7 @@ class LlmRoutingAnalyticsServiceTest {
     private LlmMetadataService metadataService;
     private PricingResolver pricingResolver;
     private ModelCapabilityProfileResolver profileResolver;
+    private LlmRoutePolicyMapper routePolicyMapper;
     private LlmRoutingAnalyticsService service;
 
     @BeforeEach
@@ -84,9 +87,11 @@ class LlmRoutingAnalyticsServiceTest {
         metadataService = mock(LlmMetadataService.class);
         pricingResolver = mock(PricingResolver.class);
         profileResolver = mock(ModelCapabilityProfileResolver.class);
+        routePolicyMapper = mock(LlmRoutePolicyMapper.class);
         service = new LlmRoutingAnalyticsService(
                 tenantAccess, usageAnalyticsPort, auditLogMapper, serviceMapper,
-                capabilityMapper, routeProfileMapper, metadataService, pricingResolver, profileResolver);
+                capabilityMapper, routeProfileMapper, metadataService, pricingResolver,
+                profileResolver, routePolicyMapper);
     }
 
     @Test
@@ -400,10 +405,6 @@ class LlmRoutingAnalyticsServiceTest {
 
     @Test
     void routeAliasDrillDownEnrichesGroupStatusesAndComputesPerAliasSavings() {
-        com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper policyMapper =
-                mock(com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper.class);
-        service.setRoutePolicyMapper(policyMapper);
-
         UserContext ctx = new UserContext().setUserId(11L).setCurrentTenantId(200L);
         when(tenantAccess.requireMember(11L, 200L)).thenReturn(snapshot(200L, TenantPlanTier.STANDARD, 1));
 
@@ -429,12 +430,11 @@ class LlmRoutingAnalyticsServiceTest {
                 eq(200L), eq(null), eq(null), eq(null), eq("auto:coding"), any(), eq(to)))
                 .thenReturn(List.of());
 
-        com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO codingPolicy =
-                new com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO();
+        LlmRoutePolicyDO codingPolicy = new LlmRoutePolicyDO();
         codingPolicy.setRouteAlias("auto:coding");
         codingPolicy.setDisplayName("研发代码旗舰池");
         codingPolicy.setEnabled(1);
-        when(policyMapper.selectList(any())).thenReturn(List.of(codingPolicy));
+        when(routePolicyMapper.selectList(any())).thenReturn(List.of(codingPolicy));
 
         LlmServiceDO flagship = serviceEntity(501L, "claude-opus", "anthropic");
         when(serviceMapper.selectList(any())).thenReturn(List.of(flagship));
