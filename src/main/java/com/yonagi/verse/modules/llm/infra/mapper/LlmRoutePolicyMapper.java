@@ -15,13 +15,13 @@ import java.util.List;
 public interface LlmRoutePolicyMapper extends BaseMapper<LlmRoutePolicyDO> {
 
     /**
-     * 通过覆盖索引查询已启用影子模式的租户 ID 列表（仅统计默认 auto 策略行，有界供内存快照刷新使用）。
+     * 通过覆盖索引查询已启用影子模式的租户 ID 列表（仅统计总开关与默认 auto 组同时开启的默认策略行，有界供内存快照刷新使用）。
      *
      * @param limit 返回上限
      * @return 租户业务 ID 列表
      */
     @Select("SELECT tenant_id FROM t_llm_route_policy "
-            + "WHERE enabled = 1 AND shadow_mode_enabled = 1 AND route_alias = 'auto' "
+            + "WHERE enabled = 1 AND default_group_enabled = 1 AND shadow_mode_enabled = 1 AND route_alias = 'auto' "
             + "ORDER BY tenant_id ASC LIMIT #{limit}")
     List<Long> selectShadowEnabledTenantIds(@Param("limit") int limit);
 

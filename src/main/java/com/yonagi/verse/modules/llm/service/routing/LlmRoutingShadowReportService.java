@@ -79,7 +79,7 @@ public class LlmRoutingShadowReportService {
         RoutePolicyConfig policy = smartModelRouter.resolvePolicy(tenantId);
         boolean routingEnabled = properties.isEnabled() && policy.enabled();
         dto.setRoutingEnabled(routingEnabled);
-        dto.setShadowModeEnabled(routingEnabled && policy.shadowModeEnabled());
+        dto.setShadowModeEnabled(routingEnabled && policy.defaultGroupEnabled() && policy.shadowModeEnabled());
 
         LlmRoutingShadowStatsStore.ShadowWindowSnapshot snapshot = statsStore.readWindow(tenantId, days);
         dto.setDegraded(snapshot.degraded());

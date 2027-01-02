@@ -18,7 +18,7 @@ public class LlmRouteShadowReportRespDTO {
     /** 当前租户智能路由总开关是否处于开启状态。 */
     private Boolean routingEnabled;
 
-    /** 当前影子评估模式是否正在生效（entitled && routingEnabled && policy.shadowModeEnabled）。 */
+    /** 当前影子评估模式是否正在生效（entitled && routingEnabled && policy.defaultGroupEnabled && policy.shadowModeEnabled）。 */
     private Boolean shadowModeEnabled;
 
     /** 当前平台配置的影子采样率（0~1）。 */

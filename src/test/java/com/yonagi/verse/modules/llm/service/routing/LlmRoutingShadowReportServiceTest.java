@@ -140,6 +140,23 @@ class LlmRoutingShadowReportServiceTest {
     }
 
     @Test
+    void reportsShadowModeInactiveWhenDefaultGroupIsDisabled() {
+        when(tenantAccess.requireMember(1L, 206L)).thenReturn(snapshot(206L, TenantPlanTier.STANDARD));
+        when(smartModelRouter.resolvePolicy(206L)).thenReturn(new RoutePolicyConfig(
+                1L, "auto", null, null,
+                true, false, RouteStrategy.BALANCED, null, null,
+                true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK,
+                true, 2L, true));
+        when(statsStore.readWindow(206L, 7)).thenReturn(new ShadowWindowSnapshot(List.of(), false));
+
+        LlmRouteShadowReportRespDTO resp = service.getShadowReport(1L, 206L, 7);
+
+        assertTrue(resp.getEntitled());
+        assertTrue(resp.getRoutingEnabled());
+        assertFalse(resp.getShadowModeEnabled());
+    }
+
+    @Test
     void resetRejectsFreeTenantWithoutTouchingRedis() {
         when(tenantAccess.lockActiveTenantForShare(300L)).thenReturn(snapshot(300L, TenantPlanTier.FREE));
         when(userDirectory.lockActiveUserForShare(9L))
