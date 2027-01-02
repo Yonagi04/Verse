@@ -34,7 +34,7 @@ public class LlmRoutingReadAdapter implements LlmRoutingReadPort {
 
     private final LlmRoutingProperties properties;
     private final TenantAccessPort tenantAccess;
-    private final SmartModelRouter smartModelRouter;
+    private final RoutePolicyResolver policyResolver;
     private final RouteCandidateCacheReader cacheReader;
     private final LlmServiceMapper serviceMapper;
 
@@ -79,8 +79,8 @@ public class LlmRoutingReadAdapter implements LlmRoutingReadPort {
             return displayNameForAlias(normalized);
         }
         if (tenantId != null) {
-            SmartModelRouter.TenantPoliciesSnapshot snapshot = loadPoliciesWithFallback(tenantId);
-            SmartModelRouter.ResolvedCustomGroup group = snapshot.customGroupsByAlias().get(normalized);
+            RoutePolicyResolver.TenantPoliciesSnapshot snapshot = loadPoliciesWithFallback(tenantId);
+            RoutePolicyResolver.ResolvedCustomGroup group = snapshot.customGroupsByAlias().get(normalized);
             if (group != null && group.policy() != null
                     && group.policy().displayName() != null && !group.policy().displayName().isBlank()) {
                 return "智能路由 · " + group.policy().displayName().trim();
@@ -99,7 +99,7 @@ public class LlmRoutingReadAdapter implements LlmRoutingReadPort {
         if (!entitlement.smartRoutingEnabled()) {
             return List.of();
         }
-        SmartModelRouter.TenantPoliciesSnapshot snapshot = loadPoliciesWithFallback(tenantId);
+        RoutePolicyResolver.TenantPoliciesSnapshot snapshot = loadPoliciesWithFallback(tenantId);
         RoutePolicyConfig defaultPolicy = snapshot.defaultPolicy();
         // 第二级租户智能路由总开关关闭时，默认 auto 组与所有自定义命名路由组一律不可用。
         if (!defaultPolicy.enabled()) {
@@ -184,7 +184,7 @@ public class LlmRoutingReadAdapter implements LlmRoutingReadPort {
         }
 
         // 自定义命名路由组使用显式模型池，不受全局 participateInAuto=0 限制。
-        for (SmartModelRouter.ResolvedCustomGroup group : snapshot.customGroupsByAlias().values()) {
+        for (RoutePolicyResolver.ResolvedCustomGroup group : snapshot.customGroupsByAlias().values()) {
             RoutePolicyConfig cfg = group.policy();
             if (cfg == null || !cfg.enabled() || group.memberServiceIds().isEmpty()) {
                 continue;
@@ -219,13 +219,13 @@ public class LlmRoutingReadAdapter implements LlmRoutingReadPort {
         return List.copyOf(options);
     }
 
-    private SmartModelRouter.TenantPoliciesSnapshot loadPoliciesWithFallback(Long tenantId) {
-        SmartModelRouter.TenantPoliciesSnapshot snapshot = smartModelRouter.loadTenantPolicies(tenantId);
+    private RoutePolicyResolver.TenantPoliciesSnapshot loadPoliciesWithFallback(Long tenantId) {
+        RoutePolicyResolver.TenantPoliciesSnapshot snapshot = policyResolver.loadTenantPolicies(tenantId);
         if (snapshot != null) {
             return snapshot;
         }
-        RoutePolicyConfig fallback = smartModelRouter.resolvePolicy(tenantId);
-        return new SmartModelRouter.TenantPoliciesSnapshot(
+        RoutePolicyConfig fallback = policyResolver.resolvePolicy(tenantId);
+        return new RoutePolicyResolver.TenantPoliciesSnapshot(
                 fallback == null ? RoutePolicyConfig.defaultConfig(false) : fallback,
                 Map.of());
     }

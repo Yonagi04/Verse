@@ -29,7 +29,7 @@ class LlmRoutingReadAdapterTest {
 
     private LlmRoutingProperties properties;
     private TenantAccessPort tenantAccess;
-    private SmartModelRouter smartModelRouter;
+    private RoutePolicyResolver policyResolver;
     private RouteCandidateCacheReader cacheReader;
     private LlmServiceMapper serviceMapper;
     private LlmRoutingReadAdapter adapter;
@@ -38,17 +38,17 @@ class LlmRoutingReadAdapterTest {
     void setUp() {
         properties = new LlmRoutingProperties();
         tenantAccess = mock(TenantAccessPort.class);
-        smartModelRouter = mock(SmartModelRouter.class);
+        policyResolver = mock(RoutePolicyResolver.class);
         cacheReader = mock(RouteCandidateCacheReader.class);
         serviceMapper = mock(LlmServiceMapper.class);
-        adapter = new LlmRoutingReadAdapter(properties, tenantAccess, smartModelRouter, cacheReader, serviceMapper);
+        adapter = new LlmRoutingReadAdapter(properties, tenantAccess, policyResolver, cacheReader, serviceMapper);
     }
 
     @Test
     void aggregatesUnionCapabilitiesWhileFilteringNonCallableOptedOutAndDisallowedProtocols() {
         Long tenantId = 200L;
         when(tenantAccess.requireActiveTenant(tenantId)).thenReturn(snapshot(tenantId, TenantPlanTier.STANDARD));
-        when(smartModelRouter.resolvePolicy(tenantId)).thenReturn(new RoutePolicyConfig(
+        when(policyResolver.resolvePolicy(tenantId)).thenReturn(new RoutePolicyConfig(
                 true, RouteStrategy.COST_FIRST, null, true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK, false, 1L, true));
 
         // 1. 合格候选 A：OpenAI，temperature=[0.2, 2.0]，无 topP，maxTokens=4096，context=64000，system=false
@@ -108,7 +108,7 @@ class LlmRoutingReadAdapterTest {
 
         // 2. 策略关闭返回空
         when(tenantAccess.requireActiveTenant(tenantId)).thenReturn(snapshot(tenantId, TenantPlanTier.STANDARD));
-        when(smartModelRouter.resolvePolicy(tenantId)).thenReturn(RoutePolicyConfig.defaultConfig(false));
+        when(policyResolver.resolvePolicy(tenantId)).thenReturn(RoutePolicyConfig.defaultConfig(false));
         assertTrue(adapter.availablePlaygroundAutoOptions(tenantId).isEmpty());
 
         // 3. 全局开关关闭返回空
@@ -153,9 +153,9 @@ class LlmRoutingReadAdapterTest {
                 2L, "auto:coding", "研发代码旗舰池", "仅限旗舰模型",
                 true, true, RouteStrategy.QUALITY_FIRST, null, null,
                 true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK, false, 1L, true);
-        SmartModelRouter.TenantPoliciesSnapshot snap = new SmartModelRouter.TenantPoliciesSnapshot(
-                defaultOff, java.util.Map.of("auto:coding", new SmartModelRouter.ResolvedCustomGroup(codingGroup, java.util.Set.of(301L))));
-        when(smartModelRouter.loadTenantPolicies(tenantId)).thenReturn(snap);
+        RoutePolicyResolver.TenantPoliciesSnapshot snap = new RoutePolicyResolver.TenantPoliciesSnapshot(
+                defaultOff, java.util.Map.of("auto:coding", new RoutePolicyResolver.ResolvedCustomGroup(codingGroup, java.util.Set.of(301L))));
+        when(policyResolver.loadTenantPolicies(tenantId)).thenReturn(snap);
 
         // 默认 auto 组关闭不影响已启用自定义组，且旗舰模型 participateInAuto=false 仍可进入 auto:coding
         List<VirtualRouteModelOption> options = adapter.availablePlaygroundAutoOptions(tenantId);
@@ -172,8 +172,8 @@ class LlmRoutingReadAdapterTest {
                 1L, "auto", "默认路由组", null,
                 false, true, RouteStrategy.BALANCED, null, null,
                 true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK, false, 1L, true);
-        when(smartModelRouter.loadTenantPolicies(tenantId)).thenReturn(new SmartModelRouter.TenantPoliciesSnapshot(
-                masterOff, java.util.Map.of("auto:coding", new SmartModelRouter.ResolvedCustomGroup(codingGroup, java.util.Set.of(301L)))));
+        when(policyResolver.loadTenantPolicies(tenantId)).thenReturn(new RoutePolicyResolver.TenantPoliciesSnapshot(
+                masterOff, java.util.Map.of("auto:coding", new RoutePolicyResolver.ResolvedCustomGroup(codingGroup, java.util.Set.of(301L)))));
         assertTrue(adapter.availablePlaygroundAutoOptions(tenantId).isEmpty());
     }
 

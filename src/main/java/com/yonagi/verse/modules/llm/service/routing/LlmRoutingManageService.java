@@ -97,6 +97,7 @@ public class LlmRoutingManageService {
     private final LlmMetadataService metadataService;
     private final RoutingModelEligibilityHelper eligibilityHelper;
     private final ModelCapabilityProfileResolver profileResolver;
+    private final RoutePolicyResolver policyResolver;
     private final SmartModelRouter smartModelRouter;
     private final LlmRoutingShadowCoordinator shadowCoordinator;
 
@@ -293,7 +294,7 @@ public class LlmRoutingManageService {
 
     private LlmRoutePolicyRespDTO buildPolicyResp(TenantSnapshot tenant, LlmRoutePolicyDO row) {
         boolean entitled = tenant.entitlement().smartRoutingEnabled();
-        RoutePolicyConfig effectiveConfig = smartModelRouter.toPolicyConfig(row);
+        RoutePolicyConfig effectiveConfig = policyResolver.toPolicyConfig(row);
         RouteWeights effectiveWeights = effectiveConfig.resolveWeights(effectiveConfig.defaultStrategy(), false);
 
         LlmRoutePolicyRespDTO dto = new LlmRoutePolicyRespDTO();
@@ -718,7 +719,7 @@ public class LlmRoutingManageService {
         if (raw == null || raw.isBlank()) {
             return null;
         }
-        ComplexityTier tier = SmartModelRouter.parseMinQualityTierOrNull(raw);
+        ComplexityTier tier = RoutePolicyResolver.parseMinQualityTierOrNull(raw);
         if (tier == null) {
             throw new ClientException("最低能力档位保底仅支持留空、L2_MODERATE 或 L3_COMPLEX",
                     LlmManageErrorCodeEnum.LLM_ROUTING_PARAM_INVALID);

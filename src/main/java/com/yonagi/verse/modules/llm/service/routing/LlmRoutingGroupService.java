@@ -90,7 +90,7 @@ public class LlmRoutingGroupService {
     private final LlmMetadataService metadataService;
     private final RoutingModelEligibilityHelper eligibilityHelper;
     private final ModelCapabilityProfileResolver profileResolver;
-    private final SmartModelRouter smartModelRouter;
+    private final RoutePolicyResolver policyResolver;
 
     /**
      * 查询当前租户全部自定义命名路由组列表及套餐配额概览（全成员可读；实时诊断失效模型状态）。
@@ -115,7 +115,7 @@ public class LlmRoutingGroupService {
         }
         customRows.sort(Comparator.comparing(LlmRoutePolicyDO::getRouteAlias, Comparator.nullsLast(String::compareTo)));
 
-        RoutePolicyConfig defaultConfig = smartModelRouter.toPolicyConfig(defaultRow);
+        RoutePolicyConfig defaultConfig = policyResolver.toPolicyConfig(defaultRow);
         List<LlmRouteGroupItemRespDTO> groupViews = assembleGroupViews(tenantId, customRows);
 
         LlmRouteGroupListRespDTO resp = new LlmRouteGroupListRespDTO();
@@ -451,7 +451,7 @@ public class LlmRoutingGroupService {
 
         List<LlmRouteGroupItemRespDTO> result = new ArrayList<>(rows.size());
         for (LlmRoutePolicyDO row : rows) {
-            RoutePolicyConfig cfg = smartModelRouter.toPolicyConfig(row);
+            RoutePolicyConfig cfg = policyResolver.toPolicyConfig(row);
             RouteWeights effectiveWeights = cfg.resolveWeights(cfg.defaultStrategy(), false);
             LlmRouteGroupItemRespDTO dto = new LlmRouteGroupItemRespDTO();
             dto.setPolicyId(row.getPolicyId());
@@ -715,7 +715,7 @@ public class LlmRoutingGroupService {
         if (raw == null || raw.isBlank()) {
             return null;
         }
-        ComplexityTier tier = SmartModelRouter.parseMinQualityTierOrNull(raw);
+        ComplexityTier tier = RoutePolicyResolver.parseMinQualityTierOrNull(raw);
         if (tier == null) {
             throw new ClientException("最低能力档位保底仅支持留空、L2_MODERATE 或 L3_COMPLEX",
                     LlmManageErrorCodeEnum.LLM_ROUTING_PARAM_INVALID);

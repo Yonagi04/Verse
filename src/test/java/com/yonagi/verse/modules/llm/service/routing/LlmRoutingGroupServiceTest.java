@@ -77,7 +77,7 @@ class LlmRoutingGroupServiceTest {
     private LlmServiceRouteProfileMapper profileMapper;
     private LlmMetadataService metadataService;
     private PricingResolver pricingResolver;
-    private SmartModelRouter smartModelRouter;
+    private RoutePolicyResolver policyResolver;
     private LlmRoutingGroupService service;
 
     @BeforeAll
@@ -102,43 +102,16 @@ class LlmRoutingGroupServiceTest {
         profileMapper = mock(LlmServiceRouteProfileMapper.class);
         metadataService = mock(LlmMetadataService.class);
         pricingResolver = mock(PricingResolver.class);
-        smartModelRouter = mock(SmartModelRouter.class);
+        policyResolver = new RoutePolicyResolver(routingProperties, null);
         when(capabilityMapper.selectList(any())).thenReturn(List.of());
         when(pricingResolver.resolveBatch(any(), anyCollection(), any())).thenReturn(Map.of());
-        when(smartModelRouter.toPolicyConfig(any())).thenAnswer(inv -> {
-            LlmRoutePolicyDO row = inv.getArgument(0);
-            if (row == null) {
-                return com.yonagi.verse.modules.llm.domain.routing.RoutePolicyConfig.defaultConfig(true);
-            }
-            com.yonagi.verse.modules.llm.domain.routing.RouteStrategy st =
-                    com.yonagi.verse.modules.llm.domain.routing.RouteStrategy.parseOrNull(row.getDefaultStrategy());
-            com.yonagi.verse.modules.llm.domain.routing.ComplexityTier floor = row.getMinQualityTier() == null
-                    ? null : com.yonagi.verse.modules.llm.domain.routing.ComplexityTier.valueOf(row.getMinQualityTier());
-            return new com.yonagi.verse.modules.llm.domain.routing.RoutePolicyConfig(
-                    row.getPolicyId(),
-                    row.getRouteAlias() == null ? "auto" : row.getRouteAlias(),
-                    row.getDisplayName(),
-                    row.getDescription(),
-                    Integer.valueOf(1).equals(row.getEnabled()),
-                    !Integer.valueOf(0).equals(row.getDefaultGroupEnabled()),
-                    st == null ? com.yonagi.verse.modules.llm.domain.routing.RouteStrategy.BALANCED : st,
-                    floor,
-                    null,
-                    Integer.valueOf(1).equals(row.getSessionStickinessEnabled()),
-                    row.getStickinessTtlSeconds() == null ? 1800 : row.getStickinessTtlSeconds(),
-                    row.getMaxFailoverAttempts() == null ? 3 : row.getMaxFailoverAttempts(),
-                    com.yonagi.verse.modules.llm.domain.routing.UnpricedModelPolicy.MEDIAN_FALLBACK,
-                    false,
-                    row.getVersion() == null ? 0L : row.getVersion(),
-                    true);
-        });
         ModelCapabilityProfileResolver profileResolver = new ModelCapabilityProfileResolver(new ModelCatalogRegistry());
         RoutingModelEligibilityHelper eligibilityHelper =
                 new RoutingModelEligibilityHelper(capabilityMapper, pricingResolver);
         service = new LlmRoutingGroupService(
                 tenantAccess, userDirectory, activityRecorder, routingProperties,
                 policyMapper, groupModelMapper, serviceMapper, profileMapper,
-                metadataService, eligibilityHelper, profileResolver, smartModelRouter);
+                metadataService, eligibilityHelper, profileResolver, policyResolver);
     }
 
     @Test

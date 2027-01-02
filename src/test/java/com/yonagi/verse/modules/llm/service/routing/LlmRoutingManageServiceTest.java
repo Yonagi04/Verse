@@ -100,11 +100,8 @@ class LlmRoutingManageServiceTest {
         shadowCoordinator = mock(LlmRoutingShadowCoordinator.class);
         when(capabilityMapper.selectList(any())).thenReturn(List.of());
 
-        // 为 toPolicyConfig(null) 注入真实 properties，使用一个小型真实实例代理
-        SmartModelRouter realPolicyConverter = new SmartModelRouter(
-                routingProperties, null, null, null, null, null, null, null,
-                null, null, null, null, null, null);
-        when(smartModelRouter.toPolicyConfig(any())).thenAnswer(inv -> realPolicyConverter.toPolicyConfig(inv.getArgument(0)));
+        // 直接复用轻量级 RoutePolicyResolver 转换策略 DO，无需再伪造全量 SmartModelRouter 实例
+        RoutePolicyResolver policyResolver = new RoutePolicyResolver(routingProperties, null);
 
         RoutingModelEligibilityHelper eligibilityHelper =
                 new RoutingModelEligibilityHelper(capabilityMapper, pricingResolver);
@@ -112,7 +109,7 @@ class LlmRoutingManageServiceTest {
                 tenantAccess, userDirectory, activityRecorder, routingProperties,
                 policyMapper, profileMapper, serviceMapper, metadataService,
                 eligibilityHelper, new ModelCapabilityProfileResolver(new ModelCatalogRegistry()),
-                smartModelRouter, shadowCoordinator);
+                policyResolver, smartModelRouter, shadowCoordinator);
     }
 
     @Test

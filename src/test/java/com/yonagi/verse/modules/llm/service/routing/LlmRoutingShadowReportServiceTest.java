@@ -50,7 +50,7 @@ class LlmRoutingShadowReportServiceTest {
     private TenantAccessPort tenantAccess;
     private UserDirectoryPort userDirectory;
     private LlmRoutingProperties properties;
-    private SmartModelRouter smartModelRouter;
+    private RoutePolicyResolver policyResolver;
     private LlmRoutingShadowStatsStore statsStore;
     private LlmServiceMapper serviceMapper;
     private LlmRoutingShadowReportService service;
@@ -60,7 +60,7 @@ class LlmRoutingShadowReportServiceTest {
         tenantAccess = mock(TenantAccessPort.class);
         userDirectory = mock(UserDirectoryPort.class);
         properties = new LlmRoutingProperties();
-        smartModelRouter = mock(SmartModelRouter.class);
+        policyResolver = mock(RoutePolicyResolver.class);
         statsStore = mock(LlmRoutingShadowStatsStore.class);
         serviceMapper = mock(LlmServiceMapper.class);
 
@@ -69,7 +69,7 @@ class LlmRoutingShadowReportServiceTest {
         TransactionTemplate txTemplate = new TransactionTemplate(txManager);
 
         service = new LlmRoutingShadowReportService(
-                tenantAccess, userDirectory, properties, smartModelRouter,
+                tenantAccess, userDirectory, properties, policyResolver,
                 statsStore, serviceMapper, txTemplate);
     }
 
@@ -84,7 +84,7 @@ class LlmRoutingShadowReportServiceTest {
     @Test
     void aggregatesBucketsAndTopDivergentTransitionsIncludingOtherBucket() {
         when(tenantAccess.requireMember(1L, 200L)).thenReturn(snapshot(200L, TenantPlanTier.STANDARD));
-        when(smartModelRouter.resolvePolicy(200L)).thenReturn(new RoutePolicyConfig(
+        when(policyResolver.resolvePolicy(200L)).thenReturn(new RoutePolicyConfig(
                 true, RouteStrategy.BALANCED, null, true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK, true, 1L, true));
 
         LocalDate today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
@@ -142,7 +142,7 @@ class LlmRoutingShadowReportServiceTest {
     @Test
     void reportsShadowModeInactiveWhenDefaultGroupIsDisabled() {
         when(tenantAccess.requireMember(1L, 206L)).thenReturn(snapshot(206L, TenantPlanTier.STANDARD));
-        when(smartModelRouter.resolvePolicy(206L)).thenReturn(new RoutePolicyConfig(
+        when(policyResolver.resolvePolicy(206L)).thenReturn(new RoutePolicyConfig(
                 1L, "auto", null, null,
                 true, false, RouteStrategy.BALANCED, null, null,
                 true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK,
@@ -189,7 +189,7 @@ class LlmRoutingShadowReportServiceTest {
     @Test
     void topTransitionsTruncatesToTopTenSortedDeterministicallyAndAppendsOtherBucket() {
         when(tenantAccess.requireMember(1L, 205L)).thenReturn(snapshot(205L, TenantPlanTier.STANDARD));
-        when(smartModelRouter.resolvePolicy(205L)).thenReturn(new RoutePolicyConfig(
+        when(policyResolver.resolvePolicy(205L)).thenReturn(new RoutePolicyConfig(
                 true, RouteStrategy.BALANCED, null, true, 1800, 3, UnpricedModelPolicy.MEDIAN_FALLBACK, true, 1L, true));
 
         // 构造 12 个常规分歧对（含同计数并列）+ 1 个 OTHER 溢出桶，验证仅保留 Top-10 常规对 + OTHER

@@ -48,7 +48,7 @@ public class LlmRoutingShadowReportService {
     private final TenantAccessPort tenantAccess;
     private final UserDirectoryPort userDirectory;
     private final LlmRoutingProperties properties;
-    private final SmartModelRouter smartModelRouter;
+    private final RoutePolicyResolver policyResolver;
     private final LlmRoutingShadowStatsStore statsStore;
     private final LlmServiceMapper serviceMapper;
     private final TransactionTemplate transactionTemplate;
@@ -76,7 +76,7 @@ public class LlmRoutingShadowReportService {
             return dto;
         }
 
-        RoutePolicyConfig policy = smartModelRouter.resolvePolicy(tenantId);
+        RoutePolicyConfig policy = policyResolver.resolvePolicy(tenantId);
         boolean routingEnabled = properties.isEnabled() && policy.enabled();
         dto.setRoutingEnabled(routingEnabled);
         dto.setShadowModeEnabled(routingEnabled && policy.defaultGroupEnabled() && policy.shadowModeEnabled());
