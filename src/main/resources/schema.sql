@@ -1853,7 +1853,7 @@ CREATE TABLE IF NOT EXISTS `t_llm_route_policy` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_route_policy_id` (`policy_id`),
     UNIQUE KEY `uk_route_policy_tenant_alias` (`tenant_id`, `route_alias`),
-    KEY `idx_route_policy_shadow` (`enabled`, `shadow_mode_enabled`, `tenant_id`),
+    KEY `idx_route_policy_shadow` (`shadow_mode_enabled`, `enabled`, `default_group_enabled`, `route_alias`, `tenant_id`),
     CONSTRAINT `ck_route_policy_weights` CHECK (
         (`weight_capability` IS NULL AND `weight_cost` IS NULL AND `weight_latency` IS NULL AND `weight_availability` IS NULL)
         OR (`weight_capability` IS NOT NULL AND `weight_cost` IS NOT NULL AND `weight_latency` IS NOT NULL AND `weight_availability` IS NOT NULL
