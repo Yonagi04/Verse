@@ -116,22 +116,34 @@ class SmartModelRouterTest {
         when(redis.opsForValue()).thenReturn(valueOps);
         when(redis.opsForHash()).thenReturn(hashOps);
 
-        router = new SmartModelRouter(
-                properties,
-                cacheReader,
-                serviceMapper,
-                new RequestFeatureExtractor(),
+        router = buildRouter(
                 new HeuristicComplexityClassifier(),
-                new HardConstraintFilter(),
-                new ModelCapabilityProfileResolver(new ModelCatalogRegistry()),
-                new MultiObjectiveRouteScorer(),
-                pricingResolver,
-                circuitBreaker,
-                rateLimiter,
-                budgetPort,
-                metricsTracker,
-                redis);
+                new DynamicStickinessPolicy(),
+                new SessionStickinessStore(redis));
         router.setMeterRegistry(meterRegistry);
+    }
+
+    private SmartModelRouter buildRouter(ComplexityClassifier classifier,
+                                         DynamicStickinessPolicy stickinessPolicy,
+                                         SessionStickinessStore stickinessStore) {
+        RoutingMetricsRecorder metricsRecorder = new RoutingMetricsRecorder();
+        RoutePolicyResolver policyResolver = new RoutePolicyResolver(properties, cacheReader);
+        RouteCandidateSnapshotLoader snapshotLoader = new RouteCandidateSnapshotLoader(
+                cacheReader, serviceMapper, pricingResolver, rateLimiter,
+                budgetPort, circuitBreaker, metricsTracker, metricsRecorder);
+        SessionStickinessCoordinator stickinessCoordinator = new SessionStickinessCoordinator(
+                properties, stickinessPolicy, stickinessStore, metricsRecorder);
+        HardConstraintFilter hardConstraintFilter = new HardConstraintFilter();
+        ModelCapabilityProfileResolver profileResolver = new ModelCapabilityProfileResolver(new ModelCatalogRegistry());
+        MultiObjectiveRouteScorer scorer = new MultiObjectiveRouteScorer();
+        ResponsesBindingRouter responsesBindingRouter = new ResponsesBindingRouter(
+                properties, stickinessStore, snapshotLoader, hardConstraintFilter,
+                profileResolver, scorer, metricsRecorder);
+        RouteCandidatePoolEvaluator poolEvaluator = new RouteCandidatePoolEvaluator(
+                properties, snapshotLoader, hardConstraintFilter, profileResolver, scorer, stickinessCoordinator);
+        return new SmartModelRouter(
+                properties, policyResolver, new RequestFeatureExtractor(), classifier,
+                poolEvaluator, stickinessCoordinator, responsesBindingRouter, metricsRecorder);
     }
 
     @Test
@@ -722,11 +734,8 @@ class SmartModelRouterTest {
 
         // 验证使用 PINNED_FAST_PATH 跳过 ONNX
         ComplexityClassifier spyClassifier = org.mockito.Mockito.spy(new HeuristicComplexityClassifier());
-        SmartModelRouter pinnedRouter = new SmartModelRouter(
-                properties, cacheReader, serviceMapper, new RequestFeatureExtractor(), spyClassifier,
-                new HardConstraintFilter(), new ModelCapabilityProfileResolver(new ModelCatalogRegistry()),
-                new MultiObjectiveRouteScorer(), pricingResolver, circuitBreaker, rateLimiter,
-                budgetPort, metricsTracker, new DynamicStickinessPolicy(), new SessionStickinessStore(redis));
+        SmartModelRouter pinnedRouter = buildRouter(
+                spyClassifier, new DynamicStickinessPolicy(), new SessionStickinessStore(redis));
         pinnedRouter.setMeterRegistry(meterRegistry);
 
         // 1. 即使软粘性关闭，终态合法 Responses 响应（status=completed, error=null）仍写入绑定；异常终态不写
@@ -1096,6 +1105,67 @@ class SmartModelRouterTest {
                 "auto", RouteRequestOptions.of(null, "sess-incompat"), now, false);
         assertEquals(802L, optedOutPlan.candidates().getFirst().service().getServiceId());
         assertTrue(optedOutPlan.stickyAnchorUnhealthy(), "锚点退出默认 auto 池应允许失效旧锚点");
+    }
+
+    @Test
+    void coversPreflightClassifierFallbackPlaygroundSuccessAndUpstream404Delegation() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot standard = tenant(10L, "TEAM", TenantPlanTier.STANDARD);
+        Instant now = Instant.now();
+
+        // 1. preflightAutoRequest 放行合法请求并拦截非对话操作
+        router.preflightAutoRequest(standard, ModelOperation.CHAT_COMPLETIONS,
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "auto", RouteRequestOptions.EMPTY);
+        ClientException badOp = assertThrows(ClientException.class, () -> router.preflightAutoRequest(
+                standard, ModelOperation.EMBEDDINGS, "{\"model\":\"auto\",\"input\":\"hi\"}",
+                "auto", RouteRequestOptions.EMPTY));
+        assertEquals(LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED.code(), badOp.getErrorCode());
+
+        // 2. 分类器抛出 RuntimeException 时安全降级为 L2_MODERATE，不中断选路
+        LlmServiceDO m1 = service(901L, 10L, "m1", "openai", "gpt-4o-mini");
+        when(cacheReader.loadPolicy(10L)).thenReturn(null);
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(
+                new RouteCandidateCacheReader.CachedCandidatePool(List.of(entry(m1, List.of(), true))));
+        when(serviceMapper.selectCallableServiceIds(10L)).thenReturn(List.of(901L));
+        when(pricingResolver.resolveBatch(eq(10L), anyCollection(), any())).thenReturn(Map.of());
+        when(rateLimiter.peekModelUsage(anyList())).thenReturn(Map.of());
+        when(budgetPort.findKnownUnavailableOrExhaustedModelIds(eq(10L), anyCollection())).thenReturn(Set.of());
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+
+        ComplexityClassifier brokenClassifier = profile -> {
+            throw new IllegalStateException("onnx runtime crashed");
+        };
+        SmartModelRouter fallbackRouter = buildRouter(
+                brokenClassifier, new DynamicStickinessPolicy(), new SessionStickinessStore(redis));
+        fallbackRouter.setMeterRegistry(meterRegistry);
+
+        RoutingPlan degradedPlan = fallbackRouter.planForPlayground(
+                ctx, standard, "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "auto", now);
+        assertEquals(ComplexityTier.L2_MODERATE, degradedPlan.assessment().tier());
+        assertEquals(901L, degradedPlan.candidates().getFirst().service().getServiceId());
+        assertTrue(fallbackRouter.hasEligibleAutoCandidate(10L, standard));
+        assertEquals(20L, fallbackRouter.defaultRateLimitCooldownSeconds());
+
+        // 3. PlayGround 全候选熔断时抛 503 ROUTER_FAILED
+        when(circuitBreaker.isOpen("901")).thenReturn(true);
+        ClientException pgDegraded = assertThrows(ClientException.class, () -> fallbackRouter.planForPlayground(
+                ctx, standard, "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "auto", now));
+        assertEquals(LlmForwardErrorCodeEnum.ROUTER_FAILED.code(), pgDegraded.getErrorCode());
+
+        // 4. onPinnedResponsesUpstream404 委托清理强绑定并打点
+        RoutingPlan pinnedPlan = new RoutingPlan(
+                "auto", RouteStrategy.BALANCED, RouteStrategy.BALANCED.defaultWeights(),
+                degradedPlan.assessment(), degradedPlan.requestProfile(), degradedPlan.policy(),
+                degradedPlan.candidates(), List.of(), 1L, null, true, true,
+                new SessionIdentity(SessionIdentity.Source.PREVIOUS_RESPONSE_ID, "resp_del_1", false),
+                StickyAnchorState.EMPTY, StickyMigrationReason.NONE, 0.0D, 0L, false);
+        fallbackRouter.onPinnedResponsesUpstream404(ctx, standard, pinnedPlan);
+        verify(redis).delete(org.mockito.ArgumentMatchers.startsWith("verse:llm-routing:resp-bind:10:99:"));
+        assertEquals(1.0D, meterRegistry.counter("verse.llm.routing.responses.binding",
+                "action", "lookup", "outcome", "upstream_404").count());
     }
 
     private RouteCandidateCacheReader.CachedCandidateEntry responsesEntry(LlmServiceDO service, boolean participate) {

@@ -6,6 +6,7 @@ import com.yonagi.verse.modules.llm.domain.FallbackExecutor;
 import com.yonagi.verse.modules.llm.domain.RateLimiter;
 import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmPricingPeakPeriodMapper;
+import com.yonagi.verse.modules.llm.infra.mapper.LlmRouteGroupModelMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceCapabilityMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
@@ -13,6 +14,8 @@ import com.yonagi.verse.modules.llm.infra.mapper.LlmServicePricingMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceRouteProfileMapper;
 import com.yonagi.verse.modules.llm.infra.routing.ModelCatalogRegistry;
 import com.yonagi.verse.modules.llm.infra.routing.ModelRuntimeMetricsTracker;
+import com.yonagi.verse.modules.llm.infra.routing.SessionStickinessStore;
+import com.yonagi.verse.modules.llm.domain.routing.DynamicStickinessPolicy;
 import com.yonagi.verse.modules.llm.domain.routing.HardConstraintFilter;
 import com.yonagi.verse.modules.llm.domain.routing.HeuristicComplexityClassifier;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfileResolver;
@@ -22,7 +25,13 @@ import com.yonagi.verse.modules.llm.service.LlmMetadataService;
 import com.yonagi.verse.modules.llm.service.OpenAiModelListCacheReader;
 import com.yonagi.verse.modules.llm.service.TenantPricingRulesCacheReader;
 import com.yonagi.verse.modules.llm.service.routing.LlmRoutingShadowCoordinator;
+import com.yonagi.verse.modules.llm.service.routing.ResponsesBindingRouter;
 import com.yonagi.verse.modules.llm.service.routing.RouteCandidateCacheReader;
+import com.yonagi.verse.modules.llm.service.routing.RouteCandidatePoolEvaluator;
+import com.yonagi.verse.modules.llm.service.routing.RouteCandidateSnapshotLoader;
+import com.yonagi.verse.modules.llm.service.routing.RoutePolicyResolver;
+import com.yonagi.verse.modules.llm.service.routing.RoutingMetricsRecorder;
+import com.yonagi.verse.modules.llm.service.routing.SessionStickinessCoordinator;
 import com.yonagi.verse.modules.llm.service.routing.SmartModelRouter;
 import com.yonagi.verse.modules.llm.infra.config.LlmHttpClientConfig;
 import com.yonagi.verse.modules.llm.infra.provider.AdapterRegistry;
@@ -88,6 +97,7 @@ class CoreQueryCacheStartupTest {
             .withBean(LlmServicePricingMapper.class, () -> mock(LlmServicePricingMapper.class))
             .withBean(LlmPricingPeakPeriodMapper.class, () -> mock(LlmPricingPeakPeriodMapper.class))
             .withBean(LlmRoutePolicyMapper.class, () -> mock(LlmRoutePolicyMapper.class))
+            .withBean(LlmRouteGroupModelMapper.class, () -> mock(LlmRouteGroupModelMapper.class))
             .withBean(LlmServiceRouteProfileMapper.class, () -> mock(LlmServiceRouteProfileMapper.class));
 
     @Test void modelResolverAndFinalNativeAdaptersCanStartWithCacheEnabled() {
@@ -143,7 +153,10 @@ class CoreQueryCacheStartupTest {
             LlmRoutingProperties.class, ModelCatalogRegistry.class, ModelCapabilityProfileResolver.class,
             RequestFeatureExtractor.class, HeuristicComplexityClassifier.class, HardConstraintFilter.class,
             MultiObjectiveRouteScorer.class, ModelRuntimeMetricsTracker.class,
-            RouteCandidateCacheReader.class, SmartModelRouter.class, LlmRoutingShadowCoordinator.class,
+            RouteCandidateCacheReader.class, RoutingMetricsRecorder.class, RoutePolicyResolver.class,
+            RouteCandidateSnapshotLoader.class, DynamicStickinessPolicy.class, SessionStickinessStore.class,
+            SessionStickinessCoordinator.class, ResponsesBindingRouter.class, RouteCandidatePoolEvaluator.class,
+            SmartModelRouter.class, LlmRoutingShadowCoordinator.class,
             CostCalculator.class, UsageNormalizerRegistry.class, Resilience4jTimeLimiter.class})
     static class StartupConfiguration { }
 }
