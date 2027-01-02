@@ -198,7 +198,7 @@ public class LlmRoutingGroupService {
         } catch (DuplicateKeyException e) {
             throw new ClientException(LlmManageErrorCodeEnum.LLM_ROUTING_GROUP_ALIAS_DUPLICATED);
         }
-        insertGroupMembers(tenantId, row.getPolicyId(), serviceIds);
+        insertGroupMembers(tenantId, row.getPolicyId(), serviceIds, now);
 
         activityRecorder.record(tenantId, TenantActivityDraft.of(TenantActivityType.LLM_ROUTING_GROUP_CREATED)
                 .actor(userId)
@@ -289,7 +289,7 @@ public class LlmRoutingGroupService {
         groupModelMapper.delete(Wrappers.lambdaQuery(LlmRouteGroupModelDO.class)
                 .eq(LlmRouteGroupModelDO::getTenantId, tenantId)
                 .eq(LlmRouteGroupModelDO::getPolicyId, policyId));
-        insertGroupMembers(tenantId, policyId, serviceIds);
+        insertGroupMembers(tenantId, policyId, serviceIds, now);
 
         List<String> changedFields = diffGroupFields(existing, displayName, description, nextEnabled,
                 strategy, minQualityTier, customWeights, req, unpricedPolicy, oldMemberIds, serviceIds);
@@ -512,14 +512,20 @@ public class LlmRoutingGroupService {
         return profile.capabilityTier();
     }
 
-    private void insertGroupMembers(Long tenantId, Long policyId, List<Long> serviceIds) {
+    private void insertGroupMembers(Long tenantId, Long policyId, List<Long> serviceIds, LocalDateTime now) {
+        if (serviceIds == null || serviceIds.isEmpty()) {
+            return;
+        }
+        List<LlmRouteGroupModelDO> rows = new ArrayList<>(serviceIds.size());
         for (Long serviceId : serviceIds) {
             LlmRouteGroupModelDO link = new LlmRouteGroupModelDO();
             link.setTenantId(tenantId);
             link.setPolicyId(policyId);
             link.setServiceId(serviceId);
-            groupModelMapper.insert(link);
+            link.setCreateTime(now);
+            rows.add(link);
         }
+        groupModelMapper.insertBatch(rows);
     }
 
     private void requireAllActiveOwnedServices(Long tenantId, List<Long> serviceIds) {

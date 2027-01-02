@@ -30,6 +30,7 @@ import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.springframework.dao.DuplicateKeyException;
 
@@ -45,6 +46,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -211,8 +213,9 @@ class LlmRoutingGroupServiceTest {
         ClientException dupEx = assertThrows(ClientException.class, () -> service.createGroup(1L, 10L, validCreateReq("coding")));
         assertEquals(LlmManageErrorCodeEnum.LLM_ROUTING_GROUP_ALIAS_DUPLICATED.code(), dupEx.getErrorCode());
 
-        // 5. 正常创建成功并写入成员与审计动态
+        // 5. 正常创建成功并通过单次 insertBatch 写入成员（显式 createTime）与审计动态
         when(policyMapper.insert(any(LlmRoutePolicyDO.class))).thenReturn(1);
+        when(groupModelMapper.insertBatch(anyList())).thenReturn(1);
         when(groupModelMapper.selectList(any())).thenReturn(List.of(member(1L, 10L, 101L, 0)));
         when(profileMapper.selectList(any())).thenReturn(List.of());
         when(metadataService.tagsByServiceIds(anyCollection())).thenReturn(Map.of());
@@ -220,7 +223,13 @@ class LlmRoutingGroupServiceTest {
         assertEquals("auto:coding", created.getRouteAlias());
         assertEquals("L3_COMPLEX", created.getMinQualityTier());
         assertNotNull(created.getUpdatedAt());
-        verify(groupModelMapper).insert(any(LlmRouteGroupModelDO.class));
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<LlmRouteGroupModelDO>> batchCap = ArgumentCaptor.forClass(List.class);
+        verify(groupModelMapper).insertBatch(batchCap.capture());
+        verify(groupModelMapper, never()).insert(any(LlmRouteGroupModelDO.class));
+        assertEquals(1, batchCap.getValue().size());
+        assertEquals(101L, batchCap.getValue().getFirst().getServiceId());
+        assertNotNull(batchCap.getValue().getFirst().getCreateTime());
         verify(activityRecorder).record(eq(10L), any());
     }
 
@@ -299,6 +308,47 @@ class LlmRoutingGroupServiceTest {
         assertEquals(LlmManageErrorCodeEnum.LLM_ROUTING_GROUP_NOT_EXIST.code(), ex.getErrorCode());
         verify(groupModelMapper, never()).delete(any());
         verify(activityRecorder, never()).record(any(), any());
+    }
+
+    @Test
+    void updateGroupWithDisabledEmptyModelsSkipsInsertBatch() {
+        TenantSnapshot standard = tenant(10L, TenantPlanTier.STANDARD);
+        when(tenantAccess.lockActiveTenantForShare(10L)).thenReturn(standard);
+        when(userDirectory.lockActiveUserForShare(1L)).thenReturn(
+                Optional.of(new UserProfileView(1L, "admin", "Admin", null, 1, 0, 10L)));
+
+        LlmRoutePolicyDO existing = new LlmRoutePolicyDO();
+        existing.setId(55L);
+        existing.setPolicyId(20L);
+        existing.setTenantId(10L);
+        existing.setRouteAlias("auto:coding");
+        existing.setDisplayName("代码池");
+        existing.setEnabled(1);
+        existing.setDefaultStrategy("BALANCED");
+        existing.setSessionStickinessEnabled(1);
+        existing.setStickinessTtlSeconds(1800);
+        existing.setMaxFailoverAttempts(3);
+        existing.setUnpricedModelPolicy("MEDIAN_FALLBACK");
+        existing.setVersion(2L);
+        when(policyMapper.selectOne(any())).thenReturn(existing);
+        when(policyMapper.update(any(), any())).thenReturn(1);
+        when(groupModelMapper.selectList(any())).thenReturn(List.of());
+
+        LlmRouteGroupUpdateReqDTO req = new LlmRouteGroupUpdateReqDTO();
+        req.setDisplayName("代码池");
+        req.setEnabled(false);
+        req.setServiceIds(List.of());
+        req.setDefaultStrategy("BALANCED");
+        req.setSessionStickinessEnabled(true);
+        req.setStickinessTtlSeconds(1800);
+        req.setMaxFailoverAttempts(3);
+        req.setUnpricedModelPolicy("MEDIAN_FALLBACK");
+        req.setExpectedVersion(2L);
+
+        LlmRouteGroupItemRespDTO updated = service.updateGroup(1L, 10L, 20L, req);
+        assertFalse(updated.isEnabled());
+        verify(groupModelMapper).delete(any());
+        verify(groupModelMapper, never()).insertBatch(anyList());
     }
 
     @Test
