@@ -59,10 +59,30 @@ public class LlmUsageAuditPublisher {
         return settleAndPublish(ctx, tenant, service, rateCtx, body, response, requestId, start, operation, null);
     }
 
+    /** 同步结算返回快照（透出已解析响应 JSON 与归一化用量，供智能路由终态回调零二次解析复用）。 */
+    public record SettlementResult(
+            /** 原始上游响应字符串。 */
+            String response,
+            /** 已解析的上游响应 JSON 对象（无法解析时可空）。 */
+            JSONObject responseEnvelope,
+            /** 归一化后的用量明细。 */
+            UsageBreakdown normalizedUsage
+    ) {
+    }
+
     public String settleAndPublish(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
                                    RateLimitContext rateCtx, String body, String response,
                                    String requestId, long start, ModelOperation operation,
                                    RouteResponseHeaders routeHeaders) {
+        return settleAndPublishWithDetails(
+                ctx, tenant, service, rateCtx, body, response, requestId, start, operation, routeHeaders).response();
+    }
+
+    /** 执行同步预算终态结算与审计发布，同时返回已解析响应对象与归一化用量供智能路由回调复用。 */
+    public SettlementResult settleAndPublishWithDetails(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
+                                                        RateLimitContext rateCtx, String body, String response,
+                                                        String requestId, long start, ModelOperation operation,
+                                                        RouteResponseHeaders routeHeaders) {
         costBudgetService.finalizing(requestId);
         JSONObject responseEnvelope = parseResponseEnvelope(response);
         if (operation == ModelOperation.RERANK && responseEnvelope != null) {
@@ -83,7 +103,7 @@ public class LlmUsageAuditPublisher {
                 LlmAuditEvent.STATUS_SUCCESS, start, operation, routeHeaders);
         publishAudit(ctx, tenant, service, body, response, requestId, start,
                 LlmAuditEvent.STATUS_SUCCESS, null, operation, routeHeaders);
-        return response;
+        return new SettlementResult(response, responseEnvelope, normalized);
     }
 
     /** 重试前被阻断仍保留已执行调用的唯一原终态；初次成本拒绝不产生费用。 */

@@ -14,6 +14,7 @@ import com.yonagi.verse.modules.llm.api.InvocationBudgetPort;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.ModelResolver;
+import com.yonagi.verse.modules.llm.api.RouteRateLimitException;
 import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
 import com.yonagi.verse.modules.llm.api.RouteResponseHeaders;
 import com.yonagi.verse.modules.llm.api.StreamForwardResult;
@@ -23,12 +24,16 @@ import com.yonagi.verse.modules.llm.domain.FallbackExecutor;
 import com.yonagi.verse.modules.llm.domain.RateLimiter;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityAssessment;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityTier;
+import com.yonagi.verse.modules.llm.domain.routing.CooldownReason;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfile;
 import com.yonagi.verse.modules.llm.domain.routing.MultiObjectiveRouteScorer;
 import com.yonagi.verse.modules.llm.domain.routing.RequestFeatureExtractor;
 import com.yonagi.verse.modules.llm.domain.routing.RouteCandidateDescriptor;
 import com.yonagi.verse.modules.llm.domain.routing.RoutePolicyConfig;
 import com.yonagi.verse.modules.llm.domain.routing.RouteStrategy;
+import com.yonagi.verse.modules.llm.domain.routing.SessionIdentity;
+import com.yonagi.verse.modules.llm.domain.routing.StickyAnchorState;
+import com.yonagi.verse.modules.llm.domain.routing.StickyMigrationReason;
 import com.yonagi.verse.modules.llm.domain.routing.TaskDomain;
 import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
 import com.yonagi.verse.modules.llm.infra.config.LlmUpstreamProperties;
@@ -381,7 +386,7 @@ class LlmAutoRoutingExecutionTest {
         ModelRuntimeMetricsTracker failingTracker = mock(ModelRuntimeMetricsTracker.class);
         doThrow(new RuntimeException("telemetry boom")).when(failingTracker).recordSuccess(anyLong(), anyLong(), anyLong());
         doThrow(new RuntimeException("sticky boom")).when(mockRouter)
-                .recordSessionStickiness(anyLong(), any(), any(), anyLong(), any(), any());
+                .onAutoExecutionSuccess(any(), any(), any(), any(), any(), anyLong(), anyLong(), any(), any());
 
         LlmUpstreamProperties shortTimeoutProps = new LlmUpstreamProperties();
         shortTimeoutProps.setStreamIdleTimeoutMs(50L);
@@ -692,16 +697,18 @@ class LlmAutoRoutingExecutionTest {
                 .thenReturn(new LlmBlockingExecutionPipeline.AutoBlockingExecutionResult(
                         selected, guard.buildRateContext(ctx, tenant, selected),
                         "{\"model\":\"gpt-4o-mini\",\"choices\":[]}", 1, expectedHeaders));
-        when(publisher.settleAndPublish(eq(ctx), eq(tenant), eq(selected), any(), anyString(),
+        when(publisher.settleAndPublishWithDetails(eq(ctx), eq(tenant), eq(selected), any(), anyString(),
                 anyString(), eq("req-chat-auto"), anyLong(), eq(ModelOperation.CHAT_COMPLETIONS), eq(expectedHeaders)))
-                .thenReturn("{\"model\":\"gpt-4o-mini\",\"choices\":[]}");
+                .thenReturn(new LlmUsageAuditPublisher.SettlementResult(
+                        "{\"model\":\"gpt-4o-mini\",\"choices\":[]}", null, null));
 
         ForwardResult res = jsonOrch.jsonCompletionWithHeaders(
                 ctx, ModelOperation.CHAT_COMPLETIONS,
                 "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
                 RouteRequestOptions.EMPTY, "req-chat-auto", Instant.now());
         assertEquals(expectedHeaders, res.routeHeaders());
-        verify(mockRouter).recordSessionStickiness(eq(10L), eq(99L), any(), eq(101L), eq(ComplexityTier.L1_SIMPLE), eq(plan.policy()));
+        verify(mockRouter).onAutoExecutionSuccess(eq(ctx), eq(tenant), eq(plan), eq(selected),
+                eq(ModelOperation.CHAT_COMPLETIONS), eq(0L), anyLong(), any(), any());
     }
 
     @Test
@@ -873,6 +880,454 @@ class LlmAutoRoutingExecutionTest {
         assertEquals("{\"choices\":[{\"message\":{\"content\":\"retried-ok\"}}]}", retryRes.response());
         verify(budgets).finalizing("req-fb-retry");
         verify(budgets, never()).noteFailure(eq("req-fb-retry"), anyString(), anyString());
+    }
+
+    @Test
+    void stripsPromptCacheKeyForNonWhitelistProvidersEvenWhenMaxOutputNullAndInvalidWhilePreservingAuditBody() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        when(tenantAccess.requireActiveTenant(10L)).thenReturn(tenant);
+
+        // 1. maxOutputTokens=null 且 prompt_cache_key 非法（数字 123）-> Anthropic/DeepSeek 必须无条件剥离，OpenAI 保留
+        LlmServiceDO anthropic = service(701L, "claude", null);
+        anthropic.setProvider("anthropic");
+        LlmServiceDO deepseek = service(702L, "ds", null);
+        deepseek.setProvider("deepseek");
+        LlmServiceDO openai = service(703L, "oai", null);
+        openai.setProvider("openai");
+
+        String rawInvalidPck = "{\"model\":\"auto\",\"prompt_cache_key\":123,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        String outAnthropic = guard.prepareAutoOutboundBody(
+                anthropic, UpstreamProtocol.ANTHROPIC_MESSAGES, rawInvalidPck, ModelOperation.CHAT_COMPLETIONS);
+        String outDeepseek = guard.prepareAutoOutboundBody(
+                deepseek, UpstreamProtocol.OPENAI_COMPAT, rawInvalidPck, ModelOperation.CHAT_COMPLETIONS);
+        String outOpenAi = guard.prepareAutoOutboundBody(
+                openai, UpstreamProtocol.OPENAI_COMPAT, rawInvalidPck, ModelOperation.CHAT_COMPLETIONS);
+        assertFalse(JSON.parseObject(outAnthropic).containsKey("prompt_cache_key"));
+        assertFalse(JSON.parseObject(outDeepseek).containsKey("prompt_cache_key"));
+        assertTrue(JSON.parseObject(outOpenAi).containsKey("prompt_cache_key"));
+
+        // 2. 流式转发命中非白名单厂商时：出站 ForwardContext 剥离 prompt_cache_key，审计仍保留原始入站请求体（FINDING-04）
+        SmartModelRouter mockRouter = mock(SmartModelRouter.class);
+        String rawValidPck = "{\"model\":\"auto\",\"stream\":true,\"prompt_cache_key\":\"sess-keep-audit\","
+                + "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.CHAT_COMPLETIONS), eq(rawValidPck),
+                eq("auto"), eq(RouteRequestOptions.EMPTY), any(), eq(false)))
+                .thenReturn(buildPlan(List.of(deepseek), 2));
+        LlmStreamForwardOrchestrator streamOrch = new LlmStreamForwardOrchestrator(
+                modelResolver, providerAdapter, mock(LlmServiceMapper.class),
+                rateLimiter, circuitBreaker, new UsageNormalizerRegistry(List.of()),
+                budgets, new LlmUpstreamProperties(), guard, publisher);
+        streamOrch.setSmartModelRouter(mockRouter);
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+        ArgumentCaptor<ForwardContext> forwardCap = ArgumentCaptor.forClass(ForwardContext.class);
+        when(providerAdapter.stream(forwardCap.capture())).thenReturn(Flux.just(
+                ServerSentEvent.builder("{\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}").build(),
+                ServerSentEvent.builder("[DONE]").build()));
+
+        StreamForwardResult res = streamOrch.chatCompletionStreamWithHeaders(
+                ctx, rawValidPck, RouteRequestOptions.EMPTY, "req-pck-stream", Instant.now());
+        res.stream().collectList().block();
+
+        assertFalse(JSON.parseObject(forwardCap.getValue().getBody()).containsKey("prompt_cache_key"),
+                "非白名单厂商出站请求体必须剥离 prompt_cache_key");
+        verify(publisher).publishAuditStream(eq(ctx), eq(tenant), eq(deepseek), eq(rawValidPck),
+                any(), eq("req-pck-stream"), anyLong(), any(), eq("SUCCESS"), any(), any(), any());
+    }
+
+    @Test
+    void pinnedResponsesExecutionForbidsFailoverAndTranslatesRateLimitBudget404And429Accurately() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        when(tenantAccess.requireActiveTenant(10L)).thenReturn(tenant);
+        SmartModelRouter mockRouter = mock(SmartModelRouter.class);
+        when(mockRouter.defaultRateLimitCooldownSeconds()).thenReturn(20L);
+        pipeline.setSmartModelRouter(mockRouter);
+
+        LlmServiceDO m1 = service(801L, "pinned-m1", 1024L);
+        LlmServiceDO m2 = service(802L, "never-failover-m2", 1024L);
+        RoutingPlan pinnedPlan = buildPinnedPlan(List.of(m1, m2), "resp_chain_1");
+        String body = "{\"model\":\"auto\",\"previous_response_id\":\"resp_chain_1\",\"input\":\"next\"}";
+        Instant at45s = Instant.parse("2026-12-31T10:00:45Z");
+
+        // 1. 熔断打开 -> 直接抛 400 A000816，严禁切换 m2
+        when(circuitBreaker.isOpen("801")).thenReturn(true);
+        ClientException cbEx = assertThrows(ClientException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, pinnedPlan, body, ModelOperation.RESPONSES, "req-pin-cb", at45s));
+        assertEquals(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE.code(), cbEx.getErrorCode());
+        verify(providerAdapter, never()).forward(any());
+
+        // 2. 模型限流饱和 -> 直接抛 429 A000814 + 动态 Retry-After=15s
+        when(circuitBreaker.isOpen("801")).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(eq(801L), any(), any())).thenReturn(false);
+        RouteRateLimitException rlEx = assertThrows(RouteRateLimitException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, pinnedPlan, body, ModelOperation.RESPONSES, "req-pin-rl", at45s));
+        assertEquals(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_RATE_LIMITED.code(), rlEx.getErrorCode());
+        assertEquals(15L, rlEx.getRetryAfterSeconds());
+
+        // 3. permit 阶段单模型 LLM 预算超限 -> 必须 noteFailure + abandon 防预算占位泄露，并抛 400 A000816
+        when(rateLimiter.tryAcquireModel(eq(801L), any(), any())).thenReturn(true);
+        UpstreamAttemptControl ctrlBudget = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-pin-budget")).thenReturn(ctrlBudget);
+        doThrow(budgetException("LLM")).when(budgets).permit(ctx, 801L, "req-pin-budget", ctrlBudget);
+        ClientException budgetEx = assertThrows(ClientException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, pinnedPlan, body, ModelOperation.RESPONSES, "req-pin-budget", at45s));
+        assertEquals(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE.code(), budgetEx.getErrorCode());
+        verify(budgets).abandon(ctx, "req-pin-budget");
+
+        // 4. 同步穿透遇上游实时 429 -> 仅结算 1 次 REJECTED 失败证据、置本地 429 冷却，抛 429 A000814(retryAfter=20s)
+        UpstreamAttemptControl ctrl429 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-pin-429")).thenReturn(ctrl429);
+        doThrow(new UpstreamFailureException(
+                "rate limited", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true,
+                UpstreamExecutionOutcome.REJECTED, true, 429, null))
+                .when(providerAdapter).forward(any());
+        RouteRateLimitException up429 = assertThrows(RouteRateLimitException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, pinnedPlan, body, ModelOperation.RESPONSES, "req-pin-429", at45s));
+        assertEquals(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_RATE_LIMITED.code(), up429.getErrorCode());
+        assertEquals(20L, up429.getRetryAfterSeconds());
+        assertEquals(CooldownReason.RATE_LIMIT, metricsTracker.snapshot(801L).cooldownReason());
+        verify(publisher, times(1)).publishFailureUsage(eq(ctx), eq(tenant), eq(m1), eq("req-pin-429"),
+                anyLong(), eq(ModelOperation.RESPONSES), any(), any());
+        verify(publisher, never()).settleRejectedAttempt(any(), any(), any(), eq("req-pin-429"), anyLong(), any(), any(), any());
+
+        // 5. 同步穿透遇上游实时 404 -> 调用 onPinnedResponsesUpstream404 清理失效绑定，且零 failover
+        UpstreamAttemptControl ctrl404 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-pin-404")).thenReturn(ctrl404);
+        doThrow(new UpstreamFailureException(
+                "not found", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, false,
+                UpstreamExecutionOutcome.REJECTED, false, 404, null))
+                .when(providerAdapter).forward(any());
+        assertThrows(UpstreamFailureException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, pinnedPlan, body, ModelOperation.RESPONSES, "req-pin-404", at45s));
+        verify(mockRouter).onPinnedResponsesUpstream404(ctx, tenant, pinnedPlan);
+
+        // 6. 流式强绑定序言与运行期校验：prepareStream 单模型预算必须 abandon + 400 A000816；流期 404 清绑定；流期 429 立即置冷却
+        LlmStreamForwardOrchestrator streamOrch = new LlmStreamForwardOrchestrator(
+                modelResolver, providerAdapter, mock(LlmServiceMapper.class),
+                rateLimiter, circuitBreaker, new UsageNormalizerRegistry(List.of()),
+                budgets, new LlmUpstreamProperties(), guard, publisher);
+        streamOrch.setSmartModelRouter(mockRouter);
+        streamOrch.setMetricsTracker(metricsTracker);
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.RESPONSES), anyString(),
+                eq("auto"), any(), any(), eq(false))).thenReturn(pinnedPlan);
+
+        doThrow(budgetException("LLM")).when(budgets).prepareStream(ctx, 801L, "req-stream-pin-budget");
+        ClientException streamBudgetEx = assertThrows(ClientException.class, () -> streamOrch.responsesStreamWithHeaders(
+                ctx, "{\"model\":\"auto\",\"stream\":true,\"previous_response_id\":\"resp_chain_1\",\"input\":\"next\"}",
+                RouteRequestOptions.EMPTY, "req-stream-pin-budget", at45s));
+        assertEquals(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE.code(), streamBudgetEx.getErrorCode());
+        verify(budgets).abandon(ctx, "req-stream-pin-budget");
+
+        org.mockito.Mockito.clearInvocations(mockRouter);
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.RESPONSES), anyString(),
+                eq("auto"), any(), any(), eq(false))).thenReturn(pinnedPlan);
+        when(providerAdapter.stream(any())).thenReturn(Flux.error(new UpstreamFailureException(
+                "not found", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, false,
+                UpstreamExecutionOutcome.REJECTED, false, 404, null)));
+        StreamForwardResult stream404 = streamOrch.responsesStreamWithHeaders(
+                ctx, "{\"model\":\"auto\",\"stream\":true,\"previous_response_id\":\"resp_chain_1\",\"input\":\"next\"}",
+                RouteRequestOptions.EMPTY, "req-stream-pin-404", at45s);
+        assertThrows(UpstreamFailureException.class, () -> stream404.stream().collectList().block());
+        verify(mockRouter).onPinnedResponsesUpstream404(ctx, tenant, pinnedPlan);
+    }
+
+    @Test
+    void invalidatesStickyAnchorOnMultiCandidateFailure401EmbeddedStreamErrorAndEarlyEofButNotClient400OrCancel() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        when(tenantAccess.requireActiveTenant(10L)).thenReturn(tenant);
+        SmartModelRouter mockRouter = mock(SmartModelRouter.class);
+        pipeline.setSmartModelRouter(mockRouter);
+
+        LlmServiceDO anchorA = service(901L, "anchor-a", 1024L);
+        LlmServiceDO peerB = service(902L, "peer-b", 1024L);
+        RoutingPlan stickyPlan = buildStickyPlan(List.of(anchorA, peerB), 901L, 3L);
+
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+
+        // 1. 同步：原粘性 A 遇 503，切 B 也遇 503 全耗尽 -> stickyAnchorUnhealthy 必须为 true（不能被 B 覆盖遗失）
+        UpstreamAttemptControl c1 = mock(UpstreamAttemptControl.class);
+        UpstreamAttemptControl c2 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-inv-both")).thenReturn(c1, c2);
+        when(budgets.hasUpstream("req-inv-both")).thenReturn(true);
+        doThrow(new UpstreamFailureException(
+                "503", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true, UpstreamExecutionOutcome.NOT_SENT, true, 503, null))
+                .when(providerAdapter).forward(any());
+        assertThrows(UpstreamFailureException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, stickyPlan, "{\"model\":\"auto\",\"messages\":[]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-inv-both", Instant.EPOCH));
+        verify(mockRouter).onAutoExecutionFailure(ctx, tenant, stickyPlan, true);
+
+        // 2. 同步：401 凭证失败虽 upstreamHealthFailure=false，仍必须触发墓碑失效
+        org.mockito.Mockito.clearInvocations(mockRouter);
+        UpstreamAttemptControl c401 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-inv-401")).thenReturn(c401);
+        doThrow(new UpstreamFailureException(
+                "401", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, false, UpstreamExecutionOutcome.REJECTED, false, 401, null))
+                .when(providerAdapter).forward(any());
+        assertThrows(UpstreamFailureException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, stickyPlan, "{\"model\":\"auto\",\"messages\":[]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-inv-401", Instant.EPOCH));
+        verify(mockRouter).onAutoExecutionFailure(ctx, tenant, stickyPlan, true);
+
+        // 3. 同步：客户端 400 参数错不触发墓碑失效（stickyAnchorUnhealthy = false）
+        org.mockito.Mockito.clearInvocations(mockRouter);
+        UpstreamAttemptControl c400 = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-inv-400")).thenReturn(c400);
+        doThrow(new UpstreamFailureException(
+                "400", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, false, UpstreamExecutionOutcome.REJECTED, false, 400, null))
+                .when(providerAdapter).forward(any());
+        assertThrows(UpstreamFailureException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, stickyPlan, "{\"model\":\"auto\",\"messages\":[]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-inv-400", Instant.EPOCH));
+        verify(mockRouter).onAutoExecutionFailure(ctx, tenant, stickyPlan, false);
+
+        // 4. 流式：Chat 内嵌 error 帧落入 doOnComplete -> 触发失效；Responses 早断流无终态帧 -> 触发失效；doOnCancel 不触发失效
+        LlmStreamForwardOrchestrator streamOrch = new LlmStreamForwardOrchestrator(
+                modelResolver, providerAdapter, mock(LlmServiceMapper.class),
+                rateLimiter, circuitBreaker, new UsageNormalizerRegistry(List.of()),
+                budgets, new LlmUpstreamProperties(), guard, publisher);
+        streamOrch.setSmartModelRouter(mockRouter);
+
+        org.mockito.Mockito.clearInvocations(mockRouter);
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.CHAT_COMPLETIONS), anyString(),
+                eq("auto"), any(), any(), eq(false))).thenReturn(stickyPlan);
+        when(providerAdapter.stream(any())).thenReturn(Flux.just(
+                ServerSentEvent.builder("{\"error\":{\"message\":\"upstream err\"}}").event("error").build(),
+                ServerSentEvent.builder("[DONE]").build()));
+        streamOrch.chatCompletionStreamWithHeaders(ctx, "{\"model\":\"auto\",\"stream\":true,\"messages\":[]}",
+                RouteRequestOptions.EMPTY, "req-stream-emb-err", Instant.now()).stream().collectList().block();
+        verify(mockRouter).onAutoExecutionFailure(ctx, tenant, stickyPlan, true);
+
+        org.mockito.Mockito.clearInvocations(mockRouter);
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.RESPONSES), anyString(),
+                eq("auto"), any(), any(), eq(false))).thenReturn(stickyPlan);
+        when(providerAdapter.stream(any())).thenReturn(Flux.just(
+                ServerSentEvent.builder("{\"type\":\"response.created\"}").event("response.created").build()));
+        streamOrch.responsesStreamWithHeaders(ctx, "{\"model\":\"auto\",\"stream\":true,\"input\":\"hi\"}",
+                RouteRequestOptions.EMPTY, "req-resp-early-eof", Instant.now()).stream().collectList().block();
+        verify(mockRouter).onAutoExecutionFailure(ctx, tenant, stickyPlan, true);
+
+        // 客户端主动取消（take(1)）不触发锚点失效
+        org.mockito.Mockito.clearInvocations(mockRouter);
+        when(providerAdapter.stream(any())).thenReturn(Flux.just(
+                ServerSentEvent.builder("{\"type\":\"response.created\"}").event("response.created").build(),
+                ServerSentEvent.builder("{\"type\":\"response.output_text.delta\"}").event("response.output_text.delta").build()));
+        streamOrch.responsesStreamWithHeaders(ctx, "{\"model\":\"auto\",\"stream\":true,\"input\":\"hi\"}",
+                RouteRequestOptions.EMPTY, "req-resp-cancel", Instant.now()).stream().take(1).blockLast();
+        verify(mockRouter, never()).onAutoExecutionFailure(any(), any(), any(), org.mockito.ArgumentMatchers.anyBoolean());
+    }
+
+    @Test
+    void metricsTrackerIsolatesTtftSamplesTracksCooldownReasonAndParses8To10ElementLuaResults() {
+        ModelRuntimeMetricsTracker tracker = new ModelRuntimeMetricsTracker(new LlmRoutingProperties(), null);
+        // 同步成功不增加 ttftSamples
+        tracker.recordSuccess(51L, 0L, 400L);
+        tracker.recordSuccess(51L, 0L, 500L);
+        assertEquals(2L, tracker.snapshot(51L).samples());
+        assertEquals(0L, tracker.snapshot(51L).ttftSamples());
+        // 流式成功增加 ttftSamples
+        tracker.recordSuccess(51L, 180L, 600L);
+        assertEquals(3L, tracker.snapshot(51L).samples());
+        assertEquals(1L, tracker.snapshot(51L).ttftSamples());
+
+        // 冷却原因分类与优先级合并
+        tracker.recordFailure(52L, new UpstreamFailureException(
+                "429", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true, UpstreamExecutionOutcome.REJECTED, true, 429, null));
+        assertEquals(CooldownReason.RATE_LIMIT, tracker.snapshot(52L).cooldownReason());
+        tracker.recordFailure(52L, new UpstreamFailureException(
+                "401", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, false, UpstreamExecutionOutcome.REJECTED, false, 401, null));
+        assertEquals(CooldownReason.AUTH_FAILURE, tracker.snapshot(52L).cooldownReason());
+
+        // 10 元素 Lua 返回精确解析 ttftSamples 与 cdReason
+        org.springframework.data.redis.core.StringRedisTemplate redis =
+                mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        long now = System.currentTimeMillis();
+        when(redis.execute(any(org.springframework.data.redis.core.script.RedisScript.class), anyList(), any(Object[].class)))
+                .thenReturn(List.of("220", "700", "10", "1", "0.9091", String.valueOf(now + 15_000L),
+                        String.valueOf(now + 15_000L), String.valueOf(now), "4", "RATE_LIMIT"));
+        ModelRuntimeMetricsTracker luaTracker = new ModelRuntimeMetricsTracker(new LlmRoutingProperties(), redis);
+        luaTracker.recordSuccess(53L, 200L, 650L);
+        luaTracker.flushDirtyMetricsToRedis();
+        ModelRuntimeMetricsTracker.TelemetryView snap = luaTracker.snapshot(53L);
+        assertEquals(4L, snap.ttftSamples());
+        assertEquals(CooldownReason.RATE_LIMIT, snap.cooldownReason());
+    }
+
+    @Test
+    void streamPreambleAnchorRejectionPropagatesToBackupStreamFailureAndSubscribeErrorWhileIncompatDoesNotTombstone() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot tenant = standardTenant();
+        when(tenantAccess.requireActiveTenant(10L)).thenReturn(tenant);
+        SmartModelRouter mockRouter = mock(SmartModelRouter.class);
+        pipeline.setSmartModelRouter(mockRouter);
+
+        LlmServiceDO anchorA = service(911L, "anchor-a", 1024L);
+        LlmServiceDO peerB = service(912L, "peer-b", 1024L);
+        RoutingPlan healthyAnchorPlan = buildStickyPlan(List.of(anchorA, peerB), 911L, 5L);
+
+        LlmStreamForwardOrchestrator streamOrch = new LlmStreamForwardOrchestrator(
+                modelResolver, providerAdapter, mock(LlmServiceMapper.class),
+                rateLimiter, circuitBreaker, new UsageNormalizerRegistry(List.of()),
+                budgets, new LlmUpstreamProperties(), guard, publisher);
+        streamOrch.setSmartModelRouter(mockRouter);
+
+        // 1. 流式 Chat：序言阶段锚点 A 熔断打开 -> 切备模 B -> 备模 B 流期 doOnError -> 必须透传 preambleAnchorUnhealthy=true 墓碑失效 A
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.CHAT_COMPLETIONS), anyString(),
+                eq("auto"), any(), any(), eq(false))).thenReturn(healthyAnchorPlan);
+        when(circuitBreaker.isOpen("911")).thenReturn(true);
+        when(circuitBreaker.isOpen("912")).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+        when(providerAdapter.stream(any())).thenReturn(Flux.error(new UpstreamFailureException(
+                "503", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true, UpstreamExecutionOutcome.NOT_SENT, true, 503, null)));
+
+        StreamForwardResult chatBackupErr = streamOrch.chatCompletionStreamWithHeaders(
+                ctx, "{\"model\":\"auto\",\"stream\":true,\"messages\":[]}",
+                RouteRequestOptions.EMPTY, "req-stream-preamble-err", Instant.now());
+        assertThrows(UpstreamFailureException.class, () -> chatBackupErr.stream().collectList().block());
+        verify(mockRouter).onAutoExecutionFailure(ctx, tenant, healthyAnchorPlan, true);
+
+        // 2. 流式 Responses：序言阶段锚点 A 限流被拒 -> 切备模 B -> 备模 B 内嵌 response.failed -> 仍须墓碑失效 A
+        org.mockito.Mockito.clearInvocations(mockRouter);
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.RESPONSES), anyString(),
+                eq("auto"), any(), any(), eq(false))).thenReturn(healthyAnchorPlan);
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(eq(911L), any(), any())).thenReturn(false);
+        when(rateLimiter.tryAcquireModel(eq(912L), any(), any())).thenReturn(true);
+        when(providerAdapter.stream(any())).thenReturn(Flux.just(
+                ServerSentEvent.builder("{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\"}}")
+                        .event("response.failed").build()));
+
+        StreamForwardResult respBackupFailed = streamOrch.responsesStreamWithHeaders(
+                ctx, "{\"model\":\"auto\",\"stream\":true,\"input\":\"hi\"}",
+                RouteRequestOptions.EMPTY, "req-resp-preamble-failed", Instant.now());
+        respBackupFailed.stream().collectList().block();
+        verify(mockRouter).onAutoExecutionFailure(ctx, tenant, healthyAnchorPlan, true);
+
+        // 3. 流式 Flux.defer 内 costBudgetService.subscribe 抛错时，若序言已确认锚点故障也必须触发墓碑失效
+        org.mockito.Mockito.clearInvocations(mockRouter);
+        doThrow(new RuntimeException("subscribe failed")).when(budgets).subscribe("req-subscribe-err");
+        StreamForwardResult subErr = streamOrch.chatCompletionStreamWithHeaders(
+                ctx, "{\"model\":\"auto\",\"stream\":true,\"messages\":[]}",
+                RouteRequestOptions.EMPTY, "req-subscribe-err", Instant.now());
+        assertThrows(RuntimeException.class, () -> subErr.stream().collectList().block());
+        verify(budgets).abandon(ctx, "req-subscribe-err");
+        verify(mockRouter).onAutoExecutionFailure(ctx, tenant, healthyAnchorPlan, true);
+        org.mockito.Mockito.doNothing().when(budgets).subscribe(anyString());
+
+        // 4. 单轮能力/质量不兼容（migrationReason=UNAVAILABLE 但 stickyAnchorUnhealthy=false）：
+        //    同步与流式备模 B 失败时均严禁墓碑健康锚点 A
+        org.mockito.Mockito.clearInvocations(mockRouter);
+        RoutingPlan base = buildPlan(List.of(peerB), 2);
+        RoutingPlan incompatPlan = new RoutingPlan(
+                base.requestedModel(), base.effectiveStrategy(), base.effectiveWeights(),
+                base.assessment(), base.requestProfile(), base.policy(), base.candidates(), base.rejected(),
+                base.routeLatencyMs(), null, false, false,
+                new SessionIdentity(SessionIdentity.Source.PROMPT_CACHE_KEY, "pck-incompat", false),
+                new StickyAnchorState(911L, 2, 5L, 0, 1_000L), StickyMigrationReason.UNAVAILABLE,
+                0.0D, 0L, false);
+        when(rateLimiter.tryAcquireModel(anyLong(), any(), any())).thenReturn(true);
+        UpstreamAttemptControl ctrl = mock(UpstreamAttemptControl.class);
+        when(budgets.attempt("req-incompat-sync")).thenReturn(ctrl);
+        when(budgets.hasUpstream("req-incompat-sync")).thenReturn(true);
+        doThrow(new UpstreamFailureException(
+                "503", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true, UpstreamExecutionOutcome.NOT_SENT, true, 503, null))
+                .when(providerAdapter).forward(any());
+        assertThrows(UpstreamFailureException.class, () -> pipeline.executeAutoCandidates(
+                ctx, tenant, incompatPlan, "{\"model\":\"auto\",\"messages\":[]}",
+                ModelOperation.CHAT_COMPLETIONS, "req-incompat-sync", Instant.EPOCH));
+        verify(mockRouter).onAutoExecutionFailure(ctx, tenant, incompatPlan, false);
+
+        org.mockito.Mockito.clearInvocations(mockRouter);
+        when(mockRouter.plan(eq(ctx), eq(tenant), eq(ModelOperation.CHAT_COMPLETIONS), anyString(),
+                eq("auto"), any(), any(), eq(false))).thenReturn(incompatPlan);
+        when(providerAdapter.stream(any())).thenReturn(Flux.error(new UpstreamFailureException(
+                "503", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true, UpstreamExecutionOutcome.NOT_SENT, true, 503, null)));
+        StreamForwardResult streamIncompatErr = streamOrch.chatCompletionStreamWithHeaders(
+                ctx, "{\"model\":\"auto\",\"stream\":true,\"messages\":[]}",
+                RouteRequestOptions.EMPTY, "req-incompat-stream", Instant.now());
+        assertThrows(UpstreamFailureException.class, () -> streamIncompatErr.stream().collectList().block());
+        verify(mockRouter).onAutoExecutionFailure(ctx, tenant, incompatPlan, false);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void crossInstanceTelemetryMergeDecouplesTtftSamplesFromTotalSuccessCountBidirectionally() {
+        long now = System.currentTimeMillis();
+
+        // 场景 A：实例 1 有 20 次同步 + 1 次慢流式毛刺(4500ms)，远端集群有 5 次健康流式样本(800ms)
+        // -> ttftSamples(5 > 1) 必须采用远端健康 TTFT(800ms)，同时 e2e 按 successCount(21 > 5) 保留本地 E2E
+        org.springframework.data.redis.core.StringRedisTemplate redisA =
+                mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        Map<String, String> remoteHashA = Map.of(
+                "ttft", "800",
+                "e2e", "1500",
+                "succ", "5",
+                "fail", "0",
+                "sr", "1.0",
+                "ttftSamples", "5",
+                "updatedAt", String.valueOf(now)
+        );
+        when(redisA.executePipelined(any(org.springframework.data.redis.core.SessionCallback.class)))
+                .thenReturn(List.of(remoteHashA));
+        ModelRuntimeMetricsTracker trackerA = new ModelRuntimeMetricsTracker(new LlmRoutingProperties(), redisA);
+        for (int i = 0; i < 20; i++) {
+            trackerA.recordSuccess(61L, 0L, 600L);
+        }
+        trackerA.recordSuccess(61L, 4_500L, 600L);
+
+        ModelRuntimeMetricsTracker.TelemetryView viewA = trackerA.snapshot(61L);
+        assertEquals(6L, viewA.ttftSamples());
+        assertEquals(800.0D, viewA.ewmaTtftMs(), 0.01D, "远端多样本流式 TTFT 不应被本地单次毛刺覆盖");
+        assertEquals(600.0D, viewA.ewmaE2eMs(), 0.01D, "本地总成功数更高时 E2E 仍保持本地值");
+
+        // 场景 B（反向）：本地有 10 次健康流式(800ms)，远端有 50 次同步 + 1 次慢流式毛刺(4500ms)
+        // -> 本地 ttftSamples(10 > 1) 必须保留本地健康 TTFT(800ms)，同时 e2e 按 successCount(51 > 10) 采用远端 E2E
+        org.springframework.data.redis.core.StringRedisTemplate redisB =
+                mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        Map<String, String> remoteHashB = Map.of(
+                "ttft", "4500",
+                "e2e", "900",
+                "succ", "51",
+                "fail", "0",
+                "sr", "1.0",
+                "ttftSamples", "1",
+                "updatedAt", String.valueOf(now)
+        );
+        when(redisB.executePipelined(any(org.springframework.data.redis.core.SessionCallback.class)))
+                .thenReturn(List.of(remoteHashB));
+        ModelRuntimeMetricsTracker trackerB = new ModelRuntimeMetricsTracker(new LlmRoutingProperties(), redisB);
+        for (int i = 0; i < 10; i++) {
+            trackerB.recordSuccess(62L, 800L, 1_400L);
+        }
+
+        ModelRuntimeMetricsTracker.TelemetryView viewB = trackerB.snapshot(62L);
+        assertEquals(11L, viewB.ttftSamples());
+        assertEquals(800.0D, viewB.ewmaTtftMs(), 0.01D, "远端高同步数下的单次流式毛刺不得覆盖本地多样本健康 TTFT");
+        assertEquals(900.0D, viewB.ewmaE2eMs(), 0.01D);
+    }
+
+    private RoutingPlan buildPinnedPlan(List<LlmServiceDO> services, String prevRespId) {
+        RoutingPlan base = buildPlan(services, 3);
+        return new RoutingPlan(
+                base.requestedModel(), base.effectiveStrategy(), base.effectiveWeights(),
+                base.assessment(), base.requestProfile(), base.policy(), base.candidates(), base.rejected(),
+                base.routeLatencyMs(), null, true, true,
+                new SessionIdentity(SessionIdentity.Source.PREVIOUS_RESPONSE_ID, prevRespId, false),
+                StickyAnchorState.EMPTY, StickyMigrationReason.NONE, 0.0D, 0L);
+    }
+
+    private RoutingPlan buildStickyPlan(List<LlmServiceDO> services, long anchorSid, long gen) {
+        RoutingPlan base = buildPlan(services, 3);
+        return new RoutingPlan(
+                base.requestedModel(), base.effectiveStrategy(), base.effectiveWeights(),
+                base.assessment(), base.requestProfile(), base.policy(), base.candidates(), base.rejected(),
+                base.routeLatencyMs(), null, true, false,
+                new SessionIdentity(SessionIdentity.Source.PROMPT_CACHE_KEY, "pck-1", false),
+                new StickyAnchorState(anchorSid, 1, gen, 0, 1_000L), StickyMigrationReason.NONE, 0.0D, 0L);
     }
 
     private TenantSnapshot standardTenant() {

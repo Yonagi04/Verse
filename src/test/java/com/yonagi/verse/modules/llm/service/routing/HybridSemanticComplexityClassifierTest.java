@@ -441,6 +441,18 @@ class HybridSemanticComplexityClassifierTest {
         assertTrue(hybridOut.confidence() >= 0.65D);
     }
 
+    @Test
+    void pinnedFastPathShortCircuitsOnnxEvenInHybridMode() {
+        properties.getClassifier().setMode(ClassifierMode.HYBRID);
+        RequestProfile profile = simpleProfile("请严格证明费马大定理", 100L, false, 0, 0, 0, false);
+
+        ComplexityAssessment out = classifier.classify(
+                profile, 0.65D, ClassificationInvocationMode.PINNED_FAST_PATH);
+
+        assertEquals(ClassificationSource.HEURISTIC, out.source());
+        verify(embeddingPort, never()).embed(anyString(), anyLong());
+    }
+
     private static RequestProfile simpleProfile(String semanticText, long tokens, boolean multimodal,
                                                 int tools, int codeScore, int reasoningScore,
                                                 boolean explicitReasoning) {

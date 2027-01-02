@@ -8,6 +8,7 @@ import com.yonagi.verse.modules.llm.api.ForwardResult;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.common.convention.exception.ClientException;
+import com.yonagi.verse.modules.llm.api.RouteRateLimitException;
 import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
 import com.yonagi.verse.modules.llm.api.RouteResponseHeaders;
 import com.yonagi.verse.modules.llm.api.StreamForwardResult;
@@ -462,6 +463,9 @@ public class LlmForwardController {
             return OpenAiCostErrorResponseFactory.headers(e, requestId, Instant.now())
                     .body(Mono.just(OpenAiCostErrorResponseFactory.body(e, requestId)));
         }
+        if (e instanceof RouteRateLimitException rateLimit) {
+            return routeRateLimitHeaders(rateLimit, requestId).body(Mono.just(routeRateLimitErrorJson(rateLimit)));
+        }
         String code = e.getErrorCode();
         HttpStatus status = statusFor(code);
         ResponseEntity.BodyBuilder builder = errorHeaders(status, requestId);
@@ -474,7 +478,22 @@ public class LlmForwardController {
             return OpenAiCostErrorResponseFactory.headers(e, requestId, Instant.now())
                     .body(OpenAiCostErrorResponseFactory.body(e, requestId));
         }
+        if (e instanceof RouteRateLimitException rateLimit) {
+            return routeRateLimitHeaders(rateLimit, requestId).body(routeRateLimitErrorJson(rateLimit));
+        }
         return errorHeaders(statusFor(e.getErrorCode()), requestId).body(openAiErrorJson(e));
+    }
+
+    private ResponseEntity.BodyBuilder routeRateLimitHeaders(RouteRateLimitException rateLimit, String requestId) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .contentType(MediaType.APPLICATION_JSON)
+                .header(HEADER_REQUEST_ID, requestId)
+                .header(HttpHeaders.RETRY_AFTER, String.valueOf(rateLimit.getRetryAfterSeconds()));
+    }
+
+    private String routeRateLimitErrorJson(RouteRateLimitException rateLimit) {
+        return JSON.toJSONString(OpenAiErrorRespDTO.rateLimitError(
+                rateLimit.getErrorMessage(), rateLimit.getErrorCode()));
     }
 
     private ResponseEntity.BodyBuilder errorHeaders(HttpStatus status, String requestId) {
@@ -498,7 +517,8 @@ public class LlmForwardController {
         return switch (code) {
             case "A000800", "A000804", "A000812" -> HttpStatus.NOT_FOUND;
             case "A000801" -> HttpStatus.UNAUTHORIZED;
-            case "A000802" -> HttpStatus.TOO_MANY_REQUESTS;
+            case "A000802", "A000814" -> HttpStatus.TOO_MANY_REQUESTS;
+            case "A000815", "A000816" -> HttpStatus.BAD_REQUEST;
             case "A000803" -> HttpStatus.SERVICE_UNAVAILABLE;
             case "B000801", "B000802" -> HttpStatus.SERVICE_UNAVAILABLE;
             case "A000805" -> HttpStatus.GATEWAY_TIMEOUT;

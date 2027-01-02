@@ -20,4 +20,9 @@ public record OpenAiErrorRespDTO<T>(
         }
         return new OpenAiErrorRespDTO<>(new DetailDTO(message, type, code));
     }
+
+    /** 返回 OpenAI 限流错误类别（{@code type = "rate_limit_error"}），不影响既有 {@code A000802} 映射。 */
+    public static OpenAiErrorRespDTO<DetailDTO> rateLimitError(String message, String code) {
+        return new OpenAiErrorRespDTO<>(new DetailDTO(message, "rate_limit_error", code));
+    }
 }

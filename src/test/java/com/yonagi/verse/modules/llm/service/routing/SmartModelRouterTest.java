@@ -1,16 +1,21 @@
 package com.yonagi.verse.modules.llm.service.routing;
 
+import com.alibaba.fastjson2.JSONObject;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.resilience.CircuitBreaker;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.modules.llm.api.InvocationBudgetPort;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
+import com.yonagi.verse.modules.llm.api.RouteRateLimitException;
 import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.RateLimiter;
+import com.yonagi.verse.modules.llm.domain.routing.ClassificationInvocationMode;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityAssessment;
+import com.yonagi.verse.modules.llm.domain.routing.ComplexityClassifier;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityTier;
+import com.yonagi.verse.modules.llm.domain.routing.DynamicStickinessPolicy;
 import com.yonagi.verse.modules.llm.domain.routing.HardConstraintFilter;
 import com.yonagi.verse.modules.llm.domain.routing.HeuristicComplexityClassifier;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfileResolver;
@@ -19,6 +24,9 @@ import com.yonagi.verse.modules.llm.domain.routing.RequestFeatureExtractor;
 import com.yonagi.verse.modules.llm.domain.routing.RouteCandidateDescriptor;
 import com.yonagi.verse.modules.llm.domain.routing.RoutePolicyConfig;
 import com.yonagi.verse.modules.llm.domain.routing.RouteStrategy;
+import com.yonagi.verse.modules.llm.domain.routing.SessionIdentity;
+import com.yonagi.verse.modules.llm.domain.routing.StickyAnchorState;
+import com.yonagi.verse.modules.llm.domain.routing.StickyMigrationReason;
 import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
 import com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO;
 import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
@@ -26,12 +34,14 @@ import com.yonagi.verse.modules.llm.infra.mapper.LlmRoutePolicyMapper;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.routing.ModelCatalogRegistry;
 import com.yonagi.verse.modules.llm.infra.routing.ModelRuntimeMetricsTracker;
+import com.yonagi.verse.modules.llm.infra.routing.SessionStickinessStore;
 import com.yonagi.verse.modules.llm.service.DefaultLlmForwardService;
 import com.yonagi.verse.modules.llm.service.LlmJsonForwardOrchestrator;
 import com.yonagi.verse.modules.llm.service.LlmMediaForwardOrchestrator;
 import com.yonagi.verse.modules.llm.service.LlmStreamForwardOrchestrator;
 import com.yonagi.verse.modules.llm.service.OpenAiModelListCacheReader;
 import com.yonagi.verse.modules.llm.service.PricingResolver;
+import com.yonagi.verse.modules.llm.service.UpstreamFailureException;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
 import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
@@ -39,10 +49,15 @@ import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import com.yonagi.verse.modules.usage.api.BillingMode;
 import com.yonagi.verse.modules.usage.api.PricePeriodType;
 import com.yonagi.verse.modules.usage.api.PricingSnapshot;
+import com.yonagi.verse.modules.usage.api.UpstreamExecutionOutcome;
+import com.yonagi.verse.modules.usage.api.UsageBreakdown;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -79,6 +94,8 @@ class SmartModelRouterTest {
     private ModelRuntimeMetricsTracker metricsTracker;
     private StringRedisTemplate redis;
     private ValueOperations<String, String> valueOps;
+    private HashOperations<String, Object, Object> hashOps;
+    private SimpleMeterRegistry meterRegistry;
     private SmartModelRouter router;
 
     @SuppressWarnings("unchecked")
@@ -94,7 +111,10 @@ class SmartModelRouterTest {
         metricsTracker = new ModelRuntimeMetricsTracker(properties, null);
         redis = mock(StringRedisTemplate.class);
         valueOps = mock(ValueOperations.class);
+        hashOps = mock(HashOperations.class);
+        meterRegistry = new SimpleMeterRegistry();
         when(redis.opsForValue()).thenReturn(valueOps);
+        when(redis.opsForHash()).thenReturn(hashOps);
 
         router = new SmartModelRouter(
                 properties,
@@ -111,6 +131,7 @@ class SmartModelRouterTest {
                 budgetPort,
                 metricsTracker,
                 redis);
+        router.setMeterRegistry(meterRegistry);
     }
 
     @Test
@@ -230,24 +251,26 @@ class SmartModelRouterTest {
         when(budgetPort.findKnownUnavailableOrExhaustedModelIds(eq(10L), anyCollection())).thenReturn(Set.of());
         when(circuitBreaker.isOpen(anyString())).thenReturn(false);
 
-        // 粘性命中 m2 且 rateLimiter Redis 故障自动降级
-        when(valueOps.get(anyString())).thenReturn("102:1");
+        // 粘性命中 m2（DYNAMIC 默认读取 v2 Hash）且 rateLimiter Redis 故障自动降级
+        when(hashOps.entries(anyString())).thenReturn(Map.of("sid", "102", "tier", "1", "gen", "3", "slow", "0", "updatedAt", "1000"));
         RoutingPlan stickyPlan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
                 "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}",
                 "auto", RouteRequestOptions.of(null, "sess-1"), Instant.now(), false);
         assertEquals(102L, stickyPlan.candidates().getFirst().service().getServiceId());
         assertTrue(stickyPlan.stickyHit());
+        assertEquals(3L, stickyPlan.stickyAnchor().generation());
 
-        // 复杂度跃升 >= 2 档（L1 -> L4）时主动打破粘性
+        // 复杂度跃升 >= 2 档（L1 -> L4）时主动打破粘性，同时保留原 anchor 代际供成功后 CAS 迁移
         RoutingPlan brokenPlan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
                 "{\"model\":\"auto\",\"reasoning_effort\":\"high\","
                         + "\"messages\":[{\"role\":\"user\",\"content\":\"证明定理\"}]}",
                 "auto", RouteRequestOptions.of(null, "sess-1"), Instant.now(), false);
         assertFalse(brokenPlan.stickyHit());
         assertEquals(101L, brokenPlan.candidates().getFirst().service().getServiceId());
+        assertEquals(3L, brokenPlan.stickyAnchor().generation());
 
         // Redis 粘性读取异常也不中断主链路
-        when(valueOps.get(anyString())).thenThrow(new RuntimeException("redis timeout"));
+        when(hashOps.entries(anyString())).thenThrow(new RuntimeException("redis timeout"));
         RoutingPlan degraded = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
                 "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}",
                 "auto", RouteRequestOptions.of(null, "sess-1"), Instant.now(), false);
@@ -620,10 +643,11 @@ class SmartModelRouterTest {
         assertEquals(402L, codingPlan.candidates().getFirst().service().getServiceId());
         assertEquals("auto:coding", codingPlan.headersFor(codingPlan.candidates().getFirst(), 1).requestedModel());
 
-        // 会话粘性 key 必须包含 routeAlias slug 维度（:coding:）而非默认组 :default:，防止跨组串池
+        // 会话粘性 key 必须包含 v2 前缀、routeAlias slug 维度（:coding:）与来源段（:hdr:），防止跨组串池
         org.mockito.ArgumentCaptor<String> stickyKeyCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
-        verify(valueOps).get(stickyKeyCaptor.capture());
-        assertTrue(stickyKeyCaptor.getValue().contains(":coding:"));
+        verify(hashOps).entries(stickyKeyCaptor.capture());
+        assertTrue(stickyKeyCaptor.getValue().startsWith("verse:llm-routing:sticky:v2:"));
+        assertTrue(stickyKeyCaptor.getValue().contains(":coding:hdr:"));
         assertFalse(stickyKeyCaptor.getValue().contains(":default:"));
 
         // OpenAI /models 仅透出已启用的 auto:coding（不透出已关闭的默认 auto 与已停用的 auto:support）
@@ -648,6 +672,438 @@ class SmartModelRouterTest {
                 RouteRequestOptions.EMPTY, now, false));
         assertEquals(LlmForwardErrorCodeEnum.SMART_ROUTING_DISABLED.code(), masterDisabled.getErrorCode());
         assertTrue(router.listExposedOpenAiAliases(10L, standard).isEmpty());
+    }
+
+    @Test
+    void responsesPreviousResponseIdEnforcesStrongBindingSmoothDrainDrift429AndFailClosed() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot standard = tenant(10L, "TEAM", TenantPlanTier.STANDARD);
+        Instant now = Instant.parse("2026-12-31T10:00:40Z"); // 当前分钟剩余 20s
+
+        // 租户显式关闭软粘性，验证 Responses 强绑定仍强制生效
+        LlmRoutePolicyDO defaultRow = new LlmRoutePolicyDO();
+        defaultRow.setPolicyId(1L);
+        defaultRow.setTenantId(10L);
+        defaultRow.setRouteAlias("auto");
+        defaultRow.setEnabled(1);
+        defaultRow.setDefaultGroupEnabled(1);
+        defaultRow.setDefaultStrategy("BALANCED");
+        defaultRow.setSessionStickinessEnabled(0);
+        defaultRow.setStickinessTtlSeconds(1800);
+        defaultRow.setMaxFailoverAttempts(3);
+        defaultRow.setUnpricedModelPolicy("MEDIAN_FALLBACK");
+
+        LlmRoutePolicyDO codingRow = new LlmRoutePolicyDO();
+        codingRow.setPolicyId(2L);
+        codingRow.setTenantId(10L);
+        codingRow.setRouteAlias("auto:coding");
+        codingRow.setEnabled(1);
+        codingRow.setDefaultStrategy("QUALITY_FIRST");
+        codingRow.setSessionStickinessEnabled(0);
+        codingRow.setStickinessTtlSeconds(1800);
+        codingRow.setMaxFailoverAttempts(3);
+        codingRow.setUnpricedModelPolicy("MEDIAN_FALLBACK");
+
+        LlmServiceDO m1 = service(501L, 10L, "gpt-main", "openai", "gpt-4o");
+        LlmServiceDO m2 = service(502L, 10L, "gpt-other", "openai", "gpt-4o-mini");
+        when(cacheReader.loadRoutePolicies(10L)).thenReturn(new RouteCandidateCacheReader.CachedRoutePolicies(List.of(
+                new RouteCandidateCacheReader.CachedRouteGroupEntry(defaultRow, List.of()),
+                new RouteCandidateCacheReader.CachedRouteGroupEntry(codingRow, List.of(502L))
+        )));
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                responsesEntry(m1, true),
+                responsesEntry(m2, true)
+        )));
+        when(serviceMapper.selectCallableServiceIds(10L)).thenReturn(List.of(501L, 502L));
+        when(pricingResolver.resolveBatch(eq(10L), anyCollection(), any())).thenReturn(Map.of());
+        when(rateLimiter.peekModelUsage(anyList())).thenReturn(Map.of());
+        when(budgetPort.findKnownUnavailableOrExhaustedModelIds(eq(10L), anyCollection())).thenReturn(Set.of());
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+
+        // 验证使用 PINNED_FAST_PATH 跳过 ONNX
+        ComplexityClassifier spyClassifier = org.mockito.Mockito.spy(new HeuristicComplexityClassifier());
+        SmartModelRouter pinnedRouter = new SmartModelRouter(
+                properties, cacheReader, serviceMapper, new RequestFeatureExtractor(), spyClassifier,
+                new HardConstraintFilter(), new ModelCapabilityProfileResolver(new ModelCatalogRegistry()),
+                new MultiObjectiveRouteScorer(), pricingResolver, circuitBreaker, rateLimiter,
+                budgetPort, metricsTracker, new DynamicStickinessPolicy(), new SessionStickinessStore(redis));
+        pinnedRouter.setMeterRegistry(meterRegistry);
+
+        // 1. 即使软粘性关闭，终态合法 Responses 响应（status=completed, error=null）仍写入绑定；异常终态不写
+        RoutingPlan initialPlan = pinnedRouter.plan(ctx, standard, ModelOperation.RESPONSES,
+                "{\"model\":\"auto\",\"input\":\"start\"}", "auto", RouteRequestOptions.EMPTY, now, false);
+        pinnedRouter.onAutoExecutionSuccess(ctx, standard, initialPlan, m1, ModelOperation.RESPONSES,
+                0L, 400L, JSONObject.of("id", "resp_bad", "status", "failed"), null);
+        verify(valueOps, never()).set(anyString(), anyString(), anyLong(), any());
+
+        pinnedRouter.onAutoExecutionSuccess(ctx, standard, initialPlan, m1, ModelOperation.RESPONSES,
+                0L, 400L, JSONObject.of("id", "resp_ok_1", "status", "completed"), null);
+        verify(valueOps).set(org.mockito.ArgumentMatchers.startsWith("verse:llm-routing:resp-bind:10:99:"),
+                org.mockito.ArgumentMatchers.contains("\"sid\":501"), eq(43_200L), eq(java.util.concurrent.TimeUnit.SECONDS));
+
+        // 2. 携带 previous_response_id 命中映射 -> 严格锁回 501L，pinned=true, candidates.size()==1，且传 PINNED_FAST_PATH
+        //    同时即使无锁预算软提示标记 501L（如对账暂存瞬时不可用），planResponsesPinned 也跳过软提示不误报 400 A000816，交由执行期强一致区分 503/400
+        org.mockito.Mockito.clearInvocations(budgetPort);
+        when(budgetPort.findKnownUnavailableOrExhaustedModelIds(eq(10L), anyCollection())).thenReturn(Set.of(501L));
+        String followUpBody = "{\"model\":\"auto\",\"previous_response_id\":\"resp_ok_1\",\"input\":\"continue\"}";
+        when(valueOps.get(anyString())).thenReturn("{\"sid\":501,\"p\":\"openai\",\"m\":\"gpt-4o\"}");
+        RoutingPlan pinnedPlan = pinnedRouter.plan(ctx, standard, ModelOperation.RESPONSES,
+                followUpBody, "auto", RouteRequestOptions.EMPTY, now, false);
+        assertTrue(pinnedPlan.pinned());
+        assertEquals(1, pinnedPlan.candidates().size());
+        assertEquals(501L, pinnedPlan.candidates().getFirst().service().getServiceId());
+        verify(budgetPort, never()).findKnownUnavailableOrExhaustedModelIds(eq(10L), anyCollection());
+        verify(spyClassifier).classify(any(), org.mockito.ArgumentMatchers.anyDouble(),
+                eq(ClassificationInvocationMode.PINNED_FAST_PATH));
+        when(budgetPort.findKnownUnavailableOrExhaustedModelIds(eq(10L), anyCollection())).thenReturn(Set.of());
+
+        // 3. OPEN-04(2) Smooth Drain：默认 auto 组关闭 m1 的 participate_in_auto=0，但 m1 启用健康 -> 存量响应链放行并记 hit_draining；新会话排除 m1
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                responsesEntry(m1, false),
+                responsesEntry(m2, true)
+        )));
+        RoutingPlan drainingPlan = pinnedRouter.plan(ctx, standard, ModelOperation.RESPONSES,
+                followUpBody, "auto", RouteRequestOptions.EMPTY, now, false);
+        assertTrue(drainingPlan.pinned());
+        assertEquals(501L, drainingPlan.candidates().getFirst().service().getServiceId());
+        assertEquals(1.0D, meterRegistry.counter("verse.llm.routing.responses.binding",
+                "action", "lookup", "outcome", "hit_draining").count());
+
+        RoutingPlan newSessionPlan = pinnedRouter.plan(ctx, standard, ModelOperation.RESPONSES,
+                "{\"model\":\"auto\",\"input\":\"fresh\"}", "auto", RouteRequestOptions.EMPTY, now, false);
+        assertFalse(newSessionPlan.pinned());
+        assertEquals(502L, newSessionPlan.candidates().getFirst().service().getServiceId());
+
+        // 4. OPEN-04(1) 自定义组 auto:coding 不含 501L -> 快速失败 400 A000816
+        ClientException notInGroup = assertThrows(ClientException.class, () -> pinnedRouter.plan(
+                ctx, standard, ModelOperation.RESPONSES, followUpBody, "auto:coding",
+                RouteRequestOptions.EMPTY, now, false));
+        assertEquals(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE.code(), notInGroup.getErrorCode());
+
+        // 5. 配置漂移（模型名已改为 gpt-5）-> 快速失败 400 A000816
+        when(valueOps.get(anyString())).thenReturn("{\"sid\":501,\"p\":\"openai\",\"m\":\"gpt-3.5-legacy\"}");
+        ClientException drifted = assertThrows(ClientException.class, () -> pinnedRouter.plan(
+                ctx, standard, ModelOperation.RESPONSES, followUpBody, "auto",
+                RouteRequestOptions.EMPTY, now, false));
+        assertEquals(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE.code(), drifted.getErrorCode());
+
+        // 6. 原模型 429 冷却 -> 抛 RouteRateLimitException(429 A000814) 且携带动态 Retry-After
+        when(valueOps.get(anyString())).thenReturn("{\"sid\":501,\"p\":\"openai\",\"m\":\"gpt-4o\"}");
+        metricsTracker.recordFailure(501L, new UpstreamFailureException(
+                "429", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true, UpstreamExecutionOutcome.REJECTED, true, 429, null));
+        RouteRateLimitException rlEx = assertThrows(RouteRateLimitException.class, () -> pinnedRouter.plan(
+                ctx, standard, ModelOperation.RESPONSES, followUpBody, "auto",
+                RouteRequestOptions.EMPTY, now, false));
+        assertEquals(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_RATE_LIMITED.code(), rlEx.getErrorCode());
+        assertTrue(rlEx.getRetryAfterSeconds() >= 1L && rlEx.getRetryAfterSeconds() <= 20L);
+
+        // 7. 原模型 401 冷却（永久凭证问题，且 60s > 20s 覆盖冷却原因）-> 抛 400 A000816
+        metricsTracker.recordFailure(501L, new UpstreamFailureException(
+                "401", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, false, UpstreamExecutionOutcome.REJECTED, false, 401, null));
+        ClientException authEx = assertThrows(ClientException.class, () -> pinnedRouter.plan(
+                ctx, standard, ModelOperation.RESPONSES, followUpBody, "auto",
+                RouteRequestOptions.EMPTY, now, false));
+        assertEquals(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE.code(), authEx.getErrorCode());
+
+        // 8. 映射过期或跨 API Key 缺失 -> 抛 400 A000815；空白 previous_response_id 也不得回退 X-Verse-Session-Id
+        when(valueOps.get(anyString())).thenReturn(null);
+        ClientException notFound = assertThrows(ClientException.class, () -> pinnedRouter.plan(
+                ctx, standard, ModelOperation.RESPONSES, followUpBody, "auto",
+                RouteRequestOptions.of(null, "hdr-should-not-fallback"), now, false));
+        assertEquals(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_NOT_FOUND.code(), notFound.getErrorCode());
+
+        ClientException blankPrev = assertThrows(ClientException.class, () -> pinnedRouter.plan(
+                ctx, standard, ModelOperation.RESPONSES,
+                "{\"model\":\"auto\",\"previous_response_id\":\"   \",\"input\":\"hi\"}", "auto",
+                RouteRequestOptions.of(null, "hdr-should-not-fallback"), now, false));
+        assertEquals(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_NOT_FOUND.code(), blankPrev.getErrorCode());
+
+        // 9. Redis 故障查找强绑定 -> Fail-Closed 抛 503 B000801，严禁跨模型转发
+        when(valueOps.get(anyString())).thenThrow(new RuntimeException("redis unavailable"));
+        ClientException failClosed = assertThrows(ClientException.class, () -> pinnedRouter.plan(
+                ctx, standard, ModelOperation.RESPONSES, followUpBody, "auto",
+                RouteRequestOptions.EMPTY, now, false));
+        assertEquals(LlmForwardErrorCodeEnum.ROUTER_FAILED.code(), failClosed.getErrorCode());
+        assertEquals(1.0D, meterRegistry.counter("verse.llm.routing.responses.binding",
+                "action", "lookup", "outcome", "redis_error").count());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void dynamicStickinessSupportsPromptCacheKeyMigrationTombstoneAndStaticRollbackWithUnifiedMetrics() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot standard = tenant(10L, "TEAM", TenantPlanTier.STANDARD);
+        Instant now = Instant.now();
+
+        LlmServiceDO m1 = service(601L, 10L, "m1", "openai", "gpt-4o");
+        LlmServiceDO m2 = service(602L, 10L, "m2", "openai", "gpt-4o");
+        when(cacheReader.loadPolicy(10L)).thenReturn(null);
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(m1, List.of(), true),
+                entry(m2, List.of(), true)
+        )));
+        when(serviceMapper.selectCallableServiceIds(10L)).thenReturn(List.of(601L, 602L));
+        when(pricingResolver.resolveBatch(eq(10L), anyCollection(), any())).thenReturn(Map.of(
+                601L, new PricingSnapshot(1L, BillingMode.TOKEN, "CNY", PricePeriodType.BASE, null,
+                        new BigDecimal("100"), new BigDecimal("20"), new BigDecimal("300"), null, Instant.EPOCH, null),
+                602L, new PricingSnapshot(2L, BillingMode.TOKEN, "CNY", PricePeriodType.BASE, null,
+                        new BigDecimal("100"), new BigDecimal("20"), new BigDecimal("300"), null, Instant.EPOCH, null)
+        ));
+        when(rateLimiter.peekModelUsage(anyList())).thenReturn(Map.of());
+        when(budgetPort.findKnownUnavailableOrExhaustedModelIds(eq(10L), anyCollection())).thenReturn(Set.of());
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+
+        // 1. 仅传 prompt_cache_key 命中 m2（429 冷却触发迁移至 m1）
+        when(hashOps.entries(anyString())).thenReturn(Map.of("sid", "602", "tier", "1", "gen", "4", "slow", "0", "updatedAt", "1000"));
+        metricsTracker.recordFailure(602L, new UpstreamFailureException(
+                "429", LlmForwardErrorCodeEnum.UPSTREAM_ERROR, true, UpstreamExecutionOutcome.REJECTED, true, 429, null));
+
+        RoutingPlan migratedPlan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                "{\"model\":\"auto\",\"prompt_cache_key\":\"agent-pck-1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "auto", RouteRequestOptions.EMPTY, now, false);
+        assertEquals(601L, migratedPlan.candidates().getFirst().service().getServiceId());
+        assertEquals(StickyMigrationReason.COOLDOWN, migratedPlan.migrationReason());
+        assertEquals(4L, migratedPlan.stickyAnchor().generation());
+        assertEquals(1.0D, meterRegistry.counter("verse.llm.routing.stickiness",
+                "source", "prompt_cache_key", "result", "migrated_cooldown").count());
+
+        // 成功后 CAS 提交推进至 601L 并记录 migration=success + 缓存命中 Token 指标
+        when(redis.execute(any(RedisScript.class), anyList(), any(Object[].class))).thenReturn(3L);
+        UsageBreakdown usage = new UsageBreakdown(2000L, 1500L, 0L, 200L, 2200L, "EXACT", "openai", null, true);
+        router.onAutoExecutionSuccess(ctx, standard, migratedPlan, m1, ModelOperation.CHAT_COMPLETIONS,
+                0L, 500L, null, usage);
+        assertEquals(1.0D, meterRegistry.counter("verse.llm.routing.stickiness.anchor.writes",
+                "source", "prompt_cache_key", "outcome", "migrated").count());
+        assertEquals(1.0D, meterRegistry.counter("verse.llm.routing.stickiness.migration",
+                "source", "prompt_cache_key", "reason", "cooldown", "outcome", "success").count());
+        assertEquals(2000.0D, meterRegistry.counter("verse.llm.routing.cache.input.tokens",
+                "sticky_hit", "false").count());
+        assertEquals(1500.0D, meterRegistry.counter("verse.llm.routing.cache.hit.tokens",
+                "sticky_hit", "false").count());
+
+        // 2. 读取墓碑（sid=0, gen=5）保留 expectedGen=5，绝不重置为 0
+        when(hashOps.entries(anyString())).thenReturn(Map.of("sid", "0", "tier", "0", "gen", "5", "slow", "0", "updatedAt", "2000"));
+        RoutingPlan afterTombstone = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                "{\"model\":\"auto\",\"prompt_cache_key\":\"agent-pck-1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "auto", RouteRequestOptions.EMPTY, now, false);
+        assertTrue(afterTombstone.stickyAnchor().isTombstone());
+        assertEquals(5L, afterTombstone.stickyAnchor().generation());
+
+        // 3. 非法 prompt_cache_key 记录 invalid_skipped 而不阻断转发
+        router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                "{\"model\":\"auto\",\"prompt_cache_key\":999,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "auto", RouteRequestOptions.EMPTY, now, false);
+        assertEquals(1.0D, meterRegistry.counter("verse.llm.routing.stickiness",
+                "source", "prompt_cache_key", "result", "invalid_skipped").count());
+
+        // 4. 紧急一键回退至 STATIC 模式：改读 v1 valueOps 且仍使用统一双标签（零 Prometheus 冲突）
+        properties.getStickiness().setMode(LlmRoutingProperties.StickinessMode.STATIC);
+        when(valueOps.get(anyString())).thenReturn("601:1");
+        RoutingPlan staticPlan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "auto", RouteRequestOptions.of(null, "hdr-static"), now, false);
+        assertTrue(staticPlan.stickyHit());
+        assertEquals(1.0D, meterRegistry.counter("verse.llm.routing.stickiness",
+                "source", "header", "result", "hit").count());
+    }
+
+    @Test
+    void mixedTierPoolEvaluatesLatencyBackoffStrictlyWithinQualityGateAndPreservesSingleFlagshipMetrics() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot standard = tenant(10L, "TEAM", TenantPlanTier.STANDARD);
+        Instant now = Instant.now();
+
+        // 混编默认 auto 池：2 个 L1 快速小模型（TTFT 400/500ms）+ 2 个 L4 慢旗舰推理模型（TTFT 2800/2700ms）
+        LlmServiceDO fastMini1 = service(701L, 10L, "mini-1", "openai", "gpt-4o-mini");
+        LlmServiceDO fastMini2 = service(702L, 10L, "mini-2", "openai", "gpt-4o-mini");
+        LlmServiceDO flagshipA = service(703L, 10L, "reasoner-a", "deepseek", "deepseek-reasoner");
+        LlmServiceDO flagshipB = service(704L, 10L, "reasoner-b", "deepseek", "deepseek-reasoner");
+        flagshipA.setApiKey("SUPER_SECRET_ENC_KEY_703");
+        flagshipA.setProviderSettings("{\"secret_token\":\"tok_xyz\"}");
+
+        PricingSnapshot discounted = new PricingSnapshot(1L, BillingMode.TOKEN, "CNY", PricePeriodType.BASE, null,
+                new BigDecimal("100"), new BigDecimal("20"), new BigDecimal("300"), null, Instant.EPOCH, null);
+
+        when(cacheReader.loadPolicy(10L)).thenReturn(null);
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(fastMini1, List.of(), true),
+                entry(fastMini2, List.of(), true),
+                entry(flagshipA, List.of("reasoning"), true),
+                entry(flagshipB, List.of("reasoning"), true)
+        )));
+        when(serviceMapper.selectCallableServiceIds(10L)).thenReturn(List.of(701L, 702L, 703L, 704L));
+        when(pricingResolver.resolveBatch(eq(10L), anyCollection(), any())).thenReturn(Map.of(
+                701L, discounted, 702L, discounted, 703L, discounted, 704L, discounted));
+        when(rateLimiter.peekModelUsage(anyList())).thenReturn(Map.of());
+        when(budgetPort.findKnownUnavailableOrExhaustedModelIds(eq(10L), anyCollection())).thenReturn(Set.of());
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+
+        // 注入充足流式 TTFT 样本（>= 3）：L1=400/500ms，L4 旗舰 A=2800ms、B=2700ms
+        for (int i = 0; i < 4; i++) {
+            metricsTracker.recordSuccess(701L, 400L, 900L);
+            metricsTracker.recordSuccess(702L, 500L, 1_000L);
+            metricsTracker.recordSuccess(703L, 2_800L, 6_000L);
+            metricsTracker.recordSuccess(704L, 2_700L, 5_800L);
+        }
+
+        String longPrefix = "System architecture specification and theorem background. ".repeat(160);
+        String l4StreamBody = "{\"model\":\"auto\",\"stream\":true,\"reasoning_effort\":\"high\","
+                + "\"messages\":["
+                + "{\"role\":\"system\",\"content\":\"" + longPrefix + "\"},"
+                + "{\"role\":\"user\",\"content\":\"Prove the convergence theorem step-by-step using mathematical induction and dynamic programming.\"}"
+                + "]}";
+
+        // 1. 两个同档旗舰过质量门槛：粘性 A(2800ms) 仅与同档 B(2700ms) 比较，不被已被门槛淘汰的 L1(400/500ms) 拉低中位引发乒乓切换
+        when(hashOps.entries(anyString())).thenReturn(Map.of(
+                "sid", "703", "tier", "4", "gen", "2", "slow", "0", "updatedAt", "1000"));
+        RoutingPlan twoFlagshipPlan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                l4StreamBody, "auto", RouteRequestOptions.of(null, "sess-mixed-secret-id"), now, false);
+        assertEquals(703L, twoFlagshipPlan.candidates().getFirst().service().getServiceId());
+        assertEquals(StickyMigrationReason.NONE, twoFlagshipPlan.migrationReason());
+        assertTrue(twoFlagshipPlan.stickyHit());
+        assertFalse(twoFlagshipPlan.stickyAnchorUnhealthy());
+        assertEquals(2_700.0D, twoFlagshipPlan.poolHealthyMedianLatencyMs(), 1.0D);
+        assertTrue(twoFlagshipPlan.expectedStickyCachedTokens() > 0L);
+        assertEquals(1.0D, meterRegistry.counter("verse.llm.routing.stickiness",
+                "source", "header", "result", "hit").count());
+        assertEquals(0.0D, meterRegistry.counter("verse.llm.routing.stickiness",
+                "source", "header", "result", "migrated_latency").count());
+
+        // 验证 RoutingPlan 与 PlannedCandidate 的 toString() 严格脱敏（INV-06）
+        String planText = twoFlagshipPlan.toString();
+        assertFalse(planText.contains("sess-mixed-secret-id"));
+        assertFalse(planText.contains("SUPER_SECRET_ENC_KEY_703"));
+        assertFalse(planText.contains("tok_xyz"));
+        assertTrue(planText.contains("hasSessionId=true"));
+        String candidateText = twoFlagshipPlan.candidates().getFirst().toString();
+        assertFalse(candidateText.contains("SUPER_SECRET_ENC_KEY_703"));
+        assertFalse(candidateText.contains("tok_xyz"));
+
+        // 2. 冷启动无锚点场景：poolHealthyMedianLatencyMs 也必须仅在 L4 达标子集内计算（(2700+2800)/2 = 2750ms），不被 L1 污染
+        when(hashOps.entries(anyString())).thenReturn(Map.of());
+        RoutingPlan coldL4Plan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                l4StreamBody, "auto", RouteRequestOptions.EMPTY, now, false);
+        assertEquals(2_750.0D, coldL4Plan.poolHealthyMedianLatencyMs(), 1.0D);
+
+        // 3. 池内仅 1 个旗舰 A 过质量门槛（即使单会话连续慢计数 == 2）：不得误触发 LATENCY_GLOBAL / LATENCY_SESSION 或污染指标
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(fastMini1, List.of(), true),
+                entry(fastMini2, List.of(), true),
+                entry(flagshipA, List.of("reasoning"), true)
+        )));
+        when(serviceMapper.selectCallableServiceIds(10L)).thenReturn(List.of(701L, 702L, 703L));
+        when(hashOps.entries(anyString())).thenReturn(Map.of(
+                "sid", "703", "tier", "4", "gen", "2", "slow", "2", "updatedAt", "1000"));
+        RoutingPlan singleFlagshipPlan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                l4StreamBody, "auto", RouteRequestOptions.of(null, "sess-single-flagship"), now, false);
+        assertEquals(1, singleFlagshipPlan.candidates().size());
+        assertEquals(703L, singleFlagshipPlan.candidates().getFirst().service().getServiceId());
+        assertEquals(StickyMigrationReason.NONE, singleFlagshipPlan.migrationReason());
+        assertTrue(singleFlagshipPlan.stickyHit());
+        assertEquals(0.0D, singleFlagshipPlan.poolHealthyMedianLatencyMs());
+        assertTrue(singleFlagshipPlan.expectedStickyCachedTokens() > 0L);
+        assertEquals(0.0D, meterRegistry.counter("verse.llm.routing.stickiness",
+                "source", "header", "result", "migrated_latency").count());
+        // 单旗舰执行失败时也不得虚报 migration{outcome="failed"}
+        router.onAutoExecutionFailure(ctx, standard, singleFlagshipPlan, true);
+        assertEquals(0.0D, meterRegistry.counter("verse.llm.routing.stickiness.migration",
+                "source", "header", "reason", "latency_global", "outcome", "failed").count());
+        assertEquals(0.0D, meterRegistry.counter("verse.llm.routing.stickiness.migration",
+                "source", "header", "reason", "latency_session", "outcome", "failed").count());
+
+        // 4. 两个旗舰恢复在线且 A 相对同档 B 真正劣化（>= 2 × 2700ms = 5400ms）：正确触发 LATENCY_GLOBAL 迁至 B
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(fastMini1, List.of(), true),
+                entry(flagshipA, List.of("reasoning"), true),
+                entry(flagshipB, List.of("reasoning"), true)
+        )));
+        when(serviceMapper.selectCallableServiceIds(10L)).thenReturn(List.of(701L, 703L, 704L));
+        for (int i = 0; i < 15; i++) {
+            metricsTracker.recordSuccess(703L, 7_000L, 12_000L);
+        }
+        when(hashOps.entries(anyString())).thenReturn(Map.of(
+                "sid", "703", "tier", "4", "gen", "2", "slow", "0", "updatedAt", "1000"));
+        RoutingPlan realBackoffPlan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                l4StreamBody, "auto", RouteRequestOptions.of(null, "sess-mixed-secret-id"), now, false);
+        assertEquals(704L, realBackoffPlan.candidates().getFirst().service().getServiceId());
+        assertEquals(StickyMigrationReason.LATENCY_GLOBAL, realBackoffPlan.migrationReason());
+        assertFalse(realBackoffPlan.stickyHit());
+        assertFalse(realBackoffPlan.stickyAnchorUnhealthy());
+        assertEquals(1.0D, meterRegistry.counter("verse.llm.routing.stickiness",
+                "source", "header", "result", "migrated_latency").count());
+    }
+
+    @Test
+    void distinguishesPerTurnIncompatibilityFromTrulyUnhealthyOrOfflineStickyAnchor() {
+        UserContext ctx = new UserContext().setUserId(1L).setCurrentTenantId(10L).setApiKeyId(99L);
+        TenantSnapshot standard = tenant(10L, "TEAM", TenantPlanTier.STANDARD);
+        Instant now = Instant.now();
+
+        LlmServiceDO textMini = service(801L, 10L, "text-mini", "openai", "gpt-4o-mini");
+        LlmServiceDO visionFlagship = service(802L, 10L, "vision-flagship", "deepseek", "deepseek-reasoner");
+        when(cacheReader.loadPolicy(10L)).thenReturn(null);
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(textMini, List.of(), true),
+                entry(visionFlagship, List.of("image-understanding", "reasoning"), true)
+        )));
+        when(serviceMapper.selectCallableServiceIds(10L)).thenReturn(List.of(801L, 802L));
+        when(pricingResolver.resolveBatch(eq(10L), anyCollection(), any())).thenReturn(Map.of());
+        when(rateLimiter.peekModelUsage(anyList())).thenReturn(Map.of());
+        when(budgetPort.findKnownUnavailableOrExhaustedModelIds(eq(10L), anyCollection())).thenReturn(Set.of());
+        when(circuitBreaker.isOpen(anyString())).thenReturn(false);
+
+        // 锚定在健康的纯文本小模型 801L（tier=3 避免触发 L1->L3 升档破粘，专注检验单轮不兼容与质量门槛语义）
+        when(hashOps.entries(anyString())).thenReturn(Map.of(
+                "sid", "801", "tier", "3", "gen", "4", "slow", "0", "updatedAt", "1000"));
+
+        // 1. 单轮多模态图片请求（MISSING_TAG:image-understanding）-> 迁出到 802L，但 stickyAnchorUnhealthy 必须为 false
+        String imageBody = "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":["
+                + "{\"type\":\"text\",\"text\":\"describe this\"},"
+                + "{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.invalid/a.png\"}}"
+                + "]}]}";
+        RoutingPlan imagePlan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                imageBody, "auto", RouteRequestOptions.of(null, "sess-incompat"), now, false);
+        assertEquals(802L, imagePlan.candidates().getFirst().service().getServiceId());
+        assertEquals(StickyMigrationReason.UNAVAILABLE, imagePlan.migrationReason());
+        assertFalse(imagePlan.stickyAnchorUnhealthy(), "单轮多模态能力不兼容不得把健康锚点标为不健康");
+
+        // 2. 单轮 L4 推理请求被质量门槛淘汰（BELOW_QUALITY_GATE）-> 迁出到 802L，stickyAnchorUnhealthy 必须为 false
+        String l4Body = "{\"model\":\"auto\",\"reasoning_effort\":\"high\","
+                + "\"messages\":[{\"role\":\"user\",\"content\":\"Prove the theorem step-by-step using mathematical induction.\"}]}";
+        RoutingPlan qualityGatePlan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                l4Body, "auto", RouteRequestOptions.of(null, "sess-incompat"), now, false);
+        assertEquals(802L, qualityGatePlan.candidates().getFirst().service().getServiceId());
+        assertEquals(StickyMigrationReason.UNAVAILABLE, qualityGatePlan.migrationReason());
+        assertFalse(qualityGatePlan.stickyAnchorUnhealthy(), "单轮未过质量门槛不得把健康锚点标为不健康");
+
+        // 3. 原锚点真正熔断打开（runtimeOnly=true）-> stickyAnchorUnhealthy 必须为 true
+        when(circuitBreaker.isOpen("801")).thenReturn(true);
+        RoutingPlan cbPlan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "auto", RouteRequestOptions.of(null, "sess-incompat"), now, false);
+        assertEquals(802L, cbPlan.candidates().getFirst().service().getServiceId());
+        assertEquals(StickyMigrationReason.UNAVAILABLE, cbPlan.migrationReason());
+        assertTrue(cbPlan.stickyAnchorUnhealthy(), "锚点熔断属于运行态故障，应允许备模失败时墓碑失效");
+
+        // 4. 原锚点主动退出默认 auto 池（OPTED_OUT_OF_AUTO）-> stickyAnchorUnhealthy 必须为 true
+        when(circuitBreaker.isOpen("801")).thenReturn(false);
+        when(cacheReader.loadCandidatePool(10L)).thenReturn(new RouteCandidateCacheReader.CachedCandidatePool(List.of(
+                entry(textMini, List.of(), false),
+                entry(visionFlagship, List.of("image-understanding", "reasoning"), true)
+        )));
+        RoutingPlan optedOutPlan = router.plan(ctx, standard, ModelOperation.CHAT_COMPLETIONS,
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "auto", RouteRequestOptions.of(null, "sess-incompat"), now, false);
+        assertEquals(802L, optedOutPlan.candidates().getFirst().service().getServiceId());
+        assertTrue(optedOutPlan.stickyAnchorUnhealthy(), "锚点退出默认 auto 池应允许失效旧锚点");
+    }
+
+    private RouteCandidateCacheReader.CachedCandidateEntry responsesEntry(LlmServiceDO service, boolean participate) {
+        return new RouteCandidateCacheReader.CachedCandidateEntry(
+                service,
+                List.of(new RouteCandidateCacheReader.OperationBinding(
+                        ModelOperation.RESPONSES.name(), UpstreamProtocol.OPENAI_COMPAT.name())),
+                List.of(), participate, null, null, null, null, 0);
     }
 
     private TenantSnapshot tenant(Long id, String type, TenantPlanTier tier) {

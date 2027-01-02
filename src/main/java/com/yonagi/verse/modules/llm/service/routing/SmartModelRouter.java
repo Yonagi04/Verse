@@ -1,6 +1,6 @@
 package com.yonagi.verse.modules.llm.service.routing;
 
-import com.yonagi.verse.common.constant.RedisKeyConstant;
+import com.alibaba.fastjson2.JSONObject;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.common.resilience.CircuitBreaker;
 import com.yonagi.verse.common.security.UserContext;
@@ -9,6 +9,7 @@ import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.LlmManageErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.PlaygroundModelParameterPolicy;
+import com.yonagi.verse.modules.llm.api.RouteRateLimitException;
 import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.LlmPlanPolicy;
@@ -18,6 +19,8 @@ import com.yonagi.verse.modules.llm.domain.routing.ClassificationInvocationMode;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityAssessment;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityClassifier;
 import com.yonagi.verse.modules.llm.domain.routing.ComplexityTier;
+import com.yonagi.verse.modules.llm.domain.routing.CooldownReason;
+import com.yonagi.verse.modules.llm.domain.routing.DynamicStickinessPolicy;
 import com.yonagi.verse.modules.llm.domain.routing.HardConstraintFilter;
 import com.yonagi.verse.modules.llm.domain.routing.ModelCapabilityProfileResolver;
 import com.yonagi.verse.modules.llm.domain.routing.MultiObjectiveRouteScorer;
@@ -28,37 +31,43 @@ import com.yonagi.verse.modules.llm.domain.routing.RouteCandidateDescriptor;
 import com.yonagi.verse.modules.llm.domain.routing.RoutePolicyConfig;
 import com.yonagi.verse.modules.llm.domain.routing.RouteStrategy;
 import com.yonagi.verse.modules.llm.domain.routing.RouteWeights;
+import com.yonagi.verse.modules.llm.domain.routing.SessionIdentity;
+import com.yonagi.verse.modules.llm.domain.routing.StickyAnchorState;
+import com.yonagi.verse.modules.llm.domain.routing.StickyMigrationReason;
 import com.yonagi.verse.modules.llm.domain.routing.UnpricedModelPolicy;
 import com.yonagi.verse.modules.llm.infra.config.LlmRoutingProperties;
 import com.yonagi.verse.modules.llm.infra.entity.LlmRoutePolicyDO;
+import com.yonagi.verse.modules.llm.infra.entity.LlmServiceDO;
 import com.yonagi.verse.modules.llm.infra.mapper.LlmServiceMapper;
 import com.yonagi.verse.modules.llm.infra.routing.ModelRuntimeMetricsTracker;
+import com.yonagi.verse.modules.llm.infra.routing.SessionStickinessStore;
 import com.yonagi.verse.modules.llm.service.PricingResolver;
+import com.yonagi.verse.modules.llm.service.UpstreamFailureException;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
 import com.yonagi.verse.modules.tenant.api.TenantPlanEntitlement;
 import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.usage.api.PricingSnapshot;
+import com.yonagi.verse.modules.usage.api.UsageBreakdown;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Verse 智能模型路由核心引擎（五阶段路由漏斗编排，支持默认 {@code auto} 组与自定义命名路由组 {@code auto:<slug>}）。
@@ -89,7 +98,8 @@ public class SmartModelRouter {
     private final RateLimiter rateLimiter;
     private final InvocationBudgetPort budgetPort;
     private final ModelRuntimeMetricsTracker metricsTracker;
-    private final StringRedisTemplate stringRedisTemplate;
+    private final DynamicStickinessPolicy dynamicStickinessPolicy;
+    private final SessionStickinessStore stickinessStore;
     private volatile MeterRegistry meterRegistry;
 
     @Autowired
@@ -106,7 +116,8 @@ public class SmartModelRouter {
                             RateLimiter rateLimiter,
                             InvocationBudgetPort budgetPort,
                             ModelRuntimeMetricsTracker metricsTracker,
-                            @Autowired(required = false) StringRedisTemplate stringRedisTemplate) {
+                            DynamicStickinessPolicy dynamicStickinessPolicy,
+                            SessionStickinessStore stickinessStore) {
         this.properties = properties;
         this.cacheReader = cacheReader;
         this.serviceMapper = serviceMapper;
@@ -120,12 +131,39 @@ public class SmartModelRouter {
         this.rateLimiter = rateLimiter;
         this.budgetPort = budgetPort;
         this.metricsTracker = metricsTracker;
-        this.stringRedisTemplate = stringRedisTemplate;
+        this.dynamicStickinessPolicy = dynamicStickinessPolicy == null
+                ? new DynamicStickinessPolicy() : dynamicStickinessPolicy;
+        this.stickinessStore = stickinessStore == null
+                ? new SessionStickinessStore(null) : stickinessStore;
+    }
+
+    /** 兼容既有 14 参构造器（供遗留单元测试直接实例化）。 */
+    public SmartModelRouter(LlmRoutingProperties properties,
+                            RouteCandidateCacheReader cacheReader,
+                            LlmServiceMapper serviceMapper,
+                            RequestFeatureExtractor featureExtractor,
+                            ComplexityClassifier complexityClassifier,
+                            HardConstraintFilter hardConstraintFilter,
+                            ModelCapabilityProfileResolver profileResolver,
+                            MultiObjectiveRouteScorer scorer,
+                            PricingResolver pricingResolver,
+                            CircuitBreaker circuitBreaker,
+                            RateLimiter rateLimiter,
+                            InvocationBudgetPort budgetPort,
+                            ModelRuntimeMetricsTracker metricsTracker,
+                            StringRedisTemplate stringRedisTemplate) {
+        this(properties, cacheReader, serviceMapper, featureExtractor, complexityClassifier,
+                hardConstraintFilter, profileResolver, scorer, pricingResolver, circuitBreaker,
+                rateLimiter, budgetPort, metricsTracker,
+                new DynamicStickinessPolicy(), new SessionStickinessStore(stringRedisTemplate));
     }
 
     @Autowired(required = false)
     public void setMeterRegistry(MeterRegistry meterRegistry) {
         this.meterRegistry = meterRegistry;
+        if (this.stickinessStore != null) {
+            this.stickinessStore.setMeterRegistry(meterRegistry);
+        }
     }
 
     /**
@@ -173,21 +211,49 @@ public class SmartModelRouter {
         RoutePolicyConfig policy = target.policy();
 
         RequestProfile requestProfile = featureExtractor.extract(body, operation);
+        SessionIdentity sessionIdentity = SessionIdentity.resolve(requestProfile, resolved.sessionId());
+
+        // Responses API previous_response_id 响应链强绑定直达路径（不受租户软粘性开关控制，严禁跨模型切换）。
+        if (!shadowReadOnly && operation == ModelOperation.RESPONSES
+                && isResponsesBindingEnabled() && sessionIdentity.isResponsesBinding()) {
+            return planResponsesPinned(
+                    ctx, tenant, resolved, target, requestProfile, sessionIdentity, requestStartedAt, startNanos);
+        }
+
         ComplexityAssessment assessment = classifySafely(
                 requestProfile, shadowReadOnly ? ClassificationInvocationMode.TENANT_SHADOW : ClassificationInvocationMode.LIVE);
         boolean strategyOverridden = resolved.explicitStrategy() != null;
         RouteStrategy effectiveStrategy = strategyOverridden ? resolved.explicitStrategy() : policy.defaultStrategy();
         RouteWeights effectiveWeights = policy.resolveWeights(effectiveStrategy, strategyOverridden);
+        boolean usingCustomWeights = !strategyOverridden && policy.customWeights() != null;
+
+        boolean dynamicMode = isDynamicStickinessMode();
+        if (!shadowReadOnly && dynamicMode && policy.sessionStickinessEnabled()
+                && sessionIdentity.isInvalidPromptCacheKey()) {
+            recordStickinessMetric(SessionIdentity.Source.PROMPT_CACHE_KEY.metricTag(), "invalid_skipped");
+        }
 
         String stickyGroup = resolved.stickyGroupKey();
-        StickyChoice sticky = (!shadowReadOnly && policy.sessionStickinessEnabled()
-                && resolved.sessionId() != null && ctx != null && ctx.getApiKeyId() != null)
-                ? lookupStickiness(tenant.tenantId(), ctx.getApiKeyId(), stickyGroup, resolved.sessionId(), assessment.tier())
-                : StickyChoice.NONE;
+        boolean softStickyActive = !shadowReadOnly && policy.sessionStickinessEnabled()
+                && ctx != null && ctx.getApiKeyId() != null;
+
+        StickyLookup stickyLookup;
+        if (!softStickyActive) {
+            stickyLookup = StickyLookup.NONE;
+        } else if (dynamicMode) {
+            stickyLookup = sessionIdentity.isSoftStickiness()
+                    ? lookupDynamicStickiness(tenant.tenantId(), ctx.getApiKeyId(), stickyGroup, sessionIdentity, assessment.tier())
+                    : StickyLookup.NONE;
+        } else {
+            stickyLookup = resolved.sessionId() != null
+                    ? lookupStaticStickiness(tenant.tenantId(), ctx.getApiKeyId(), stickyGroup, resolved.sessionId(), assessment.tier())
+                    : StickyLookup.NONE;
+        }
 
         EvaluationContext eval = evaluatePool(
-                tenant, requestProfile, assessment, policy, effectiveWeights,
-                target.explicitMemberIds(), sticky.serviceId(), requestStartedAt, shadowReadOnly, false);
+                tenant, requestProfile, assessment, policy, effectiveStrategy, effectiveWeights,
+                usingCustomWeights, target.explicitMemberIds(), stickyLookup, dynamicMode,
+                requestStartedAt, shadowReadOnly, false);
 
         long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         if (eval.candidates().isEmpty()) {
@@ -202,13 +268,22 @@ public class SmartModelRouter {
             throw new ClientException(emptyMsg, LlmForwardErrorCodeEnum.CAPABILITY_UNSUPPORTED);
         }
 
-        boolean stickyHit = sticky.serviceId() != null
-                && sticky.serviceId().equals(eval.candidates().getFirst().service().getServiceId());
-        if (!shadowReadOnly && resolved.sessionId() != null && policy.sessionStickinessEnabled()) {
-            String stickyOutcome = sticky.brokenByEscalation() ? "broken_escalation"
-                    : sticky.serviceId() == null ? "miss"
-                    : stickyHit ? "hit" : "broken_unavailable";
-            recordStickinessMetric(stickyOutcome);
+        Long topServiceId = eval.candidates().getFirst().service().getServiceId();
+        boolean stickyHit = stickyLookup.candidateStickyId() != null
+                && !eval.migrationReason().isLatencyBackoff()
+                && stickyLookup.candidateStickyId().equals(topServiceId);
+
+        if (softStickyActive) {
+            if (dynamicMode && sessionIdentity.isSoftStickiness()) {
+                String stickyOutcome = classifyDynamicStickinessResult(stickyLookup, eval, stickyHit);
+                recordStickinessMetric(sessionIdentity.metricSourceTag(), stickyOutcome);
+            } else if (!dynamicMode && resolved.sessionId() != null) {
+                String stickyOutcome = stickyLookup.brokenByEscalation() ? "broken_escalation"
+                        : stickyLookup.candidateStickyId() == null ? "miss"
+                        : stickyHit ? "hit" : "broken_unavailable";
+                // FINDING-05: STATIC 模式与 DYNAMIC 模式统一使用双标签，彻底杜绝 Prometheus 标签数冲突。
+                recordStickinessMetric(SessionIdentity.Source.HEADER_SESSION_ID.metricTag(), stickyOutcome);
+            }
         }
         recordDecision("success", effectiveStrategy.name(), assessment.tier().name(), shadowReadOnly, startNanos);
 
@@ -223,7 +298,198 @@ public class SmartModelRouter {
                 eval.filterOutcome().rejected(),
                 latencyMs,
                 resolved.sessionId(),
-                stickyHit);
+                stickyHit,
+                false,
+                sessionIdentity,
+                stickyLookup.anchor(),
+                eval.migrationReason(),
+                eval.poolHealthyMedianLatencyMs(),
+                eval.expectedStickyCachedTokens(),
+                eval.stickyAnchorUnhealthy());
+    }
+
+    private RoutingPlan planResponsesPinned(UserContext ctx,
+                                            TenantSnapshot tenant,
+                                            RouteAliasResolver.ResolvedRouteRequest resolved,
+                                            TargetGroupResolution target,
+                                            RequestProfile requestProfile,
+                                            SessionIdentity sessionIdentity,
+                                            Instant requestStartedAt,
+                                            long startNanos) {
+        RoutePolicyConfig policy = target.policy();
+        boolean strategyOverridden = resolved.explicitStrategy() != null;
+        RouteStrategy effectiveStrategy = strategyOverridden ? resolved.explicitStrategy() : policy.defaultStrategy();
+        RouteWeights effectiveWeights = policy.resolveWeights(effectiveStrategy, strategyOverridden);
+
+        if (sessionIdentity.isInvalidPreviousResponseId() || ctx == null || ctx.getApiKeyId() == null) {
+            recordResponsesBindingMetric("lookup", "miss");
+            recordDecision("response_chain_not_found", effectiveStrategy.name(), "NONE", false, startNanos);
+            throw new ClientException(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_NOT_FOUND);
+        }
+
+        Optional<SessionStickinessStore.ResponsesBinding> bindingOpt;
+        try {
+            bindingOpt = stickinessStore.lookupResponsesBinding(
+                    tenant.tenantId(), ctx.getApiKeyId(), sessionIdentity.key());
+        } catch (SessionStickinessStore.ResponsesBindingStoreException e) {
+            // INV-05: Responses 强绑定遇 Redis 异常严格 Fail-Closed，严禁盲切他模引发上下文错乱。
+            recordResponsesBindingMetric("lookup", "redis_error");
+            recordDecision("response_chain_redis_error", effectiveStrategy.name(), "NONE", false, startNanos);
+            throw new ClientException("查询响应链映射时存储暂不可用，为避免跨模型上下文错乱已中止转发，请稍后重试",
+                    LlmForwardErrorCodeEnum.ROUTER_FAILED);
+        }
+        if (bindingOpt.isEmpty()) {
+            recordResponsesBindingMetric("lookup", "miss");
+            recordDecision("response_chain_not_found", effectiveStrategy.name(), "NONE", false, startNanos);
+            throw new ClientException(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_NOT_FOUND);
+        }
+        SessionStickinessStore.ResponsesBinding binding = bindingOpt.get();
+
+        // FINDING-10: 强绑定直达路径使用 PINNED_FAST_PATH 跳过 ONNX 推理，零争抢省去最高 35ms 延迟。
+        ComplexityAssessment assessment = classifySafely(
+                requestProfile, ClassificationInvocationMode.PINNED_FAST_PATH);
+
+        RouteCandidateCacheReader.CachedCandidatePool pool = cacheReader.loadCandidatePool(tenant.tenantId());
+        RouteCandidateCacheReader.CachedCandidateEntry boundEntry = null;
+        if (pool != null && pool.entries() != null) {
+            for (RouteCandidateCacheReader.CachedCandidateEntry entry : pool.entries()) {
+                if (entry != null && entry.service() != null
+                        && Long.valueOf(binding.serviceId()).equals(entry.service().getServiceId())) {
+                    boundEntry = entry;
+                    break;
+                }
+            }
+        }
+        Set<Long> callableIds = new HashSet<>(safeCallableIds(tenant.tenantId()));
+        if (boundEntry == null || !callableIds.contains(binding.serviceId())) {
+            recordResponsesBindingMetric("lookup", "unavailable");
+            recordDecision("response_chain_unavailable", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
+            throw new ClientException(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+        }
+
+        // FINDING-07: 校验原模型 provider 与 modelName 未发生配置漂移（防止改绑模型后错打原 responseId）。
+        LlmServiceDO boundService = boundEntry.service();
+        if (!matchesBoundConfig(binding, boundService)) {
+            recordResponsesBindingMetric("lookup", "unavailable");
+            recordDecision("response_chain_unavailable", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
+            throw new ClientException("previous_response_id 对应原模型配置已变更，请移除 previous_response_id 重建新会话",
+                    LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+        }
+
+        // OPEN-04(1) & OPEN-04(2): 自定义组严格核验成员归属；默认 auto 组仅关闭 participate_in_auto=0 且启用健康时按 Smooth Drain 平滑收尾。
+        boolean draining = false;
+        if (target.explicitMemberIds() != null) {
+            if (!target.explicitMemberIds().contains(binding.serviceId())) {
+                recordResponsesBindingMetric("lookup", "unavailable");
+                recordDecision("response_chain_unavailable", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
+                throw new ClientException("previous_response_id 对应原模型不在当前自定义路由组中，请改用原路由组或重建新会话",
+                        LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+            }
+        } else if (!boundEntry.participateInAuto()) {
+            draining = true;
+        }
+
+        RouteCandidateDescriptor desc = boundEntry.toDescriptor();
+        List<Long> singleId = List.of(binding.serviceId());
+        Map<Long, PricingSnapshot> pricingMap = pricingResolver.resolveBatch(
+                tenant.tenantId(), singleId, requestStartedAt);
+        Map<Long, RateLimiter.ModelRateUsage> rateMap = peekRateSafely(singleId);
+        // 强绑定仅锁定单一候选且禁止 failover：跳过无锁软预算提示，避免将预算账本瞬时不可用（应由执行期 begin/permit 抛 503 重试）
+        // 误映为 400 A000816 诱导客户端销毁会话链，同时节省热路径 1~2 次冗余 DB 查询。
+        Map<Long, ModelRuntimeMetricsTracker.TelemetryView> telemetryMap = metricsTracker.snapshotBatch(singleId);
+
+        TenantPlanEntitlement entitlement = tenant.entitlement();
+        ModelRuntimeMetricsTracker.TelemetryView telemetry = telemetryMap.getOrDefault(
+                binding.serviceId(), ModelRuntimeMetricsTracker.TelemetryView.HEALTHY_EMPTY);
+        RateHeadroom headroom = computeRateHeadroom(desc, entitlement, rateMap.get(binding.serviceId()));
+        CandidateRuntimeSnapshot runtime = new CandidateRuntimeSnapshot(
+                binding.serviceId(),
+                circuitBreaker.isOpen(String.valueOf(binding.serviceId())),
+                telemetry.cooldownRemainingMs(),
+                telemetry.ewmaTtftMs(),
+                telemetry.ewmaE2eMs(),
+                telemetry.samples(),
+                telemetry.successRate(),
+                headroom.ratio(),
+                telemetry.recoveryRampFactor(),
+                headroom.saturated(),
+                false,
+                pricingMap.getOrDefault(binding.serviceId(), PricingSnapshot.unpriced()),
+                telemetry.ttftSamples(),
+                telemetry.cooldownReason());
+
+        // 跳过 participate_in_auto 校验（自定义组成员已在上文校验，默认组 participate_in_auto=0 走 Smooth Drain）。
+        HardConstraintFilter.FilterOutcome filterOutcome = hardConstraintFilter.filter(
+                List.of(desc), Map.of(binding.serviceId(), runtime), requestProfile, assessment,
+                entitlement, properties.getContextWindowSafetyRatio(), false, false);
+        if (filterOutcome.qualified().isEmpty()) {
+            if (!filterOutcome.runtimeDegraded().isEmpty()) {
+                if (runtime.circuitOpen()) {
+                    recordResponsesBindingMetric("lookup", "unavailable");
+                    recordDecision("response_chain_unavailable", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
+                    throw new ClientException("previous_response_id 对应原模型已熔断，请移除 previous_response_id 重建新会话",
+                            LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+                }
+                if (runtime.cooldownRemainingMs() > 0L) {
+                    if (runtime.cooldownReason() == CooldownReason.RATE_LIMIT) {
+                        long retryAfter = Math.max(1L, (runtime.cooldownRemainingMs() + 999L) / 1_000L);
+                        recordResponsesBindingMetric("lookup", "rate_limited");
+                        recordDecision("response_chain_rate_limited", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
+                        throw new RouteRateLimitException(
+                                "previous_response_id 对应原模型触发限流冷却，请在 " + retryAfter + " 秒后重试",
+                                LlmForwardErrorCodeEnum.RESPONSE_CHAIN_RATE_LIMITED, retryAfter);
+                    }
+                    recordResponsesBindingMetric("lookup", "unavailable");
+                    recordDecision("response_chain_unavailable", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
+                    throw new ClientException(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+                }
+                if (runtime.modelRateSaturated()) {
+                    long retryAfter = currentMinuteRemainingSeconds(requestStartedAt);
+                    recordResponsesBindingMetric("lookup", "rate_limited");
+                    recordDecision("response_chain_rate_limited", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
+                    throw new RouteRateLimitException(
+                            "previous_response_id 对应原模型本分钟限流配额已满，请在 " + retryAfter + " 秒后重试",
+                            LlmForwardErrorCodeEnum.RESPONSE_CHAIN_RATE_LIMITED, retryAfter);
+                }
+            }
+            recordResponsesBindingMetric("lookup", "unavailable");
+            recordDecision("response_chain_unavailable", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
+            throw new ClientException(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+        }
+
+        MultiObjectiveRouteScorer.ScoringOutcome scoringOutcome = scorer.scoreAndRankWithDetails(
+                List.of(desc), Map.of(binding.serviceId(), runtime), profileResolver,
+                requestProfile, assessment, effectiveWeights, policy.unpricedModelPolicy(),
+                properties.getTelemetry().getMinLatencySamples(), null,
+                new MultiObjectiveRouteScorer.StickinessScoringContext(null, 0.0D, 0L, null));
+        MultiObjectiveRouteScorer.ScoredCandidate scored = scoringOutcome.ranked().getFirst();
+        UpstreamProtocol protocol = desc.protocolFor(ModelOperation.RESPONSES);
+        RoutingPlan.PlannedCandidate planned = new RoutingPlan.PlannedCandidate(boundService, protocol, scored);
+
+        long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        recordResponsesBindingMetric("lookup", draining ? "hit_draining" : "hit");
+        recordStickinessMetric(SessionIdentity.Source.PREVIOUS_RESPONSE_ID.metricTag(), "hit");
+        recordDecision("success", effectiveStrategy.name(), assessment.tier().name(), false, startNanos);
+
+        return new RoutingPlan(
+                resolved.normalizedAlias(),
+                effectiveStrategy,
+                effectiveWeights,
+                assessment,
+                requestProfile,
+                policy,
+                List.of(planned),
+                List.of(),
+                latencyMs,
+                resolved.sessionId(),
+                true,
+                true,
+                sessionIdentity,
+                StickyAnchorState.EMPTY,
+                StickyMigrationReason.NONE,
+                0.0D,
+                0L,
+                false);
     }
 
     /**
@@ -275,8 +541,9 @@ public class SmartModelRouter {
         RouteWeights effectiveWeights = policy.resolveWeights(effectiveStrategy, overridden);
 
         EvaluationContext eval = evaluatePool(
-                tenant, requestProfile, assessment, policy, effectiveWeights,
-                explicitMemberIds, null, requestStartedAt, false, false);
+                tenant, requestProfile, assessment, policy, effectiveStrategy, effectiveWeights,
+                !overridden && policy.customWeights() != null, explicitMemberIds, StickyLookup.NONE,
+                isDynamicStickinessMode(), requestStartedAt, false, false);
         long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         return new SimulationOutcome(
                 policy, effectiveStrategy, effectiveWeights, requestProfile, assessment,
@@ -305,8 +572,9 @@ public class SmartModelRouter {
         RouteWeights effectiveWeights = policy.resolveWeights(effectiveStrategy, strategyOverridden);
 
         EvaluationContext eval = evaluatePool(
-                tenant, requestProfile, assessment, policy, effectiveWeights,
-                target.explicitMemberIds(), null, requestStartedAt, false, true);
+                tenant, requestProfile, assessment, policy, effectiveStrategy, effectiveWeights,
+                !strategyOverridden && policy.customWeights() != null, target.explicitMemberIds(), StickyLookup.NONE,
+                isDynamicStickinessMode(), requestStartedAt, false, true);
 
         long latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         if (eval.candidates().isEmpty()) {
@@ -367,7 +635,7 @@ public class SmartModelRouter {
     }
 
     /**
-     * 刷新多轮会话粘性映射（按路由组严格隔离 Key，仅在实盘调用成功且开启粘性时调用）。
+     * 刷新多轮会话粘性映射（v1 STATIC 兼容入口；DYNAMIC 模式请统一经由 {@link #onAutoExecutionSuccess} 原子提交）。
      */
     public void recordSessionStickiness(Long tenantId,
                                         Long apiKeyId,
@@ -375,18 +643,198 @@ public class SmartModelRouter {
                                         Long serviceId,
                                         ComplexityTier tier,
                                         RoutePolicyConfig policy) {
-        if (stringRedisTemplate == null || tenantId == null || apiKeyId == null || sessionId == null
+        if (tenantId == null || apiKeyId == null || sessionId == null
                 || serviceId == null || tier == null || policy == null || !policy.sessionStickinessEnabled()) {
             return;
         }
-        try {
-            String key = stickyKey(tenantId, apiKeyId, stickyGroupSegment(policy.routeAlias()), sessionId);
-            String value = serviceId + ":" + tier.level();
-            stringRedisTemplate.opsForValue().set(key, value, policy.stickinessTtlSeconds(), TimeUnit.SECONDS);
-        } catch (RuntimeException e) {
-            recordRedisDegraded("stickiness");
-            log.debug("[llm-routing] 写入会话粘性失败（不影响主响应）: tenantId={}", tenantId, e);
+        stickinessStore.writeStaticAnchor(
+                tenantId, apiKeyId, stickyGroupSegment(policy.routeAlias()),
+                sessionId, serviceId, tier.level(), policy.stickinessTtlSeconds());
+    }
+
+    /**
+     * 智能路由终态成功统一回调（严格在预算终态结算与审计发布之后调用，零二次响应 JSON 解析）：
+     * <ol>
+     *     <li>汇总智能路由真实 Prompt Cache 输入与命中 Token 指标；</li>
+     *     <li>若为 Responses 请求且终态有效（{@code error == null && (status == null || "completed")}）且 {@code id} 合法，
+     *     无论租户是否开启软粘性均自动写入 {@code response_id -> serviceId} 强绑定；</li>
+     *     <li>非强绑定且开启软粘性时，按模式执行 v2 Lua CAS 提交（含自适应慢判定与迁移成功打点）或 v1 静态刷新。</li>
+     * </ol>
+     */
+    public void onAutoExecutionSuccess(UserContext ctx,
+                                       TenantSnapshot tenant,
+                                       RoutingPlan plan,
+                                       LlmServiceDO actualService,
+                                       ModelOperation operation,
+                                       long ttftMs,
+                                       long e2eMs,
+                                       JSONObject responseEnvelope,
+                                       UsageBreakdown normalizedUsage) {
+        if (plan == null || actualService == null || tenant == null) {
+            return;
         }
+        try {
+            recordCacheTokenTelemetry(plan, actualService, normalizedUsage);
+
+            if (operation == ModelOperation.RESPONSES && isResponsesBindingEnabled()
+                    && ctx != null && ctx.getApiKeyId() != null && responseEnvelope != null) {
+                recordResponsesBindingIfTerminalValid(tenant.tenantId(), ctx.getApiKeyId(), actualService, responseEnvelope);
+            }
+
+            if (plan.pinned() || !plan.policy().sessionStickinessEnabled()
+                    || ctx == null || ctx.getApiKeyId() == null) {
+                return;
+            }
+
+            if (!isDynamicStickinessMode()) {
+                recordSessionStickiness(tenant.tenantId(), ctx.getApiKeyId(), plan.sessionId(),
+                        actualService.getServiceId(), plan.assessment().tier(), plan.policy());
+                return;
+            }
+
+            SessionIdentity identity = plan.sessionIdentity();
+            if (!identity.isSoftStickiness()) {
+                return;
+            }
+
+            StickyAnchorState anchor = plan.stickyAnchor();
+            boolean hitOriginalAnchor = anchor.hasActiveAnchor()
+                    && actualService.getServiceId().equals(anchor.serviceId());
+            long expectedCached = hitOriginalAnchor ? plan.expectedStickyCachedTokens() : 0L;
+            Long actualOutputTokens = normalizedUsage == null ? null : normalizedUsage.outputTokens();
+            boolean slow = dynamicStickinessPolicy.isSlowResponse(
+                    plan.requestProfile().stream(),
+                    ttftMs,
+                    e2eMs,
+                    plan.requestProfile().estimatedInputTokens(),
+                    expectedCached,
+                    actualOutputTokens,
+                    plan.assessment().tier(),
+                    plan.poolHealthyMedianLatencyMs(),
+                    properties.toDynamicStickinessConfig());
+
+            String groupSegment = stickyGroupSegment(plan.policy().routeAlias());
+            SessionStickinessStore.AnchorWriteOutcome writeOutcome = stickinessStore.commitDynamicAnchor(
+                    tenant.tenantId(),
+                    ctx.getApiKeyId(),
+                    groupSegment,
+                    identity,
+                    anchor.generation(),
+                    anchor.expectedServiceIdOrZero(),
+                    actualService.getServiceId(),
+                    plan.assessment().tier().level(),
+                    slow,
+                    plan.policy().stickinessTtlSeconds());
+            if (writeOutcome.metricTag() != null) {
+                recordAnchorWriteMetric(identity.metricSourceTag(), writeOutcome.metricTag());
+            }
+
+            // FINDING-10: 仅当本次规划触发了迁移且最终实际成功模型 != 原粘性模型时记为成功迁移（回落原模型 A 不计迁移成功）。
+            if (plan.migrationReason() != StickyMigrationReason.NONE
+                    && anchor.hasActiveAnchor()
+                    && !actualService.getServiceId().equals(anchor.serviceId())) {
+                recordMigrationMetric(identity.metricSourceTag(), plan.migrationReason().metricTag(), "success");
+            }
+        } catch (RuntimeException e) {
+            log.debug("[llm-routing] 终态成功粘性回调异常（忽略以保护主响应与预算终态）: tenantId={}, serviceId={}",
+                    tenant.tenantId(), actualService.getServiceId(), e);
+        }
+    }
+
+    /**
+     * 智能路由终态失败统一回调：在 DYNAMIC 模式下记录迁移失败并在原粘性模型不健康时 CAS 写入墓碑失效原锚点。
+     */
+    public void onAutoExecutionFailure(UserContext ctx,
+                                       TenantSnapshot tenant,
+                                       RoutingPlan plan,
+                                       boolean stickyAnchorUnhealthy) {
+        if (plan == null || tenant == null || plan.pinned()
+                || !isDynamicStickinessMode() || !plan.policy().sessionStickinessEnabled()
+                || ctx == null || ctx.getApiKeyId() == null) {
+            return;
+        }
+        SessionIdentity identity = plan.sessionIdentity();
+        if (!identity.isSoftStickiness()) {
+            return;
+        }
+        try {
+            StickyAnchorState anchor = plan.stickyAnchor();
+            if (plan.migrationReason() != StickyMigrationReason.NONE && anchor.hasActiveAnchor()) {
+                recordMigrationMetric(identity.metricSourceTag(), plan.migrationReason().metricTag(), "failed");
+            }
+            if (stickyAnchorUnhealthy && anchor.hasActiveAnchor()) {
+                String groupSegment = stickyGroupSegment(plan.policy().routeAlias());
+                SessionStickinessStore.AnchorWriteOutcome outcome = stickinessStore.invalidateDynamicAnchor(
+                        tenant.tenantId(),
+                        ctx.getApiKeyId(),
+                        groupSegment,
+                        identity,
+                        anchor.generation(),
+                        anchor.serviceId(),
+                        plan.policy().stickinessTtlSeconds());
+                if (outcome.metricTag() != null) {
+                    recordAnchorWriteMetric(identity.metricSourceTag(), outcome.metricTag());
+                }
+            }
+        } catch (RuntimeException e) {
+            log.debug("[llm-routing] 终态失败锚点失效回调异常（忽略以保护失败归因）: tenantId={}", tenant.tenantId(), e);
+        }
+    }
+
+    /**
+     * Responses 强绑定穿透执行遇上游实时 HTTP 404 时，立即清理失效绑定键并打点 {@code upstream_404}。
+     */
+    public void onPinnedResponsesUpstream404(UserContext ctx, TenantSnapshot tenant, RoutingPlan plan) {
+        if (plan == null || tenant == null || !plan.pinned()
+                || !plan.sessionIdentity().isResponsesBinding() || !plan.sessionIdentity().isPresent()
+                || ctx == null || ctx.getApiKeyId() == null) {
+            return;
+        }
+        try {
+            recordResponsesBindingMetric("lookup", "upstream_404");
+            stickinessStore.deleteResponsesBinding(tenant.tenantId(), ctx.getApiKeyId(), plan.sessionIdentity().key());
+        } catch (RuntimeException e) {
+            log.debug("[llm-routing] 清理上游 404 Responses 绑定失败（忽略）: tenantId={}", tenant.tenantId(), e);
+        }
+    }
+
+    /** 返回平台配置的默认 429 冷却秒数（供同步穿透遇上游实时 429 返回动态 Retry-After）。 */
+    public long defaultRateLimitCooldownSeconds() {
+        return Math.max(1L, properties.getTelemetry().getRateLimitCooldownSeconds());
+    }
+
+    /** 计算当前自然分钟剩余秒数（恒返回 {@code [1, 60]}，用于模型级限流饱和动态 Retry-After）。 */
+    public static long currentMinuteRemainingSeconds(Instant now) {
+        long epochSec = (now == null ? Instant.now() : now).getEpochSecond();
+        long rem = 60L - (epochSec % 60L);
+        return rem <= 0L ? 60L : rem;
+    }
+
+    /**
+     * 判断执行期异常是否属于应触发原粘性锚点墓碑失效的健康/鉴权/限流异常（FINDING-03）。
+     *
+     * <p>客户端 400/404/422 参数错不失效锚点；401/403/408/429/5xx、超时与上游健康异常均触发墓碑失效。</p>
+     */
+    public static boolean isAnchorInvalidatingFailure(Throwable error) {
+        if (error == null) {
+            return false;
+        }
+        if (error instanceof TimeoutException) {
+            return true;
+        }
+        if (error instanceof UpstreamFailureException ufe) {
+            Integer status = ufe.getUpstreamStatus();
+            if (status != null) {
+                if (status == 401 || status == 403 || status == 408 || status == 429 || status >= 500) {
+                    return true;
+                }
+                if (status >= 400 && status < 500) {
+                    return false;
+                }
+            }
+            return ufe.isUpstreamHealthFailure();
+        }
+        return false;
     }
 
     /**
@@ -605,21 +1053,22 @@ public class SmartModelRouter {
                                            RequestProfile requestProfile,
                                            ComplexityAssessment assessment,
                                            RoutePolicyConfig policy,
+                                           RouteStrategy effectiveStrategy,
                                            RouteWeights effectiveWeights,
+                                           boolean usingCustomWeights,
                                            Set<Long> explicitMemberIds,
-                                           Long stickyServiceId,
+                                           StickyLookup stickyLookup,
+                                           boolean dynamicMode,
                                            Instant requestStartedAt,
                                            boolean shadowReadOnly,
                                            boolean ignoreApiMaxOutputLimit) {
         RouteCandidateCacheReader.CachedCandidatePool pool = cacheReader.loadCandidatePool(tenant.tenantId());
         if (pool == null || pool.entries() == null || pool.entries().isEmpty()) {
-            return new EvaluationContext(List.of(),
-                    new HardConstraintFilter.FilterOutcome(List.of(), List.of(), List.of()));
+            return EvaluationContext.empty();
         }
         boolean isCustomPool = explicitMemberIds != null;
         if (isCustomPool && explicitMemberIds.isEmpty()) {
-            return new EvaluationContext(List.of(),
-                    new HardConstraintFilter.FilterOutcome(List.of(), List.of(), List.of()));
+            return EvaluationContext.empty();
         }
 
         Set<Long> callableIds = shadowReadOnly ? null : new HashSet<>(safeCallableIds(tenant.tenantId()));
@@ -643,8 +1092,7 @@ public class SmartModelRouter {
             candidateIds.add(sid);
         }
         if (descriptors.isEmpty()) {
-            return new EvaluationContext(List.of(),
-                    new HardConstraintFilter.FilterOutcome(List.of(), List.of(), List.of()));
+            return EvaluationContext.empty();
         }
 
         // 批量加载实时分时定价（1 次租户级缓存读）、限流水位（1 次 MGET）、遥测快照（1 次 Pipeline）与无锁预算提示
@@ -677,7 +1125,9 @@ public class SmartModelRouter {
                     telemetry.recoveryRampFactor(),
                     headroom.saturated(),
                     unavailableBudgetIds.contains(sid),
-                    pricingByService.getOrDefault(sid, PricingSnapshot.unpriced())));
+                    pricingByService.getOrDefault(sid, PricingSnapshot.unpriced()),
+                    telemetry.ttftSamples(),
+                    telemetry.cooldownReason()));
         }
 
         // 自定义组显式池跳过全局 participate_in_auto 检查（允许旗舰模型退出默认池但加入专属编码组）。
@@ -686,21 +1136,101 @@ public class SmartModelRouter {
                 entitlement, properties.getContextWindowSafetyRatio(),
                 ignoreApiMaxOutputLimit, !isCustomPool);
         if (filterOutcome.qualified().isEmpty()) {
-            return new EvaluationContext(List.of(), filterOutcome);
+            return new EvaluationContext(List.of(), filterOutcome, StickyMigrationReason.NONE, 0.0D, 0L, false);
         }
 
-        MultiObjectiveRouteScorer.ScoringOutcome scoringOutcome = scorer.scoreAndRankWithDetails(
+        // 先执行无粘性依赖的质量门槛预筛，确保动态粘性中位延迟与高延迟退避仅在同档达标子集内计算（防混编池 L1 拉低中位触发乒乓抖动）。
+        MultiObjectiveRouteScorer.QualityGateSelection gateSelection = scorer.selectQualityGate(
                 filterOutcome.qualified(),
                 runtimeByService,
                 profileResolver,
                 requestProfile,
                 assessment,
+                policy.minQualityTier());
+        List<RouteCandidateDescriptor> gatePassedDescriptors = gateSelection.passedDescriptors();
+
+        Long candidateStickyId = stickyLookup == null ? null : stickyLookup.candidateStickyId();
+        Long scoringStickyId = candidateStickyId;
+        double effectiveBonus = properties.getStickinessBonus();
+        Long expectedStickyCachedTokensArg = null;
+        Long demoteServiceId = null;
+        StickyMigrationReason migrationReason = StickyMigrationReason.NONE;
+        double poolHealthyMedianMs = 0.0D;
+        long expectedStickyCachedTokens = 0L;
+        boolean stickyAnchorUnhealthy = false;
+
+        if (dynamicMode) {
+            DynamicStickinessPolicy.Config stickyCfg = properties.toDynamicStickinessConfig();
+            if (candidateStickyId != null) {
+                boolean stickyInQualified = filterOutcome.qualified().stream()
+                        .anyMatch(c -> candidateStickyId.equals(c.serviceId()));
+                if (!stickyInQualified) {
+                    HardConstraintFilter.RejectedCandidate stickyRejection =
+                            findRejection(filterOutcome.rejected(), candidateStickyId);
+                    boolean inCooldown = stickyRejection != null && "IN_COOLDOWN".equals(stickyRejection.reason());
+                    migrationReason = inCooldown ? StickyMigrationReason.COOLDOWN : StickyMigrationReason.UNAVAILABLE;
+                    // 仅当锚点已下线/停用/移出组、退出默认 auto 池或运行态故障时才标记为不可用；单轮请求能力/上下文不兼容不得墓碑健康锚点。
+                    stickyAnchorUnhealthy = stickyRejection == null
+                            || stickyRejection.runtimeOnly()
+                            || "OPTED_OUT_OF_AUTO".equals(stickyRejection.reason());
+                    scoringStickyId = null;
+                    effectiveBonus = 0.0D;
+                    expectedStickyCachedTokensArg = 0L;
+                    poolHealthyMedianMs = dynamicStickinessPolicy.computePoolHealthyMedianMs(
+                            gatePassedDescriptors, runtimeByService, null,
+                            requestProfile.stream(), stickyCfg.minLatencySamples());
+                } else if (!gateSelection.containsServiceId(candidateStickyId)) {
+                    // 单轮任务未通过质量门槛（BELOW_QUALITY_GATE）：锚点模型本身健康，归类为 UNAVAILABLE 迁出但不置 stickyAnchorUnhealthy。
+                    migrationReason = StickyMigrationReason.UNAVAILABLE;
+                    stickyAnchorUnhealthy = false;
+                    scoringStickyId = null;
+                    effectiveBonus = 0.0D;
+                    expectedStickyCachedTokensArg = 0L;
+                    poolHealthyMedianMs = dynamicStickinessPolicy.computePoolHealthyMedianMs(
+                            gatePassedDescriptors, runtimeByService, null,
+                            requestProfile.stream(), stickyCfg.minLatencySamples());
+                } else {
+                    DynamicStickinessPolicy.LatencyBackoffEvaluation backoff =
+                            dynamicStickinessPolicy.evaluateLatencyBackoff(
+                                    candidateStickyId, stickyLookup.anchor(), gatePassedDescriptors,
+                                    runtimeByService, requestProfile.stream(), stickyCfg);
+                    poolHealthyMedianMs = backoff.peerHealthyMedianMs();
+                    if (backoff.triggered()) {
+                        migrationReason = backoff.reason();
+                        demoteServiceId = candidateStickyId;
+                        scoringStickyId = null;
+                        effectiveBonus = 0.0D;
+                        expectedStickyCachedTokensArg = 0L;
+                    } else {
+                        CandidateRuntimeSnapshot stickyRuntime = runtimeByService.get(candidateStickyId);
+                        DynamicStickinessPolicy.StickinessValuation valuation =
+                                dynamicStickinessPolicy.evaluateBonusAndCache(
+                                        requestProfile,
+                                        stickyRuntime == null ? null : stickyRuntime.pricingSnapshot(),
+                                        effectiveStrategy,
+                                        usingCustomWeights,
+                                        stickyCfg);
+                        effectiveBonus = valuation.dynamicBonus();
+                        expectedStickyCachedTokens = valuation.expectedCachedTokens();
+                        expectedStickyCachedTokensArg = expectedStickyCachedTokens;
+                    }
+                }
+            } else {
+                poolHealthyMedianMs = dynamicStickinessPolicy.computePoolHealthyMedianMs(
+                        gatePassedDescriptors, runtimeByService, null,
+                        requestProfile.stream(), stickyCfg.minLatencySamples());
+            }
+        }
+
+        MultiObjectiveRouteScorer.ScoringOutcome scoringOutcome = scorer.scoreGatePassed(
+                gateSelection,
+                requestProfile,
+                assessment,
                 effectiveWeights,
                 policy.unpricedModelPolicy(),
-                stickyServiceId,
-                properties.getStickinessBonus(),
                 properties.getTelemetry().getMinLatencySamples(),
-                policy.minQualityTier());
+                new MultiObjectiveRouteScorer.StickinessScoringContext(
+                        scoringStickyId, effectiveBonus, expectedStickyCachedTokensArg, demoteServiceId));
 
         List<MultiObjectiveRouteScorer.ScoredCandidate> ranked = scoringOutcome.ranked();
         List<RoutingPlan.PlannedCandidate> planned = new ArrayList<>(ranked.size());
@@ -722,7 +1252,11 @@ public class SmartModelRouter {
         }
         return new EvaluationContext(List.copyOf(planned),
                 new HardConstraintFilter.FilterOutcome(
-                        filterOutcome.qualified(), filterOutcome.runtimeDegraded(), allRejected));
+                        filterOutcome.qualified(), filterOutcome.runtimeDegraded(), allRejected),
+                migrationReason,
+                poolHealthyMedianMs,
+                expectedStickyCachedTokens,
+                stickyAnchorUnhealthy);
     }
 
     private boolean hasAllowedTextProtocol(RouteCandidateDescriptor desc, TenantPlanEntitlement entitlement) {
@@ -745,27 +1279,139 @@ public class SmartModelRouter {
         }
     }
 
-    private StickyChoice lookupStickiness(Long tenantId, Long apiKeyId, String groupSegment,
-                                          String sessionId, ComplexityTier currentTier) {
-        if (stringRedisTemplate == null) {
-            return StickyChoice.NONE;
+    private StickyLookup lookupDynamicStickiness(Long tenantId, Long apiKeyId, String groupSegment,
+                                                 SessionIdentity identity, ComplexityTier currentTier) {
+        StickyAnchorState anchor = stickinessStore.readDynamicAnchor(tenantId, apiKeyId, groupSegment, identity);
+        if (!anchor.hasActiveAnchor()) {
+            // FINDING-01: 即使读取到 TOMBSTONE(sid=0, gen=g)，也必须保留 anchor.generation() 传入 RoutingPlan。
+            return new StickyLookup(null, false, anchor);
         }
-        try {
-            String raw = stringRedisTemplate.opsForValue().get(stickyKey(tenantId, apiKeyId, groupSegment, sessionId));
-            if (raw == null || raw.isBlank()) {
-                return StickyChoice.NONE;
+        int prevLevel = anchor.tierLevel() > 0 ? anchor.tierLevel() : currentTier.level();
+        if (currentTier.level() - prevLevel >= STICKINESS_BREAK_TIER_DELTA) {
+            // 复杂度跃升 >= 2 档时打破本次粘性，但保留原 anchor（含 expectedGen）供成功后 CAS 迁移推进代际。
+            return new StickyLookup(null, true, anchor);
+        }
+        return new StickyLookup(anchor.serviceId(), false, anchor);
+    }
+
+    private StickyLookup lookupStaticStickiness(Long tenantId, Long apiKeyId, String groupSegment,
+                                                String sessionId, ComplexityTier currentTier) {
+        Optional<SessionStickinessStore.StaticAnchor> anchorOpt =
+                stickinessStore.readStaticAnchor(tenantId, apiKeyId, groupSegment, sessionId);
+        if (anchorOpt.isEmpty()) {
+            return StickyLookup.NONE;
+        }
+        SessionStickinessStore.StaticAnchor anchor = anchorOpt.get();
+        int prevLevel = anchor.tierLevel() > 0 ? anchor.tierLevel() : currentTier.level();
+        if (currentTier.level() - prevLevel >= STICKINESS_BREAK_TIER_DELTA) {
+            return new StickyLookup(null, true, StickyAnchorState.EMPTY);
+        }
+        return new StickyLookup(anchor.serviceId(), false, StickyAnchorState.EMPTY);
+    }
+
+    private String classifyDynamicStickinessResult(StickyLookup lookup,
+                                                   EvaluationContext eval,
+                                                   boolean stickyHit) {
+        if (lookup.brokenByEscalation()) {
+            return "broken_escalation";
+        }
+        if (lookup.candidateStickyId() == null) {
+            return "miss";
+        }
+        if (eval.migrationReason() != StickyMigrationReason.NONE) {
+            return eval.migrationReason().stickinessResultTag();
+        }
+        return stickyHit ? "hit" : "outscored";
+    }
+
+    private boolean isDynamicStickinessMode() {
+        LlmRoutingProperties.Stickiness cfg = properties.getStickiness();
+        return cfg == null || cfg.getMode() == null || cfg.getMode() == LlmRoutingProperties.StickinessMode.DYNAMIC;
+    }
+
+    private boolean isResponsesBindingEnabled() {
+        LlmRoutingProperties.Stickiness cfg = properties.getStickiness();
+        return cfg == null || cfg.isResponsesBindingEnabled();
+    }
+
+    private boolean matchesBoundConfig(SessionStickinessStore.ResponsesBinding binding, LlmServiceDO service) {
+        if (binding.provider() != null && !binding.provider().isBlank()) {
+            String boundProvider = binding.provider().trim().toLowerCase(Locale.ROOT);
+            String actualProvider = service.getProvider() == null
+                    ? "" : service.getProvider().trim().toLowerCase(Locale.ROOT);
+            if (!boundProvider.equals(actualProvider)) {
+                return false;
             }
-            int sep = raw.indexOf(':');
-            long serviceId = Long.parseLong(sep > 0 ? raw.substring(0, sep) : raw);
-            int prevLevel = sep > 0 ? Integer.parseInt(raw.substring(sep + 1)) : currentTier.level();
-            // 任务复杂度跃升 >= 2 档（如 L1 简单闲聊突变为 L3/L4 深度推理）时主动打破粘性避免弱模型硬扛难题
-            if (currentTier.level() - prevLevel >= STICKINESS_BREAK_TIER_DELTA) {
-                return StickyChoice.BROKEN_ESCALATION;
+        }
+        if (binding.modelName() != null && !binding.modelName().isBlank()) {
+            String boundModel = binding.modelName().trim();
+            String actualModel = service.getModelName() == null ? "" : service.getModelName().trim();
+            if (!Objects.equals(boundModel, actualModel)) {
+                return false;
             }
-            return new StickyChoice(serviceId, false);
-        } catch (RuntimeException e) {
-            recordRedisDegraded("stickiness");
-            return StickyChoice.NONE;
+        }
+        return true;
+    }
+
+    private void recordResponsesBindingIfTerminalValid(Long tenantId,
+                                                       Long apiKeyId,
+                                                       LlmServiceDO actualService,
+                                                       JSONObject responseEnvelope) {
+        if (responseEnvelope.get("error") != null) {
+            return;
+        }
+        String status = responseEnvelope.getString("status");
+        if (status != null && !"completed".equals(status)) {
+            return;
+        }
+        Object rawId = responseEnvelope.get("id");
+        if (!(rawId instanceof String idText)) {
+            return;
+        }
+        String trimmedId = RequestFeatureExtractor.normalizeNativeSessionKey(idText);
+        if (trimmedId == null) {
+            return;
+        }
+        if (!stickinessStore.isAvailable()) {
+            return;
+        }
+        long ttl = properties.getStickiness() == null
+                ? 43_200L : properties.getStickiness().getResponsesBindingTtlSeconds();
+        boolean saved = stickinessStore.saveResponsesBinding(
+                tenantId, apiKeyId, trimmedId,
+                actualService.getServiceId(), actualService.getProvider(), actualService.getModelName(), ttl);
+        recordResponsesBindingMetric("record", saved ? "saved" : "redis_error");
+    }
+
+    private static HardConstraintFilter.RejectedCandidate findRejection(
+            List<HardConstraintFilter.RejectedCandidate> rejected, Long serviceId) {
+        if (rejected == null || serviceId == null) {
+            return null;
+        }
+        for (HardConstraintFilter.RejectedCandidate item : rejected) {
+            if (serviceId.equals(item.serviceId())) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    private void recordCacheTokenTelemetry(RoutingPlan plan,
+                                           LlmServiceDO actualService,
+                                           UsageBreakdown usage) {
+        MeterRegistry registry = this.meterRegistry;
+        if (registry == null || usage == null || !usage.valid()
+                || usage.inputTokens() == null || usage.inputTokens() <= 0L) {
+            return;
+        }
+        boolean actualStickyHit = plan.stickyHit() && !plan.candidates().isEmpty()
+                && actualService.getServiceId().equals(plan.candidates().getFirst().service().getServiceId());
+        String stickyTag = String.valueOf(actualStickyHit);
+        registry.counter("verse.llm.routing.cache.input.tokens", "sticky_hit", stickyTag)
+                .increment(usage.inputTokens());
+        if (usage.cachedInputTokens() != null && usage.cachedInputTokens() > 0L) {
+            registry.counter("verse.llm.routing.cache.hit.tokens", "sticky_hit", stickyTag)
+                    .increment(usage.cachedInputTokens());
         }
     }
 
@@ -850,21 +1496,6 @@ public class SmartModelRouter {
                 : normalized;
     }
 
-    private String stickyKey(Long tenantId, Long apiKeyId, String groupSegment, String sessionId) {
-        return RedisKeyConstant.LLM_ROUTING_STICKY_KEY
-                + tenantId + ":" + apiKeyId + ":" + groupSegment + ":" + sha256(sessionId);
-    }
-
-    private String sha256(String value) {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                    .digest(value.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(digest);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("JVM 不支持 SHA-256", e);
-        }
-    }
-
     private void recordDecision(String outcome, String strategy, String complexity,
                                 boolean shadow, long startNanos) {
         MeterRegistry registry = this.meterRegistry;
@@ -879,10 +1510,34 @@ public class SmartModelRouter {
                 "strategy", strategy, "complexity", complexity, "outcome", outcome).increment();
     }
 
-    private void recordStickinessMetric(String result) {
+    private void recordStickinessMetric(String source, String result) {
         MeterRegistry registry = this.meterRegistry;
-        if (registry != null) {
-            registry.counter("verse.llm.routing.stickiness", "result", result).increment();
+        if (registry != null && source != null && result != null) {
+            registry.counter("verse.llm.routing.stickiness", "source", source, "result", result).increment();
+        }
+    }
+
+    private void recordMigrationMetric(String source, String reason, String outcome) {
+        MeterRegistry registry = this.meterRegistry;
+        if (registry != null && source != null && reason != null && outcome != null) {
+            registry.counter("verse.llm.routing.stickiness.migration",
+                    "source", source, "reason", reason, "outcome", outcome).increment();
+        }
+    }
+
+    private void recordAnchorWriteMetric(String source, String outcome) {
+        MeterRegistry registry = this.meterRegistry;
+        if (registry != null && source != null && outcome != null) {
+            registry.counter("verse.llm.routing.stickiness.anchor.writes",
+                    "source", source, "outcome", outcome).increment();
+        }
+    }
+
+    private void recordResponsesBindingMetric(String action, String outcome) {
+        MeterRegistry registry = this.meterRegistry;
+        if (registry != null && action != null && outcome != null) {
+            registry.counter("verse.llm.routing.responses.binding",
+                    "action", action, "outcome", outcome).increment();
         }
     }
 
@@ -893,9 +1548,8 @@ public class SmartModelRouter {
         }
     }
 
-    private record StickyChoice(Long serviceId, boolean brokenByEscalation) {
-        private static final StickyChoice NONE = new StickyChoice(null, false);
-        private static final StickyChoice BROKEN_ESCALATION = new StickyChoice(null, true);
+    private record StickyLookup(Long candidateStickyId, boolean brokenByEscalation, StickyAnchorState anchor) {
+        private static final StickyLookup NONE = new StickyLookup(null, false, StickyAnchorState.EMPTY);
     }
 
     private record RateHeadroom(double ratio, boolean saturated) {
@@ -903,7 +1557,21 @@ public class SmartModelRouter {
 
     private record EvaluationContext(
             List<RoutingPlan.PlannedCandidate> candidates,
-            HardConstraintFilter.FilterOutcome filterOutcome) {
+            HardConstraintFilter.FilterOutcome filterOutcome,
+            StickyMigrationReason migrationReason,
+            double poolHealthyMedianLatencyMs,
+            long expectedStickyCachedTokens,
+            boolean stickyAnchorUnhealthy) {
+
+        private static EvaluationContext empty() {
+            return new EvaluationContext(
+                    List.of(),
+                    new HardConstraintFilter.FilterOutcome(List.of(), List.of(), List.of()),
+                    StickyMigrationReason.NONE,
+                    0.0D,
+                    0L,
+                    false);
+        }
     }
 
     private record TargetGroupResolution(

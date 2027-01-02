@@ -99,12 +99,15 @@ public class LlmJsonForwardOrchestrator {
                     blockingPipeline.executeAutoCandidates(
                             ctx, tenant, plan, body, operation, requestId, requestStartedAt);
             long start = requestStartedAt.toEpochMilli();
-            String response = usageAuditPublisher.settleAndPublish(
+            LlmUsageAuditPublisher.SettlementResult settlement = usageAuditPublisher.settleAndPublishWithDetails(
                     ctx, tenant, execution.actualService(), execution.actualRateCtx(),
                     body, execution.response(), requestId, start, operation, execution.routeHeaders());
-            smartModelRouter.recordSessionStickiness(
-                    tenant.tenantId(), ctx.getApiKeyId(), plan.sessionId(),
-                    execution.actualService().getServiceId(), plan.assessment().tier(), plan.policy());
+            String response = settlement != null ? settlement.response() : execution.response();
+            smartModelRouter.onAutoExecutionSuccess(
+                    ctx, tenant, plan, execution.actualService(), operation,
+                    0L, execution.e2eMs(),
+                    settlement == null ? null : settlement.responseEnvelope(),
+                    settlement == null ? null : settlement.normalizedUsage());
             return new ForwardResult(response, execution.routeHeaders());
         }
 

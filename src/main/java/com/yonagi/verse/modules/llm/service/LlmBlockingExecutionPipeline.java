@@ -12,6 +12,7 @@ import com.yonagi.verse.modules.llm.api.InvocationBudgetPort;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
 import com.yonagi.verse.modules.llm.api.ModelResolver;
+import com.yonagi.verse.modules.llm.api.RouteRateLimitException;
 import com.yonagi.verse.modules.llm.api.RouteResponseHeaders;
 import com.yonagi.verse.modules.llm.api.UpstreamProtocol;
 import com.yonagi.verse.modules.llm.domain.FallbackExecutor;
@@ -24,6 +25,7 @@ import com.yonagi.verse.modules.llm.infra.provider.ProviderAdapter;
 import com.yonagi.verse.modules.llm.infra.resilience.Resilience4jTimeLimiter;
 import com.yonagi.verse.modules.llm.infra.routing.ModelRuntimeMetricsTracker;
 import com.yonagi.verse.modules.llm.service.routing.RoutingPlan;
+import com.yonagi.verse.modules.llm.service.routing.SmartModelRouter;
 import com.yonagi.verse.modules.tenant.api.TenantAccessPort.TenantSnapshot;
 import com.yonagi.verse.modules.usage.api.UpstreamExecutionOutcome;
 import com.yonagi.verse.modules.usage.api.UsageNormalizerRegistry;
@@ -64,7 +66,7 @@ public class LlmBlockingExecutionPipeline {
     }
 
     /**
-     * 智能路由多候选同步执行结果（额外携带实际命中候选序号与对应路由响应头）。
+     * 智能路由多候选同步执行结果（额外携带实际命中候选序号、精确路由响应头与端到端耗时）。
      */
     public record AutoBlockingExecutionResult(
             /** 实际提供响应的模型服务。 */
@@ -76,8 +78,18 @@ public class LlmBlockingExecutionPipeline {
             /** 命中候选序号（从 1 开始）。 */
             int attemptIndex,
             /** 对应实际执行模型的精确路由响应头。 */
-            RouteResponseHeaders routeHeaders
+            RouteResponseHeaders routeHeaders,
+            /** 本次上游端到端耗时（毫秒，供响应后自适应慢判定复用）。 */
+            long e2eMs
     ) {
+        /** 兼容既有 5 参构造器。 */
+        public AutoBlockingExecutionResult(LlmServiceDO actualService,
+                                           RateLimitContext actualRateCtx,
+                                           String response,
+                                           int attemptIndex,
+                                           RouteResponseHeaders routeHeaders) {
+            this(actualService, actualRateCtx, response, attemptIndex, routeHeaders, 0L);
+        }
     }
 
     private final ModelResolver modelResolver;
@@ -93,6 +105,7 @@ public class LlmBlockingExecutionPipeline {
     private final LlmUsageAuditPublisher usageAuditPublisher;
     private ModelRuntimeMetricsTracker metricsTracker;
     private MeterRegistry meterRegistry;
+    private SmartModelRouter smartModelRouter;
 
     @Autowired(required = false)
     public void setMetricsTracker(ModelRuntimeMetricsTracker metricsTracker) {
@@ -102,6 +115,11 @@ public class LlmBlockingExecutionPipeline {
     @Autowired(required = false)
     public void setMeterRegistry(MeterRegistry meterRegistry) {
         this.meterRegistry = meterRegistry;
+    }
+
+    @Autowired(required = false)
+    public void setSmartModelRouter(SmartModelRouter smartModelRouter) {
+        this.smartModelRouter = smartModelRouter;
     }
 
     /**
@@ -199,6 +217,7 @@ public class LlmBlockingExecutionPipeline {
 
         boolean invocationStarted = false;
         boolean terminalHandled = false;
+        boolean failureNotified = false;
         LlmServiceDO currentCandidate = null;
         RoutingPlan.PlannedCandidate currentPlanned = null;
         int currentAttemptIndex = 0;
@@ -208,7 +227,13 @@ public class LlmBlockingExecutionPipeline {
         UpstreamFailureException lastUpstreamFailure = null;
         RuntimeException lastLocalRejection = null;
 
-        int limit = Math.min(plan.candidates().size(), Math.max(1, plan.policy().maxFailoverAttempts()));
+        Long anchorServiceId = plan.stickyAnchor().hasActiveAnchor() ? plan.stickyAnchor().serviceId() : null;
+        boolean stickyAnchorUnhealthy = anchorServiceId != null && plan.stickyAnchorUnhealthy();
+
+        // INV-02: Responses 强绑定模式严禁尝试任何第二候选。
+        int limit = plan.pinned()
+                ? Math.min(plan.candidates().size(), 1)
+                : Math.min(plan.candidates().size(), Math.max(1, plan.policy().maxFailoverAttempts()));
         try {
             for (int idx = 0; idx < limit; idx++) {
                 RoutingPlan.PlannedCandidate planned = plan.candidates().get(idx);
@@ -218,8 +243,16 @@ public class LlmBlockingExecutionPipeline {
                 int attemptIndex = idx + 1;
                 currentAttemptIndex = attemptIndex;
                 String serviceIdStr = String.valueOf(candidate.getServiceId());
+                boolean isAnchorCandidate = anchorServiceId != null && anchorServiceId.equals(candidate.getServiceId());
 
                 if (circuitBreaker.isOpen(serviceIdStr)) {
+                    if (plan.pinned()) {
+                        throw new ClientException("previous_response_id 对应原模型已熔断，请移除 previous_response_id 重建新会话",
+                                LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+                    }
+                    if (isAnchorCandidate) {
+                        stickyAnchorUnhealthy = true;
+                    }
                     recordFailover("circuit_open");
                     lastLocalRejection = new UpstreamFailureException(
                             LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN.message(),
@@ -229,12 +262,21 @@ public class LlmBlockingExecutionPipeline {
                 RateLimitContext candidateRateCtx = guard.buildRateContext(ctx, tenant, candidate);
                 if (!rateLimiter.tryAcquireModel(candidate.getServiceId(),
                         candidateRateCtx.getModelRpm(), candidateRateCtx.getModelTpm())) {
+                    if (plan.pinned()) {
+                        long retryAfter = SmartModelRouter.currentMinuteRemainingSeconds(requestStartedAt);
+                        throw new RouteRateLimitException(
+                                "previous_response_id 对应原模型本分钟限流配额已满，请在 " + retryAfter + " 秒后重试",
+                                LlmForwardErrorCodeEnum.RESPONSE_CHAIN_RATE_LIMITED, retryAfter);
+                    }
+                    if (isAnchorCandidate) {
+                        stickyAnchorUnhealthy = true;
+                    }
                     recordFailover("rate_limit");
                     lastLocalRejection = new ClientException(LlmForwardErrorCodeEnum.RATE_LIMIT_EXCEEDED);
                     continue;
                 }
-                // 每候选基于原始请求体独立校验与注入输出上限，并提前完成密钥解密，避免在 begin/attempt 后抛异常留下悬空占位。
-                String effectiveBody = guard.apiOutputBody(candidate, originalBody, operation);
+                // 每候选基于原始请求体独立剥离非白名单 prompt_cache_key、校验输出上限并解密凭证，保留 originalBody 供审计。
+                String effectiveBody = guard.prepareAutoOutboundBody(candidate, planned.protocol(), originalBody, operation);
                 ForwardContext forwardContext = guard.buildForwardContext(
                         tenant, candidate, effectiveBody, operation, planned.protocol());
 
@@ -244,6 +286,13 @@ public class LlmBlockingExecutionPipeline {
                         invocationStarted = true;
                     } catch (CostLimitExceededException e) {
                         if (isModelOnlyBudgetLimit(e)) {
+                            if (plan.pinned()) {
+                                throw new ClientException("previous_response_id 对应原模型预算已达上限，请移除 previous_response_id 重建新会话",
+                                        LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+                            }
+                            if (isAnchorCandidate) {
+                                stickyAnchorUnhealthy = true;
+                            }
                             recordFailover("llm_budget");
                             lastLocalRejection = e;
                             continue;
@@ -273,6 +322,16 @@ public class LlmBlockingExecutionPipeline {
                 } catch (CostLimitExceededException e) {
                     control.complete(UpstreamExecutionOutcome.NOT_SENT);
                     if (isModelOnlyBudgetLimit(e)) {
+                        if (plan.pinned()) {
+                            terminalHandled = true;
+                            costBudgetService.noteFailure(requestId, "BUDGET_CHECK", e.getErrorCode());
+                            costBudgetService.abandon(ctx, requestId);
+                            throw new ClientException("previous_response_id 对应原模型预算已达上限，请移除 previous_response_id 重建新会话",
+                                    LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+                        }
+                        if (isAnchorCandidate) {
+                            stickyAnchorUnhealthy = true;
+                        }
                         recordFailover("llm_budget");
                         lastLocalRejection = e;
                         continue;
@@ -310,7 +369,34 @@ public class LlmBlockingExecutionPipeline {
                         recordCircuitFailureSafely(serviceIdStr);
                     }
                     recordTelemetryFailureSafely(candidate.getServiceId(), e);
+                    if (isAnchorCandidate && SmartModelRouter.isAnchorInvalidatingFailure(e)) {
+                        stickyAnchorUnhealthy = true;
+                    }
                     lastUpstreamFailure = e;
+
+                    // FINDING-02: Responses 强绑定严禁切换候选，按 404/429 精准收尾并透出明确语义。
+                    if (plan.pinned()) {
+                        if (Integer.valueOf(404).equals(e.getUpstreamStatus())) {
+                            notifyPinnedUpstream404Safely(ctx, tenant, plan);
+                        }
+                        terminalHandled = true;
+                        RouteResponseHeaders headers = plan.headersFor(planned, attemptIndex);
+                        usageAuditPublisher.publishFailureUsage(ctx, tenant, candidate, requestId, start, operation, e, headers);
+                        if (Integer.valueOf(429).equals(e.getUpstreamStatus())) {
+                            usageAuditPublisher.publishAudit(ctx, tenant, candidate, originalBody, null, requestId, start,
+                                    LlmAuditEvent.STATUS_FAIL, LlmForwardErrorCodeEnum.RESPONSE_CHAIN_RATE_LIMITED.code(),
+                                    operation, headers);
+                            long retryAfter = smartModelRouter != null
+                                    ? smartModelRouter.defaultRateLimitCooldownSeconds() : 20L;
+                            throw new RouteRateLimitException(
+                                    "previous_response_id 对应原模型触发上游限流，请在 " + retryAfter + " 秒后重试",
+                                    LlmForwardErrorCodeEnum.RESPONSE_CHAIN_RATE_LIMITED, retryAfter);
+                        }
+                        usageAuditPublisher.publishAudit(ctx, tenant, candidate, originalBody, null, requestId, start,
+                                LlmAuditEvent.STATUS_FAIL, e.getErrorCode(), operation, headers);
+                        throw e;
+                    }
+
                     if (UpstreamRetryPolicy.canRetry(operation, e)
                             && !costBudgetService.blocksAmbiguousRetry(e.getExecutionOutcome())) {
                         recordFailover("upstream_retryable");
@@ -376,7 +462,7 @@ public class LlmBlockingExecutionPipeline {
                 recordCircuitSuccessSafely(serviceIdStr);
                 recordTelemetrySuccessSafely(candidate.getServiceId(), 0L, e2eMs);
                 return new AutoBlockingExecutionResult(
-                        candidate, candidateRateCtx, response, attemptIndex, plan.headersFor(planned, attemptIndex));
+                        candidate, candidateRateCtx, response, attemptIndex, plan.headersFor(planned, attemptIndex), e2eMs);
             }
         } catch (RuntimeException escaped) {
             if (invocationStarted && !terminalHandled) {
@@ -402,6 +488,10 @@ public class LlmBlockingExecutionPipeline {
                     costBudgetService.abandon(ctx, requestId);
                 }
             }
+            if (!failureNotified) {
+                failureNotified = true;
+                notifyAutoFailureSafely(ctx, tenant, plan, stickyAnchorUnhealthy);
+            }
             throw escaped;
         }
 
@@ -416,6 +506,7 @@ public class LlmBlockingExecutionPipeline {
                     ctx, tenant, lastUpstreamService, requestId, start, operation, terminal, headers);
             usageAuditPublisher.publishAudit(ctx, tenant, lastUpstreamService, originalBody, null,
                     requestId, start, LlmAuditEvent.STATUS_FAIL, terminal.getErrorCode(), operation, headers);
+            notifyAutoFailureSafely(ctx, tenant, plan, stickyAnchorUnhealthy);
             throw terminal;
         }
         if (invocationStarted) {
@@ -424,6 +515,7 @@ public class LlmBlockingExecutionPipeline {
             costBudgetService.noteFailure(requestId, "DISPATCH", failureCode);
             costBudgetService.abandon(ctx, requestId);
         }
+        notifyAutoFailureSafely(ctx, tenant, plan, stickyAnchorUnhealthy);
         throw new ClientException("当前租户符合条件的候选模型均暂不可用，请稍后重试",
                 LlmForwardErrorCodeEnum.ROUTER_FAILED);
     }
@@ -500,6 +592,29 @@ public class LlmBlockingExecutionPipeline {
             metricsTracker.recordFailure(serviceId, failure);
         } catch (RuntimeException e) {
             log.debug("[llm-routing] 遥测失败上报异常（忽略以保护错误归因与切换流程）: serviceId={}", serviceId, e);
+        }
+    }
+
+    private void notifyAutoFailureSafely(UserContext ctx, TenantSnapshot tenant,
+                                         RoutingPlan plan, boolean stickyAnchorUnhealthy) {
+        if (smartModelRouter == null) {
+            return;
+        }
+        try {
+            smartModelRouter.onAutoExecutionFailure(ctx, tenant, plan, stickyAnchorUnhealthy);
+        } catch (RuntimeException e) {
+            log.debug("[llm-routing] 同步失败粘性回调异常（忽略）: tenantId={}", tenant.tenantId(), e);
+        }
+    }
+
+    private void notifyPinnedUpstream404Safely(UserContext ctx, TenantSnapshot tenant, RoutingPlan plan) {
+        if (smartModelRouter == null) {
+            return;
+        }
+        try {
+            smartModelRouter.onPinnedResponsesUpstream404(ctx, tenant, plan);
+        } catch (RuntimeException e) {
+            log.debug("[llm-routing] 清理强绑定 404 映射异常（忽略）: tenantId={}", tenant.tenantId(), e);
         }
     }
 

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yonagi.verse.common.convention.exception.ClientException;
 import com.yonagi.verse.modules.llm.api.LlmForwardErrorCodeEnum;
 import com.yonagi.verse.modules.llm.api.ModelOperation;
+import com.yonagi.verse.modules.llm.api.RouteRateLimitException;
 import com.yonagi.verse.common.security.UserContext;
 import com.yonagi.verse.common.security.UserContextHolder;
 import com.yonagi.verse.modules.llm.api.LlmForwardService;
@@ -15,7 +16,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.reactivestreams.Publisher;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -256,5 +259,47 @@ class CapabilityForwardControllerTest {
         var okResp = gated.transcribe("alias", smallAudio, "json", "zh", "hint", "0");
         assertEquals(200, okResp.getStatusCode().value());
         assertArrayEquals(okBody, (byte[]) okResp.getBody());
+    }
+
+    @Test
+    void responseChainErrorsReturnDynamicRetryAfter429And400WithoutBreakingLegacyRateLimit() throws Exception {
+        // 1. A000814 RouteRateLimitException -> HTTP 429 + 动态 Retry-After + type="rate_limit_error"
+        when(service.jsonCompletionWithHeaders(any(), eq(ModelOperation.RESPONSES), anyString(), any(), anyString(), any()))
+                .thenThrow(new RouteRateLimitException("model in cooldown",
+                        LlmForwardErrorCodeEnum.RESPONSE_CHAIN_RATE_LIMITED, 17L));
+        ResponseEntity<Publisher<String>> rlResp = controller.responses(
+                "{\"model\":\"auto\",\"previous_response_id\":\"resp_1\",\"input\":\"hi\"}");
+        assertEquals(429, rlResp.getStatusCode().value());
+        assertEquals("17", rlResp.getHeaders().getFirst("Retry-After"));
+        JsonNode rlErr = JSON_MAPPER.readTree(Flux.from(rlResp.getBody()).blockFirst()).path("error");
+        assertEquals("rate_limit_error", rlErr.path("type").textValue());
+        assertEquals("A000814", rlErr.path("code").textValue());
+
+        // 2. A000815 & A000816 -> HTTP 400 + type="invalid_request_error"
+        when(service.jsonCompletionWithHeaders(any(), eq(ModelOperation.RESPONSES), anyString(), any(), anyString(), any()))
+                .thenThrow(new ClientException(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_NOT_FOUND));
+        ResponseEntity<Publisher<String>> notFoundResp = controller.responses(
+                "{\"model\":\"auto\",\"previous_response_id\":\"resp_old\",\"input\":\"hi\"}");
+        assertEquals(400, notFoundResp.getStatusCode().value());
+        JsonNode nfErr = JSON_MAPPER.readTree(Flux.from(notFoundResp.getBody()).blockFirst()).path("error");
+        assertEquals("invalid_request_error", nfErr.path("type").textValue());
+        assertEquals("A000815", nfErr.path("code").textValue());
+
+        when(service.jsonCompletionWithHeaders(any(), eq(ModelOperation.RESPONSES), anyString(), any(), anyString(), any()))
+                .thenThrow(new ClientException(LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE));
+        ResponseEntity<Publisher<String>> unavailResp = controller.responses(
+                "{\"model\":\"auto\",\"previous_response_id\":\"resp_dead\",\"input\":\"hi\"}");
+        assertEquals(400, unavailResp.getStatusCode().value());
+        assertEquals("A000816", JSON_MAPPER.readTree(Flux.from(unavailResp.getBody()).blockFirst()).at("/error/code").textValue());
+
+        // 3. 既有 A000802 限流契约保持 429 + Retry-After: 60 + type="invalid_request_error" 不变
+        when(service.chatCompletion(any(), anyString(), anyString(), any()))
+                .thenThrow(new ClientException(LlmForwardErrorCodeEnum.RATE_LIMIT_EXCEEDED));
+        ResponseEntity<Publisher<String>> legacyRl = controller.chatCompletion("{\"model\":\"alias\",\"messages\":[]}");
+        assertEquals(429, legacyRl.getStatusCode().value());
+        assertEquals("60", legacyRl.getHeaders().getFirst("Retry-After"));
+        JsonNode legacyErr = JSON_MAPPER.readTree(Flux.from(legacyRl.getBody()).blockFirst()).path("error");
+        assertEquals("invalid_request_error", legacyErr.path("type").textValue());
+        assertEquals("A000802", legacyErr.path("code").textValue());
     }
 }

@@ -18,6 +18,7 @@ import com.yonagi.verse.modules.llm.api.ModelResolver;
 import com.yonagi.verse.modules.llm.api.PlaygroundAutoStreamResult;
 import com.yonagi.verse.modules.llm.api.PlaygroundModelParameterPolicy;
 import com.yonagi.verse.modules.llm.api.PlaygroundRouteDecision;
+import com.yonagi.verse.modules.llm.api.RouteRateLimitException;
 import com.yonagi.verse.modules.llm.api.RouteRequestOptions;
 import com.yonagi.verse.modules.llm.api.RouteResponseHeaders;
 import com.yonagi.verse.modules.llm.api.StreamForwardResult;
@@ -503,7 +504,7 @@ public class LlmStreamForwardOrchestrator {
             throw rejected;
         }
         Flux<ServerSentEvent<String>> flux = buildResponsesFlux(
-                ctx, tenant, service, rateCtx, forwardContext, requestBody, requestId, requestStartedAt, null, null);
+                ctx, tenant, service, rateCtx, forwardContext, requestBody, requestId, requestStartedAt, null, null, false);
         return new StreamForwardResult(flux, null);
     }
 
@@ -530,8 +531,16 @@ public class LlmStreamForwardOrchestrator {
 
         boolean invocationStarted = false;
         boolean abandoned = false;
+        boolean failureNotified = false;
         RuntimeException lastLocalRejection = null;
-        int limit = Math.min(plan.candidates().size(), Math.max(1, plan.policy().maxFailoverAttempts()));
+
+        Long anchorServiceId = plan.stickyAnchor().hasActiveAnchor() ? plan.stickyAnchor().serviceId() : null;
+        boolean stickyAnchorUnhealthy = anchorServiceId != null && plan.stickyAnchorUnhealthy();
+
+        // INV-02: Responses 强绑定模式严禁尝试任何第二候选。
+        int limit = plan.pinned()
+                ? Math.min(plan.candidates().size(), 1)
+                : Math.min(plan.candidates().size(), Math.max(1, plan.policy().maxFailoverAttempts()));
 
         try {
             for (int idx = 0; idx < limit; idx++) {
@@ -539,8 +548,16 @@ public class LlmStreamForwardOrchestrator {
                 LlmServiceDO candidate = planned.service();
                 String serviceIdStr = String.valueOf(candidate.getServiceId());
                 int attemptIndex = idx + 1;
+                boolean isAnchorCandidate = anchorServiceId != null && anchorServiceId.equals(candidate.getServiceId());
 
                 if (circuitBreaker.isOpen(serviceIdStr)) {
+                    if (plan.pinned()) {
+                        throw new ClientException("previous_response_id 对应原模型已熔断，请移除 previous_response_id 重建新会话",
+                                LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+                    }
+                    if (isAnchorCandidate) {
+                        stickyAnchorUnhealthy = true;
+                    }
                     recordFailover("circuit_open");
                     lastLocalRejection = new UpstreamFailureException(
                             LlmForwardErrorCodeEnum.MODEL_CIRCUIT_OPEN.message(),
@@ -550,12 +567,21 @@ public class LlmStreamForwardOrchestrator {
                 RateLimitContext candidateRateCtx = guard.buildRateContext(ctx, tenant, candidate);
                 if (!rateLimiter.tryAcquireModel(candidate.getServiceId(),
                         candidateRateCtx.getModelRpm(), candidateRateCtx.getModelTpm())) {
+                    if (plan.pinned()) {
+                        long retryAfter = SmartModelRouter.currentMinuteRemainingSeconds(requestStartedAt);
+                        throw new RouteRateLimitException(
+                                "previous_response_id 对应原模型本分钟限流配额已满，请在 " + retryAfter + " 秒后重试",
+                                LlmForwardErrorCodeEnum.RESPONSE_CHAIN_RATE_LIMITED, retryAfter);
+                    }
+                    if (isAnchorCandidate) {
+                        stickyAnchorUnhealthy = true;
+                    }
                     recordFailover("rate_limit");
                     lastLocalRejection = new ClientException(LlmForwardErrorCodeEnum.RATE_LIMIT_EXCEEDED);
                     continue;
                 }
-                // 先完成输出限额校验与上游密钥解密，避免 begin/prepareStream 后因本地准备异常留下悬空调用行。
-                String effectiveBody = guard.apiOutputBody(candidate, originalBody, operation);
+                // 先剥离非白名单 prompt_cache_key、校验输出限额并解密密钥；流式审计统一传 originalBody（FINDING-04）。
+                String effectiveBody = guard.prepareAutoOutboundBody(candidate, planned.protocol(), originalBody, operation);
                 ForwardContext forwardContext = guard.buildForwardContext(
                         tenant, candidate, effectiveBody, operation, planned.protocol());
 
@@ -566,6 +592,13 @@ public class LlmStreamForwardOrchestrator {
                         invocationStarted = true;
                     } catch (CostLimitExceededException e) {
                         if (LlmBlockingExecutionPipeline.isModelOnlyBudgetLimit(e)) {
+                            if (plan.pinned()) {
+                                throw new ClientException("previous_response_id 对应原模型预算已达上限，请移除 previous_response_id 重建新会话",
+                                        LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+                            }
+                            if (isAnchorCandidate) {
+                                stickyAnchorUnhealthy = true;
+                            }
                             recordFailover("llm_budget");
                             lastLocalRejection = e;
                             continue;
@@ -578,6 +611,16 @@ public class LlmStreamForwardOrchestrator {
                     costBudgetService.prepareStream(ctx, candidate.getServiceId(), requestId);
                 } catch (CostLimitExceededException rejected) {
                     if (LlmBlockingExecutionPipeline.isModelOnlyBudgetLimit(rejected)) {
+                        if (plan.pinned()) {
+                            abandoned = true;
+                            costBudgetService.noteFailure(requestId, "BUDGET_CHECK", guard.errorCode(rejected));
+                            costBudgetService.abandon(ctx, requestId);
+                            throw new ClientException("previous_response_id 对应原模型预算已达上限，请移除 previous_response_id 重建新会话",
+                                    LlmForwardErrorCodeEnum.RESPONSE_CHAIN_MODEL_UNAVAILABLE);
+                        }
+                        if (isAnchorCandidate) {
+                            stickyAnchorUnhealthy = true;
+                        }
                         // 状态仍在 Phase.PREPARING，严禁调 abandon 杀掉 requestId，直接切换下一候选。
                         recordFailover("llm_budget");
                         lastLocalRejection = rejected;
@@ -595,11 +638,14 @@ public class LlmStreamForwardOrchestrator {
                 }
 
                 RouteResponseHeaders routeHeaders = plan.headersFor(planned, attemptIndex);
+                // FINDING-04: 审计正文固定传入未剥离的 originalBody，出站请求体由 forwardContext.getBody() 承载。
+                // 透传序言阶段探测到的 stickyAnchorUnhealthy，防止切备模后备模流期失败遗失原锚点墓碑失效。
                 Flux<ServerSentEvent<String>> flux = operation == ModelOperation.RESPONSES
                         ? buildResponsesFlux(ctx, tenant, candidate, candidateRateCtx, forwardContext,
-                        effectiveBody, requestId, requestStartedAt, plan, routeHeaders)
+                        originalBody, requestId, requestStartedAt, plan, routeHeaders, stickyAnchorUnhealthy)
                         : buildChatFlux(ctx, tenant, candidate, candidateRateCtx, forwardContext,
-                        effectiveBody, requestId, requestStartedAt, InvocationSource.API_KEY, plan, routeHeaders);
+                        originalBody, requestId, requestStartedAt, InvocationSource.API_KEY, plan, routeHeaders,
+                        new AtomicBoolean(), stickyAnchorUnhealthy);
                 return new StreamForwardResult(flux, routeHeaders);
             }
         } catch (RuntimeException escaped) {
@@ -607,6 +653,10 @@ public class LlmStreamForwardOrchestrator {
                 abandoned = true;
                 costBudgetService.noteFailure(requestId, guard.failureStage(escaped), guard.errorCode(escaped));
                 costBudgetService.abandon(ctx, requestId);
+            }
+            if (!failureNotified) {
+                failureNotified = true;
+                notifyAutoFailureSafely(ctx, tenant, plan, stickyAnchorUnhealthy);
             }
             throw escaped;
         }
@@ -617,6 +667,7 @@ public class LlmStreamForwardOrchestrator {
             costBudgetService.noteFailure(requestId, "DISPATCH", code);
             costBudgetService.abandon(ctx, requestId);
         }
+        notifyAutoFailureSafely(ctx, tenant, plan, stickyAnchorUnhealthy);
         throw new ClientException("当前租户符合条件的候选模型均暂不可用，请稍后重试",
                 LlmForwardErrorCodeEnum.ROUTER_FAILED);
     }
@@ -626,7 +677,8 @@ public class LlmStreamForwardOrchestrator {
                                                              ForwardContext forwardContext, String requestBody,
                                                              String requestId, Instant requestStartedAt,
                                                              RoutingPlan routingPlan,
-                                                             RouteResponseHeaders routeHeaders) {
+                                                             RouteResponseHeaders routeHeaders,
+                                                             boolean preambleAnchorUnhealthy) {
         String serviceId = String.valueOf(service.getServiceId());
         AtomicBoolean subscribed = new AtomicBoolean();
         return Flux.defer(() -> {
@@ -637,6 +689,10 @@ public class LlmStreamForwardOrchestrator {
                 costBudgetService.subscribe(requestId);
             } catch (RuntimeException rejected) {
                 costBudgetService.abandon(ctx, requestId);
+                if (routingPlan != null && !routingPlan.pinned()) {
+                    boolean anchorUnhealthy = preambleAnchorUnhealthy || routingPlan.stickyAnchorUnhealthy();
+                    notifyAutoFailureSafely(ctx, tenant, routingPlan, anchorUnhealthy);
+                }
                 return Flux.error(rejected);
             }
             AtomicBoolean firstEvent = new AtomicBoolean();
@@ -674,15 +730,28 @@ public class LlmStreamForwardOrchestrator {
                     })
                     .doOnComplete(() -> {
                         ResponsesStreamAccumulator.Snapshot snapshot = terminal.snapshot();
+                        long e2eMs = Math.max(1L, System.currentTimeMillis() - subscribeStart);
                         // 终态结算与审计必须先于旁路遥测/粘性执行，防止旁路异常跳过预算 finalizing 与落库。
-                        finalizeResponsesStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody,
-                                requestId, start, snapshot, snapshot.status(),
+                        UsageBreakdown normalized = finalizeResponsesStreamOnce(finalized, ctx, tenant, service, rateCtx,
+                                requestBody, requestId, start, snapshot, snapshot.status(),
                                 UpstreamExecutionOutcome.UNKNOWN, attemptId.get(), routeHeaders);
                         if (LlmAuditEvent.STATUS_SUCCESS.equals(snapshot.status())) {
-                            recordTelemetrySuccessSafely(service.getServiceId(), ttftMs.get(),
-                                    Math.max(1L, System.currentTimeMillis() - subscribeStart));
+                            recordTelemetrySuccessSafely(service.getServiceId(), ttftMs.get(), e2eMs);
                             recordStickinessOrShadowSafely(ctx, tenant, ModelOperation.RESPONSES,
-                                    requestBody, service, requestId, requestStartedAt, routingPlan);
+                                    requestBody, service, requestId, requestStartedAt, routingPlan,
+                                    ttftMs.get(), e2eMs, snapshot.response(), normalized);
+                        } else if (routingPlan != null && !routingPlan.pinned()) {
+                            // FINDING-03: response.failed（STATUS_FAIL）或早断流无终态帧（responseJson == null）触发锚点失效。
+                            boolean upstreamStreamFailed = LlmAuditEvent.STATUS_FAIL.equals(snapshot.status())
+                                    || snapshot.responseJson() == null;
+                            if (upstreamStreamFailed) {
+                                boolean anchorHit = routingPlan.stickyAnchor().hasActiveAnchor()
+                                        && service.getServiceId().equals(routingPlan.stickyAnchor().serviceId());
+                                boolean anchorUnhealthy = preambleAnchorUnhealthy
+                                        || anchorHit
+                                        || routingPlan.stickyAnchorUnhealthy();
+                                notifyAutoFailureSafely(ctx, tenant, routingPlan, anchorUnhealthy);
+                            }
                         }
                     })
                     .doOnCancel(() -> finalizeResponsesStreamOnce(finalized, ctx, tenant, service, rateCtx,
@@ -697,6 +766,22 @@ public class LlmStreamForwardOrchestrator {
                         finalizeResponsesStreamOnce(finalized, ctx, tenant, service, rateCtx,
                                 requestBody, requestId, start, terminal.snapshot(), LlmAuditEvent.STATUS_FAIL,
                                 streamFailureOutcome(error, receivedEvent.get()), attemptId.get(), routeHeaders);
+                        if (routingPlan != null) {
+                            if (routingPlan.pinned()) {
+                                if (error instanceof UpstreamFailureException ufe
+                                        && Integer.valueOf(404).equals(ufe.getUpstreamStatus())) {
+                                    notifyPinnedUpstream404Safely(ctx, tenant, routingPlan);
+                                }
+                            } else {
+                                boolean anchorHitAndInvalidating = routingPlan.stickyAnchor().hasActiveAnchor()
+                                        && service.getServiceId().equals(routingPlan.stickyAnchor().serviceId())
+                                        && SmartModelRouter.isAnchorInvalidatingFailure(error);
+                                boolean anchorUnhealthy = preambleAnchorUnhealthy
+                                        || anchorHitAndInvalidating
+                                        || routingPlan.stickyAnchorUnhealthy();
+                                notifyAutoFailureSafely(ctx, tenant, routingPlan, anchorUnhealthy);
+                            }
+                        }
                     });
         });
     }
@@ -742,7 +827,7 @@ public class LlmStreamForwardOrchestrator {
                                                         InvocationSource source, RoutingPlan routingPlan,
                                                         RouteResponseHeaders routeHeaders) {
         return buildChatFlux(ctx, tenant, service, rateCtx, forwardContext, requestBody,
-                requestId, requestStartedAt, source, routingPlan, routeHeaders, new AtomicBoolean());
+                requestId, requestStartedAt, source, routingPlan, routeHeaders, new AtomicBoolean(), false);
     }
 
     private Flux<ServerSentEvent<String>> buildChatFlux(UserContext ctx, TenantSnapshot tenant,
@@ -752,6 +837,18 @@ public class LlmStreamForwardOrchestrator {
                                                         InvocationSource source, RoutingPlan routingPlan,
                                                         RouteResponseHeaders routeHeaders,
                                                         AtomicBoolean subscribed) {
+        return buildChatFlux(ctx, tenant, service, rateCtx, forwardContext, requestBody,
+                requestId, requestStartedAt, source, routingPlan, routeHeaders, subscribed, false);
+    }
+
+    private Flux<ServerSentEvent<String>> buildChatFlux(UserContext ctx, TenantSnapshot tenant,
+                                                        LlmServiceDO service, RateLimitContext rateCtx,
+                                                        ForwardContext forwardContext, String requestBody,
+                                                        String requestId, Instant requestStartedAt,
+                                                        InvocationSource source, RoutingPlan routingPlan,
+                                                        RouteResponseHeaders routeHeaders,
+                                                        AtomicBoolean subscribed,
+                                                        boolean preambleAnchorUnhealthy) {
         String serviceId = String.valueOf(service.getServiceId());
         boolean auditEnabled = Integer.valueOf(1).equals(tenant.auditEnabled())
                 && tenant.entitlement().auditEnabled();
@@ -764,6 +861,10 @@ public class LlmStreamForwardOrchestrator {
                 costBudgetService.subscribe(requestId);
             } catch (RuntimeException rejected) {
                 costBudgetService.abandon(ctx, requestId);
+                if (source == InvocationSource.API_KEY && routingPlan != null && !routingPlan.pinned()) {
+                    boolean anchorUnhealthy = preambleAnchorUnhealthy || routingPlan.stickyAnchorUnhealthy();
+                    notifyAutoFailureSafely(ctx, tenant, routingPlan, anchorUnhealthy);
+                }
                 return Flux.error(rejected);
             }
             long start = requestStartedAt.toEpochMilli();
@@ -800,19 +901,28 @@ public class LlmStreamForwardOrchestrator {
                         }
                     })
                     .doOnComplete(() -> {
+                        long e2eMs = Math.max(1L, System.currentTimeMillis() - subscribeStart);
                         // 终态结算与审计必须先于旁路遥测/粘性执行，防止旁路异常跳过预算 finalizing 与落库。
-                        finalizeStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody,
-                                requestId, start, accumulator,
+                        UsageBreakdown normalized = finalizeStreamOnce(finalized, ctx, tenant, service, rateCtx,
+                                requestBody, requestId, start, accumulator,
                                 accumulator.failed() ? LlmAuditEvent.STATUS_FAIL : LlmAuditEvent.STATUS_SUCCESS,
                                 accumulator.failed() ? LlmForwardErrorCodeEnum.FORWARD_FAILED.code() : null, source,
                                 UpstreamExecutionOutcome.UNKNOWN, attemptId.get(), routeHeaders);
                         if (!accumulator.failed()) {
-                            recordTelemetrySuccessSafely(service.getServiceId(), ttftMs.get(),
-                                    Math.max(1L, System.currentTimeMillis() - subscribeStart));
+                            recordTelemetrySuccessSafely(service.getServiceId(), ttftMs.get(), e2eMs);
                             if (source == InvocationSource.API_KEY) {
                                 recordStickinessOrShadowSafely(ctx, tenant, ModelOperation.CHAT_COMPLETIONS,
-                                        requestBody, service, requestId, requestStartedAt, routingPlan);
+                                        requestBody, service, requestId, requestStartedAt, routingPlan,
+                                        ttftMs.get(), e2eMs, null, normalized);
                             }
+                        } else if (source == InvocationSource.API_KEY && routingPlan != null && !routingPlan.pinned()) {
+                            // FINDING-03: Chat 流式内嵌 error 帧落入 doOnComplete 同样触发锚点失效。
+                            boolean anchorHit = routingPlan.stickyAnchor().hasActiveAnchor()
+                                    && service.getServiceId().equals(routingPlan.stickyAnchor().serviceId());
+                            boolean anchorUnhealthy = preambleAnchorUnhealthy
+                                    || anchorHit
+                                    || routingPlan.stickyAnchorUnhealthy();
+                            notifyAutoFailureSafely(ctx, tenant, routingPlan, anchorUnhealthy);
                         }
                     })
                     .doOnCancel(() -> finalizeStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody,
@@ -826,29 +936,39 @@ public class LlmStreamForwardOrchestrator {
                         finalizeStreamOnce(finalized, ctx, tenant, service, rateCtx, requestBody, requestId,
                                 start, accumulator, LlmAuditEvent.STATUS_FAIL, guard.errorCode(e), source,
                                 streamFailureOutcome(e, firstChunk.get()), attemptId.get(), routeHeaders);
+                        if (source == InvocationSource.API_KEY && routingPlan != null && !routingPlan.pinned()) {
+                            boolean anchorHitAndInvalidating = routingPlan.stickyAnchor().hasActiveAnchor()
+                                    && service.getServiceId().equals(routingPlan.stickyAnchor().serviceId())
+                                    && SmartModelRouter.isAnchorInvalidatingFailure(e);
+                            boolean anchorUnhealthy = preambleAnchorUnhealthy
+                                    || anchorHitAndInvalidating
+                                    || routingPlan.stickyAnchorUnhealthy();
+                            notifyAutoFailureSafely(ctx, tenant, routingPlan, anchorUnhealthy);
+                        }
                     });
         });
     }
 
-    private void finalizeStreamOnce(AtomicBoolean finalized, UserContext ctx, TenantSnapshot tenant,
-                                    LlmServiceDO service, RateLimitContext rateCtx, String body,
-                                    String requestId, long start, StreamResponseAccumulator accumulator,
-                                    String status, String errorCode, InvocationSource source,
-                                    UpstreamExecutionOutcome outcome, Long attemptId,
-                                    RouteResponseHeaders routeHeaders) {
+    private UsageBreakdown finalizeStreamOnce(AtomicBoolean finalized, UserContext ctx, TenantSnapshot tenant,
+                                              LlmServiceDO service, RateLimitContext rateCtx, String body,
+                                              String requestId, long start, StreamResponseAccumulator accumulator,
+                                              String status, String errorCode, InvocationSource source,
+                                              UpstreamExecutionOutcome outcome, Long attemptId,
+                                              RouteResponseHeaders routeHeaders) {
         if (finalized.compareAndSet(false, true)) {
             costBudgetService.finalizing(requestId);
-            finalizeStream(ctx, tenant, service, rateCtx, body, requestId, start, accumulator,
+            return finalizeStream(ctx, tenant, service, rateCtx, body, requestId, start, accumulator,
                     status, errorCode, source, outcome, attemptId, routeHeaders);
         }
+        return null;
     }
 
-    private void finalizeStream(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
-                                RateLimitContext rateCtx, String body, String requestId,
-                                long start, StreamResponseAccumulator accumulator,
-                                String status, String errorCode, InvocationSource source,
-                                UpstreamExecutionOutcome outcome, Long attemptId,
-                                RouteResponseHeaders routeHeaders) {
+    private UsageBreakdown finalizeStream(UserContext ctx, TenantSnapshot tenant, LlmServiceDO service,
+                                          RateLimitContext rateCtx, String body, String requestId,
+                                          long start, StreamResponseAccumulator accumulator,
+                                          String status, String errorCode, InvocationSource source,
+                                          UpstreamExecutionOutcome outcome, Long attemptId,
+                                          RouteResponseHeaders routeHeaders) {
         if (!LlmAuditEvent.STATUS_SUCCESS.equals(status)) {
             costBudgetService.noteFailure(requestId, "UPSTREAM",
                     errorCode == null ? LlmForwardErrorCodeEnum.FORWARD_FAILED.code() : errorCode);
@@ -878,16 +998,17 @@ public class LlmStreamForwardOrchestrator {
                 usageSource, start, ModelOperation.CHAT_COMPLETIONS, source, resolvedOutcome, proof, routeHeaders);
         usageAuditPublisher.publishAuditStream(ctx, tenant, service, body, response, requestId, start, usage, status,
                 errorCode, source, routeHeaders);
+        return normalized;
     }
 
-    private void finalizeResponsesStreamOnce(AtomicBoolean finalized, UserContext ctx, TenantSnapshot tenant,
-                                             LlmServiceDO service, RateLimitContext rateCtx,
-                                             String body, String requestId, long start,
-                                             ResponsesStreamAccumulator.Snapshot snapshot, String status,
-                                             UpstreamExecutionOutcome outcome, Long attemptId,
-                                             RouteResponseHeaders routeHeaders) {
+    private UsageBreakdown finalizeResponsesStreamOnce(AtomicBoolean finalized, UserContext ctx, TenantSnapshot tenant,
+                                                       LlmServiceDO service, RateLimitContext rateCtx,
+                                                       String body, String requestId, long start,
+                                                       ResponsesStreamAccumulator.Snapshot snapshot, String status,
+                                                       UpstreamExecutionOutcome outcome, Long attemptId,
+                                                       RouteResponseHeaders routeHeaders) {
         if (!finalized.compareAndSet(false, true)) {
-            return;
+            return null;
         }
         if (!LlmAuditEvent.STATUS_SUCCESS.equals(status)) {
             costBudgetService.noteFailure(requestId, "UPSTREAM", LlmForwardErrorCodeEnum.FORWARD_FAILED.code());
@@ -905,22 +1026,48 @@ public class LlmStreamForwardOrchestrator {
                 source, start, ModelOperation.RESPONSES, InvocationSource.API_KEY, resolvedOutcome, proof, routeHeaders);
         usageAuditPublisher.publishAudit(ctx, tenant, service, body, response == null ? null : response.toJSONString(),
                 requestId, start, status, null, ModelOperation.RESPONSES, routeHeaders);
+        return normalized;
     }
 
     private void recordStickinessOrShadowSafely(UserContext ctx, TenantSnapshot tenant, ModelOperation operation,
                                                 String body, LlmServiceDO service, String requestId,
-                                                Instant requestStartedAt, RoutingPlan routingPlan) {
+                                                Instant requestStartedAt, RoutingPlan routingPlan,
+                                                long ttftMs, long e2eMs,
+                                                JSONObject responseEnvelope, UsageBreakdown normalizedUsage) {
         try {
             if (routingPlan != null && smartModelRouter != null) {
-                smartModelRouter.recordSessionStickiness(
-                        tenant.tenantId(), ctx.getApiKeyId(), routingPlan.sessionId(),
-                        service.getServiceId(), routingPlan.assessment().tier(), routingPlan.policy());
+                smartModelRouter.onAutoExecutionSuccess(
+                        ctx, tenant, routingPlan, service, operation,
+                        ttftMs, e2eMs, responseEnvelope, normalizedUsage);
             } else if (routingPlan == null && shadowCoordinator != null) {
                 shadowCoordinator.maybeSubmitShadow(ctx, tenant, operation, body,
                         service.getServiceId(), service.getName(), requestId, requestStartedAt);
             }
         } catch (RuntimeException ignored) {
             // 会话粘性与影子评估均属非关键旁路，异常绝不影响主响应与终态结算。
+        }
+    }
+
+    private void notifyAutoFailureSafely(UserContext ctx, TenantSnapshot tenant,
+                                         RoutingPlan routingPlan, boolean stickyAnchorUnhealthy) {
+        if (smartModelRouter == null || routingPlan == null) {
+            return;
+        }
+        try {
+            smartModelRouter.onAutoExecutionFailure(ctx, tenant, routingPlan, stickyAnchorUnhealthy);
+        } catch (RuntimeException ignored) {
+            // 锚点失效属非关键旁路，异常绝不影响失败主流程。
+        }
+    }
+
+    private void notifyPinnedUpstream404Safely(UserContext ctx, TenantSnapshot tenant, RoutingPlan routingPlan) {
+        if (smartModelRouter == null || routingPlan == null) {
+            return;
+        }
+        try {
+            smartModelRouter.onPinnedResponsesUpstream404(ctx, tenant, routingPlan);
+        } catch (RuntimeException ignored) {
+            // 绑定清理属非关键旁路，异常绝不影响失败主流程。
         }
     }
 

@@ -121,7 +121,7 @@ public class HybridSemanticComplexityClassifier implements ComplexityClassifier 
         HeuristicComplexityClassifier.AssessmentDetail hDetail =
                 heuristicClassifier.assessDetail(profile, safeThreshold);
 
-        if (mode == ClassifierMode.HEURISTIC) {
+        if (mode == ClassifierMode.HEURISTIC || invMode == ClassificationInvocationMode.PINNED_FAST_PATH) {
             return finalizeResult(mode, hDetail.finalAssessment(), ClassificationSource.HEURISTIC,
                     startNanos, null, "skip");
         }

@@ -23,6 +23,9 @@ public enum LlmForwardErrorCodeEnum implements IErrorCode {
     ROUTE_PARAM_INVALID("A000811", "智能路由参数或策略无效"),
     ROUTE_GROUP_NOT_FOUND("A000812", "指定的自定义路由组不存在"),
     ROUTE_GROUP_DISABLED("A000813", "指定的路由组已停用"),
+    RESPONSE_CHAIN_RATE_LIMITED("A000814", "当前响应链绑定模型触发限流，请按 Retry-After 稍后重试"),
+    RESPONSE_CHAIN_NOT_FOUND("A000815", "previous_response_id 对应会话映射不存在或已过期，请移除 previous_response_id 重建新会话"),
+    RESPONSE_CHAIN_MODEL_UNAVAILABLE("A000816", "previous_response_id 对应原模型当前不可用，请移除 previous_response_id 重建新会话"),
 
     FORWARD_FAILED("B000800", "转发失败"),
     ROUTER_FAILED("B000801", "路由判定失败"),
