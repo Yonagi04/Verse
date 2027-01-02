@@ -340,13 +340,18 @@ public class LlmRoutingGroupService {
         if (existing == null) {
             throw new ClientException(LlmManageErrorCodeEnum.LLM_ROUTING_GROUP_NOT_EXIST);
         }
+        // 与 updateGroup 保持一致的“父行 -> 子表”锁序，避免 AB-BA 死锁、并发双删漏检与 RC 下孤儿关联行。
+        int deleted = policyMapper.delete(Wrappers.lambdaQuery(LlmRoutePolicyDO.class)
+                .eq(LlmRoutePolicyDO::getId, existing.getId())
+                .eq(LlmRoutePolicyDO::getTenantId, tenantId)
+                .eq(LlmRoutePolicyDO::getPolicyId, policyId)
+                .ne(LlmRoutePolicyDO::getRouteAlias, RouteAliasResolver.AUTO_ALIAS));
+        if (deleted == 0) {
+            throw new ClientException(LlmManageErrorCodeEnum.LLM_ROUTING_GROUP_NOT_EXIST);
+        }
         groupModelMapper.delete(Wrappers.lambdaQuery(LlmRouteGroupModelDO.class)
                 .eq(LlmRouteGroupModelDO::getTenantId, tenantId)
                 .eq(LlmRouteGroupModelDO::getPolicyId, policyId));
-        policyMapper.delete(Wrappers.lambdaQuery(LlmRoutePolicyDO.class)
-                .eq(LlmRoutePolicyDO::getId, existing.getId())
-                .eq(LlmRoutePolicyDO::getTenantId, tenantId)
-                .ne(LlmRoutePolicyDO::getRouteAlias, RouteAliasResolver.AUTO_ALIAS));
 
         activityRecorder.record(tenantId, TenantActivityDraft.of(TenantActivityType.LLM_ROUTING_GROUP_DELETED)
                 .actor(userId)

@@ -30,6 +30,7 @@ import com.yonagi.verse.modules.tenant.api.TenantPlanErrorCodeEnum;
 import com.yonagi.verse.modules.tenant.api.TenantPlanTier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import org.springframework.dao.DuplicateKeyException;
 
 import java.time.LocalDateTime;
@@ -45,7 +46,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -265,12 +268,37 @@ class LlmRoutingGroupServiceTest {
         ClientException notExistEx = assertThrows(ClientException.class, () -> service.deleteGroup(1L, 10L, 1L));
         assertEquals(LlmManageErrorCodeEnum.LLM_ROUTING_GROUP_NOT_EXIST.code(), notExistEx.getErrorCode());
 
-        // 正常删除自定义组
+        // 正常删除自定义组：必须严格先删主表再删子表（与 updateGroup 保持同一父 -> 子锁序）
         when(policyMapper.selectOne(any())).thenReturn(existing);
         when(policyMapper.delete(any())).thenReturn(1);
         assertTrue(service.deleteGroup(1L, 10L, 20L));
-        verify(groupModelMapper).delete(any());
+        InOrder order = inOrder(policyMapper, groupModelMapper);
+        order.verify(policyMapper).delete(any());
+        order.verify(groupModelMapper).delete(any());
         verify(activityRecorder).record(eq(10L), any());
+    }
+
+    @Test
+    void deleteGroupThrowsNotExistAndSkipsChildDeleteAndAuditOnConcurrentDoubleDelete() {
+        TenantSnapshot standard = tenant(10L, TenantPlanTier.STANDARD);
+        when(tenantAccess.lockActiveTenantForShare(10L)).thenReturn(standard);
+        when(userDirectory.lockActiveUserForShare(1L)).thenReturn(
+                Optional.of(new UserProfileView(1L, "admin", "Admin", null, 1, 0, 10L)));
+
+        LlmRoutePolicyDO existing = new LlmRoutePolicyDO();
+        existing.setId(99L);
+        existing.setPolicyId(20L);
+        existing.setTenantId(10L);
+        existing.setRouteAlias("auto:coding");
+        existing.setDisplayName("代码池");
+        when(policyMapper.selectOne(any())).thenReturn(existing);
+        // 模拟并发双删：后进入线程主表删除影响行数为 0
+        when(policyMapper.delete(any())).thenReturn(0);
+
+        ClientException ex = assertThrows(ClientException.class, () -> service.deleteGroup(1L, 10L, 20L));
+        assertEquals(LlmManageErrorCodeEnum.LLM_ROUTING_GROUP_NOT_EXIST.code(), ex.getErrorCode());
+        verify(groupModelMapper, never()).delete(any());
+        verify(activityRecorder, never()).record(any(), any());
     }
 
     @Test
